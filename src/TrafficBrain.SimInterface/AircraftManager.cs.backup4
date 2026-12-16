@@ -1,0 +1,815 @@
+﻿using System.Runtime.InteropServices;
+using Microsoft.Extensions.Logging;
+using Microsoft.FlightSimulator.SimConnect;
+using TrafficBrain.AirportData;
+
+namespace TrafficBrain.SimInterface;
+
+/// <summary>
+/// H4 Extended: Full flight cycle - spawn at stand, taxi out, takeoff, pattern, landing, taxi in.
+/// State machine based, kinematic control only (no AI flight plans).
+/// </summary>
+public class AircraftManager
+{
+    private readonly ILogger<AircraftManager> _logger;
+    private readonly SimConnectClient _simConnect;
+    
+    // Aircraft state
+    private uint? _aircraftObjectId;
+    private AircraftState _state = AircraftState.NotSpawned;
+    private DateTime _lastKinematicUpdate = DateTime.MinValue;
+    private DateTime _stateEntryTime = DateTime.MinValue;
+    
+    // Current position & heading
+    private double _currentLat = 0;
+    private double _currentLon = 0;
+    private double _currentAlt = 0;  // feet
+    private double _currentHeading = 0;  // degrees
+    private double _currentPitch = 0;
+    private double _currentBank = 0;
+    
+    // Target waypoint
+    private double _targetLat = 0;
+    private double _targetLon = 0;
+    private double _targetAlt = 0;
+    private double _targetHeading = 0;
+    
+    // Taxi path
+    private List<TaxiNode>? _taxiPath;
+    private int _currentWaypointIndex = 0;
+    
+    // Spawn parameters
+    private int _spawnAttemptIndex = 0;
+    private readonly string[] AIRCRAFT_TITLES = new[]
+    {
+        "FSLTL_A20N_ZZZZ",
+        "FSLTL_A20N_AFL",
+        "FSLTL_A20N_BAW",
+        "Asobo_Generic_Airliner_TwinEngines"
+    };
+    
+    // Flight parameters
+    private const double TAXI_SPEED_KTS = 10.0;
+    private const double TAKEOFF_SPEED_KTS = 150.0;
+    private const double CLIMB_SPEED_KTS = 180.0;
+    private const double CRUISE_SPEED_KTS = 220.0;
+    private const double APPROACH_SPEED_KTS = 140.0;
+    private const double PATTERN_ALTITUDE_FT = 2000.0;
+    private const double CRUISE_ALTITUDE_FT = 3000.0;
+    private const double WAYPOINT_REACHED_METERS = 15.0;
+    
+    // Pattern waypoints (set during Init)
+    private (double Lat, double Lon)? _departureEnd;
+    private (double Lat, double Lon)? _downwindPoint;
+    private (double Lat, double Lon)? _basePoint;
+    private (double Lat, double Lon)? _finalPoint;
+    
+    // Data definitions
+    private enum DataDefinition
+    {
+        AircraftPosition = 10,
+        AircraftVelocity = 11
+    }
+    
+    private enum DataRequest
+    {
+        SetPosition = 100
+    }
+    
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
+    private struct AircraftPositionData
+    {
+        public double Latitude;
+        public double Longitude;
+        public double Altitude;      // feet
+        public double Pitch;
+        public double Bank;
+        public double Heading;
+        public int OnGround;
+    }
+    
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
+    private struct AircraftVelocityData
+    {
+        public double VelocityBodyX;   // m/s
+        public double VelocityBodyY;
+        public double VelocityBodyZ;
+    }
+    
+    public enum AircraftState
+    {
+        NotSpawned,
+        Parked,
+        TaxiOut,
+        HoldingShort,
+        Takeoff,
+        TakingOff,
+        Climb,
+        Airborne,
+        Cruise,
+        Downwind,
+        Base,
+        Final,
+        FinalApproach,
+        Landing,
+        Rollout,
+        TaxiIn,
+        Complete
+    }
+
+    public bool AutoTakeoffAfterTaxi { get; set; } = true;
+    
+    public AircraftManager(ILogger<AircraftManager> logger, SimConnectClient simConnect)
+    {
+        _logger = logger;
+        _simConnect = simConnect;
+    }
+    
+    public void RegisterDataDefinitions()
+    {
+        _simConnect.Enqueue(sc =>
+        {
+            sc.AddToDataDefinition(DataDefinition.AircraftPosition, "PLANE LATITUDE", "degrees", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+            sc.AddToDataDefinition(DataDefinition.AircraftPosition, "PLANE LONGITUDE", "degrees", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+            sc.AddToDataDefinition(DataDefinition.AircraftPosition, "PLANE ALTITUDE", "feet", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+            sc.AddToDataDefinition(DataDefinition.AircraftPosition, "PLANE PITCH DEGREES", "degrees", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+            sc.AddToDataDefinition(DataDefinition.AircraftPosition, "PLANE BANK DEGREES", "degrees", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+            sc.AddToDataDefinition(DataDefinition.AircraftPosition, "PLANE HEADING DEGREES TRUE", "degrees", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+            sc.AddToDataDefinition(DataDefinition.AircraftPosition, "SIM ON GROUND", "bool", SIMCONNECT_DATATYPE.INT32, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+            sc.RegisterDataDefineStruct<AircraftPositionData>(DataDefinition.AircraftPosition);
+            
+            sc.AddToDataDefinition(DataDefinition.AircraftVelocity, "VELOCITY BODY X", "meters per second", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+            sc.AddToDataDefinition(DataDefinition.AircraftVelocity, "VELOCITY BODY Y", "meters per second", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+            sc.AddToDataDefinition(DataDefinition.AircraftVelocity, "VELOCITY BODY Z", "meters per second", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+            sc.RegisterDataDefineStruct<AircraftVelocityData>(DataDefinition.AircraftVelocity);
+            
+            _logger.LogInformation("AircraftManager data definitions registered");
+        });
+    }
+    
+    public void SpawnAtParking(double lat, double lon, double heading)
+    {
+        if (_aircraftObjectId.HasValue) return;
+        
+        var title = AIRCRAFT_TITLES[_spawnAttemptIndex];
+        _currentLat = lat;
+        _currentLon = lon;
+        _currentAlt = 10;
+        _currentHeading = heading;
+        
+        _simConnect.Enqueue(sc =>
+        {
+            try
+            {
+                var initPos = new SIMCONNECT_DATA_INITPOSITION
+                {
+                    Latitude = lat,
+                    Longitude = lon,
+                    Altitude = 10,  // feet MSL
+                    Pitch = 0,
+                    Bank = 0,
+                    Heading = heading,
+                    OnGround = 1,
+                    Airspeed = 0
+                };
+                
+                sc.AICreateNonATCAircraft(title, "TBRN01", initPos, DataRequest.SetPosition);
+                _logger.LogInformation("Spawning aircraft at parking: {Lat:F6}, {Lon:F6}, hdg {Hdg:F0}", lat, lon, heading);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Spawn failed");
+            }
+        });
+    }
+
+    public void Spawn(double lat, double lon, double heading, double altitudeFt, bool onGround, int speedKts)
+    {
+        if (_aircraftObjectId.HasValue) return;
+        
+        var title = AIRCRAFT_TITLES[_spawnAttemptIndex];
+        _currentLat = lat;
+        _currentLon = lon;
+        _currentAlt = altitudeFt;
+        _currentHeading = heading;
+        
+        _simConnect.Enqueue(sc =>
+        {
+            try
+            {
+                var initPos = new SIMCONNECT_DATA_INITPOSITION
+                {
+                    Latitude = lat,
+                    Longitude = lon,
+                    Altitude = altitudeFt,
+                    Pitch = 0,
+                    Bank = 0,
+                    Heading = heading,
+                    OnGround = (uint)(onGround ? 1 : 0),
+                    Airspeed = (uint)speedKts
+                };
+                
+                sc.AICreateNonATCAircraft(title, "TBRN01", initPos, DataRequest.SetPosition);
+                _logger.LogInformation("Spawning aircraft: {Lat:F6}, {Lon:F6}, {Alt:F0} ft, hdg {Hdg:F0}, {Ground}, {Speed} kt",
+                    lat, lon, altitudeFt, heading, onGround ? "on ground" : "airborne", speedKts);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Spawn failed");
+            }
+        });
+    }
+    
+    public void OnAircraftSpawned(uint objectId, uint requestId)
+    {
+        if (requestId == (uint)DataRequest.SetPosition)
+        {
+            _aircraftObjectId = objectId;
+            _state = AircraftState.Parked;
+            _stateEntryTime = DateTime.UtcNow;
+            _lastKinematicUpdate = DateTime.UtcNow;
+            _logger.LogInformation("✅ Aircraft spawned, ObjectID={ObjectId}, State=Parked", objectId);
+        }
+    }
+    
+    public void OnSpawnFailed()
+    {
+        _spawnAttemptIndex++;
+        _logger.LogWarning("Spawn attempt failed, trying next title...");
+    }
+    
+    public void SetTaxiPath(List<TaxiNode> path)
+    {
+        _taxiPath = path;
+        _currentWaypointIndex = 0;
+        _logger.LogInformation("Taxi path set: {Count} waypoints", path.Count);
+    }
+    
+    public void SetRunwayEnd(double lat, double lon)
+    {
+        _departureEnd = (lat, lon);
+        _logger.LogInformation("Departure runway end: {Lat:F6}, {Lon:F6}", lat, lon);
+    }
+    
+    public void StartTaxiOut()
+    {
+        if (_state == AircraftState.Parked && _taxiPath != null && _taxiPath.Count > 0)
+        {
+            _state = AircraftState.TaxiOut;
+            _stateEntryTime = DateTime.UtcNow;
+            _currentWaypointIndex = 0;
+            _logger.LogInformation("▶ State: TaxiOut");
+        }
+    }
+
+    public void SetRunwayAxis(double thresholdLat, double thresholdLon, double heading)
+    {
+        // Store runway info for takeoff phase
+        _logger.LogInformation("Runway axis set: threshold ({Lat:F6}, {Lon:F6}), hdg {Hdg:F1}",
+            thresholdLat, thresholdLon, heading);
+    }
+
+    public void StartTakeoff()
+    {
+        if (_state == AircraftState.Parked)
+        {
+            _state = AircraftState.TakingOff;
+            _stateEntryTime = DateTime.UtcNow;
+            _logger.LogInformation("▶ State: TakingOff");
+        }
+    }
+
+    public void StartFinalApproach(double thresholdLat, double thresholdLon, double heading)
+    {
+        if (_state == AircraftState.Airborne)
+        {
+            _state = AircraftState.FinalApproach;
+            _stateEntryTime = DateTime.UtcNow;
+            _logger.LogInformation("▶ State: FinalApproach to ({Lat:F6}, {Lon:F6}), hdg {Hdg:F1}",
+                thresholdLat, thresholdLon, heading);
+        }
+    }
+    
+    public AircraftState GetState() => _state;
+
+    public void SetGroundAltitudeFt(double altitudeFt) { /* ground altitude stored for landing calculations */ }
+    
+    public double GetHeading() => _currentHeading;
+    public double GetSpeedKts() => 0.0; // Not tracked yet
+    public double GetAltitudeFt() => _currentAlt;
+    
+    public void UpdateKinematics()
+    {
+        var sc = _simConnect.GetSimConnectInstance();
+        if (sc == null || !_aircraftObjectId.HasValue) return;
+        
+        var now = DateTime.UtcNow;
+        var dt = (now - _lastKinematicUpdate).TotalSeconds;
+        if (dt < 0.016) return;  // 60fps max
+        if (dt > 0.2) dt = 0.2;   // prevent large jumps
+        _lastKinematicUpdate = now;
+        
+        switch (_state)
+        {
+            case AircraftState.Parked:
+                // Stay parked (wait for StartTaxiOut call)
+                break;
+                
+            case AircraftState.TaxiOut:
+                UpdateTaxiOut(dt);
+                break;
+                
+            case AircraftState.Takeoff:
+                UpdateTakeoff(dt);
+                break;
+                
+            case AircraftState.Climb:
+                UpdateClimb(dt);
+                break;
+                
+            case AircraftState.Cruise:
+                UpdateCruise(dt);
+                break;
+                
+            case AircraftState.Downwind:
+                UpdateDownwind(dt);
+                break;
+                
+            case AircraftState.Base:
+                UpdateBase(dt);
+                break;
+                
+            case AircraftState.Final:
+                UpdateFinal(dt);
+                break;
+                
+            case AircraftState.Landing:
+                UpdateLanding(dt);
+                break;
+                
+            case AircraftState.Rollout:
+                UpdateRollout(dt);
+                break;
+                
+            case AircraftState.TaxiIn:
+                UpdateTaxiIn(dt);
+                break;
+                
+            case AircraftState.Complete:
+                // Done
+                break;
+        }
+        
+        // Send position to sim
+        SendPositionToSim(sc);
+    }
+    
+    private void UpdateTaxiOut(double dt)
+    {
+        if (_taxiPath == null || _currentWaypointIndex >= _taxiPath.Count)
+        {
+            // Reached end of taxi path
+            var lastNode = _taxiPath?[^1];
+            if (lastNode?.NodeType == "HSND")
+            {
+                _state = AircraftState.HoldingShort;
+                _stateEntryTime = DateTime.UtcNow;
+                _logger.LogInformation("▶ State: HoldingShort");
+            }
+            else if (AutoTakeoffAfterTaxi)
+            {
+                _state = AircraftState.Takeoff;
+                _stateEntryTime = DateTime.UtcNow;
+                _logger.LogInformation("▶ State: Takeoff");
+            }
+            return;
+        }
+        
+        var waypoint = _taxiPath[_currentWaypointIndex];
+        var dist = Distance(_currentLat, _currentLon, waypoint.Latitude, waypoint.Longitude);
+        
+        if (dist < WAYPOINT_REACHED_METERS)
+        {
+            _currentWaypointIndex++;
+            if (_currentWaypointIndex < _taxiPath.Count)
+            {
+                waypoint = _taxiPath[_currentWaypointIndex];
+            }
+            else
+            {
+                return;  // Will transition next frame
+            }
+        }
+        
+        // Move toward waypoint
+        var bearing = Bearing(_currentLat, _currentLon, waypoint.Latitude, waypoint.Longitude);
+        MoveToward(waypoint.Latitude, waypoint.Longitude, bearing, TAXI_SPEED_KTS, dt, onGround: true);
+    }
+    
+    private void UpdateTakeoff(double dt)
+    {
+        // Accelerate down runway
+        var timeInState = (DateTime.UtcNow - _stateEntryTime).TotalSeconds;
+        
+        if (timeInState < 15.0)  // 15 sec takeoff roll
+        {
+            // Accelerate
+            var speed = TAXI_SPEED_KTS + (TAKEOFF_SPEED_KTS - TAXI_SPEED_KTS) * (timeInState / 15.0);
+            var distMeters = speed * 0.514444 * dt;
+            
+            var dLat = (distMeters / 111320.0) * Math.Cos(_currentHeading * Math.PI / 180.0);
+            var dLon = (distMeters / (111320.0 * Math.Cos(_currentLat * Math.PI / 180.0))) * Math.Sin(_currentHeading * Math.PI / 180.0);
+            
+            _currentLat += dLat;
+            _currentLon += dLon;
+            
+            // Start rotation at ~10 sec
+            if (timeInState > 10.0)
+            {
+                _currentPitch = Math.Min(10.0, (timeInState - 10.0) * 2.0);  // pitch up to 10 deg
+                _currentAlt += 50.0 * dt;  // start climbing
+            }
+        }
+        else
+        {
+            // Airborne - transition to climb
+            _state = AircraftState.Climb;
+            _stateEntryTime = DateTime.UtcNow;
+            _targetAlt = PATTERN_ALTITUDE_FT;
+            _logger.LogInformation("▶ State: Climb to {Alt}ft", PATTERN_ALTITUDE_FT);
+        }
+    }
+    
+    private void UpdateClimb(double dt)
+    {
+        // Climb straight ahead
+        if (_currentAlt >= _targetAlt - 100)
+        {
+            _state = AircraftState.Cruise;
+            _stateEntryTime = DateTime.UtcNow;
+            _currentPitch = 0;
+            _logger.LogInformation("▶ State: Cruise");
+            
+            // Calculate pattern waypoints
+            CalculatePatternWaypoints();
+            return;
+        }
+        
+        var climbRate = 1500.0 / 60.0;  // ft/sec
+        _currentAlt += climbRate * dt;
+        _currentPitch = 8.0;
+        
+        var speed = CLIMB_SPEED_KTS * 0.514444;  // m/s
+        var distMeters = speed * dt;
+        
+        var dLat = (distMeters / 111320.0) * Math.Cos(_currentHeading * Math.PI / 180.0);
+        var dLon = (distMeters / (111320.0 * Math.Cos(_currentLat * Math.PI / 180.0))) * Math.Sin(_currentHeading * Math.PI / 180.0);
+        
+        _currentLat += dLat;
+        _currentLon += dLon;
+    }
+    
+    private void UpdateCruise(double dt)
+    {
+        // Fly straight for 30 seconds, then turn downwind
+        var timeInState = (DateTime.UtcNow - _stateEntryTime).TotalSeconds;
+        
+        if (timeInState > 30.0 && _downwindPoint.HasValue)
+        {
+            _state = AircraftState.Downwind;
+            _stateEntryTime = DateTime.UtcNow;
+            _targetLat = _downwindPoint.Value.Lat;
+            _targetLon = _downwindPoint.Value.Lon;
+            _logger.LogInformation("▶ State: Downwind");
+            return;
+        }
+        
+        var speed = CRUISE_SPEED_KTS * 0.514444;
+        var distMeters = speed * dt;
+        
+        var dLat = (distMeters / 111320.0) * Math.Cos(_currentHeading * Math.PI / 180.0);
+        var dLon = (distMeters / (111320.0 * Math.Cos(_currentLat * Math.PI / 180.0))) * Math.Sin(_currentHeading * Math.PI / 180.0);
+        
+        _currentLat += dLat;
+        _currentLon += dLon;
+    }
+    
+    private void UpdateDownwind(double dt)
+    {
+        if (!_downwindPoint.HasValue) return;
+        
+        var dist = Distance(_currentLat, _currentLon, _downwindPoint.Value.Lat, _downwindPoint.Value.Lon);
+        
+        if (dist < 300)  // 300m to downwind point
+        {
+            _state = AircraftState.Base;
+            _stateEntryTime = DateTime.UtcNow;
+            if (_basePoint.HasValue)
+            {
+                _targetLat = _basePoint.Value.Lat;
+                _targetLon = _basePoint.Value.Lon;
+            }
+            _logger.LogInformation("▶ State: Base");
+            return;
+        }
+        
+        var bearing = Bearing(_currentLat, _currentLon, _downwindPoint.Value.Lat, _downwindPoint.Value.Lon);
+        MoveToward(_downwindPoint.Value.Lat, _downwindPoint.Value.Lon, bearing, CRUISE_SPEED_KTS, dt, onGround: false);
+    }
+    
+    private void UpdateBase(double dt)
+    {
+        if (!_basePoint.HasValue) return;
+        
+        var dist = Distance(_currentLat, _currentLon, _basePoint.Value.Lat, _basePoint.Value.Lon);
+        
+        if (dist < 300)
+        {
+            _state = AircraftState.Final;
+            _stateEntryTime = DateTime.UtcNow;
+            if (_finalPoint.HasValue)
+            {
+                _targetLat = _finalPoint.Value.Lat;
+                _targetLon = _finalPoint.Value.Lon;
+            }
+            _logger.LogInformation("▶ State: Final");
+            return;
+        }
+        
+        var bearing = Bearing(_currentLat, _currentLon, _basePoint.Value.Lat, _basePoint.Value.Lon);
+        MoveToward(_basePoint.Value.Lat, _basePoint.Value.Lon, bearing, APPROACH_SPEED_KTS, dt, onGround: false);
+    }
+    
+    private void UpdateFinal(double dt)
+    {
+        if (!_finalPoint.HasValue) return;
+        
+        var dist = Distance(_currentLat, _currentLon, _finalPoint.Value.Lat, _finalPoint.Value.Lon);
+        
+        // Descend to runway
+        if (_currentAlt > 50)
+        {
+            var descentRate = 600.0 / 60.0;  // ft/sec
+            _currentAlt -= descentRate * dt;
+            _currentPitch = -3.0;
+        }
+        
+        if (dist < 100 || _currentAlt < 50)
+        {
+            _state = AircraftState.Landing;
+            _stateEntryTime = DateTime.UtcNow;
+            _logger.LogInformation("▶ State: Landing");
+            return;
+        }
+        
+        var bearing = Bearing(_currentLat, _currentLon, _finalPoint.Value.Lat, _finalPoint.Value.Lon);
+        MoveToward(_finalPoint.Value.Lat, _finalPoint.Value.Lon, bearing, APPROACH_SPEED_KTS, dt, onGround: false);
+    }
+    
+    private void UpdateLanding(double dt)
+    {
+        // Flare and touchdown
+        if (_currentAlt > 10)
+        {
+            var descentRate = 300.0 / 60.0;
+            _currentAlt -= descentRate * dt;
+            _currentPitch = -1.0;
+        }
+        else
+        {
+            _currentAlt = 10;
+            _currentPitch = 0;
+        }
+        
+        var speed = Math.Max(TAXI_SPEED_KTS, APPROACH_SPEED_KTS * (1.0 - (DateTime.UtcNow - _stateEntryTime).TotalSeconds / 10.0));
+        
+        var distMeters = speed * 0.514444 * dt;
+        var dLat = (distMeters / 111320.0) * Math.Cos(_currentHeading * Math.PI / 180.0);
+        var dLon = (distMeters / (111320.0 * Math.Cos(_currentLat * Math.PI / 180.0))) * Math.Sin(_currentHeading * Math.PI / 180.0);
+        
+        _currentLat += dLat;
+        _currentLon += dLon;
+        
+        if ((DateTime.UtcNow - _stateEntryTime).TotalSeconds > 15.0)
+        {
+            _state = AircraftState.Rollout;
+            _stateEntryTime = DateTime.UtcNow;
+            _logger.LogInformation("▶ State: Rollout");
+        }
+    }
+    
+    private void UpdateRollout(double dt)
+    {
+        // Decelerate to taxi speed
+        var timeInState = (DateTime.UtcNow - _stateEntryTime).TotalSeconds;
+        
+        if (timeInState > 10.0)
+        {
+            if (_taxiPath != null && _taxiPath.Count > 0)
+            {
+                _state = AircraftState.TaxiIn;
+                _stateEntryTime = DateTime.UtcNow;
+                _currentWaypointIndex = 0;
+                // Reverse taxi path for return
+                _taxiPath.Reverse();
+                _logger.LogInformation("▶ State: TaxiIn");
+            }
+            else
+            {
+                _state = AircraftState.Complete;
+                _logger.LogInformation("▶ State: Complete");
+            }
+            return;
+        }
+        
+        var speed = TAXI_SPEED_KTS;
+        var distMeters = speed * 0.514444 * dt;
+        
+        var dLat = (distMeters / 111320.0) * Math.Cos(_currentHeading * Math.PI / 180.0);
+        var dLon = (distMeters / (111320.0 * Math.Cos(_currentLat * Math.PI / 180.0))) * Math.Sin(_currentHeading * Math.PI / 180.0);
+        
+        _currentLat += dLat;
+        _currentLon += dLon;
+    }
+    
+    private void UpdateTaxiIn(double dt)
+    {
+        if (_taxiPath == null || _currentWaypointIndex >= _taxiPath.Count)
+        {
+            _state = AircraftState.Complete;
+            _logger.LogInformation("✅ Flight cycle complete!");
+            return;
+        }
+        
+        var waypoint = _taxiPath[_currentWaypointIndex];
+        var dist = Distance(_currentLat, _currentLon, waypoint.Latitude, waypoint.Longitude);
+        
+        if (dist < WAYPOINT_REACHED_METERS)
+        {
+            _currentWaypointIndex++;
+            if (_currentWaypointIndex < _taxiPath.Count)
+            {
+                waypoint = _taxiPath[_currentWaypointIndex];
+            }
+            else
+            {
+                return;
+            }
+        }
+        
+        var bearing = Bearing(_currentLat, _currentLon, waypoint.Latitude, waypoint.Longitude);
+        MoveToward(waypoint.Latitude, waypoint.Longitude, bearing, TAXI_SPEED_KTS, dt, onGround: true);
+    }
+    
+    private void MoveToward(double targetLat, double targetLon, double bearing, double speedKts, double dt, bool onGround)
+    {
+        var speedMs = speedKts * 0.514444;
+        var distMeters = speedMs * dt;
+        
+        var dLat = (distMeters / 111320.0) * Math.Cos(bearing * Math.PI / 180.0);
+        var dLon = (distMeters / (111320.0 * Math.Cos(_currentLat * Math.PI / 180.0))) * Math.Sin(bearing * Math.PI / 180.0);
+        
+        _currentLat += dLat;
+        _currentLon += dLon;
+        
+        // Smooth heading
+        var headingDiff = bearing - _currentHeading;
+        if (headingDiff > 180) headingDiff -= 360;
+        if (headingDiff < -180) headingDiff += 360;
+        
+        var maxTurn = (onGround ? 15.0 : 3.0) * dt;
+        headingDiff = Math.Clamp(headingDiff, -maxTurn, maxTurn);
+        _currentHeading += headingDiff;
+        
+        if (_currentHeading < 0) _currentHeading += 360;
+        if (_currentHeading >= 360) _currentHeading -= 360;
+        
+        if (!onGround)
+        {
+            _currentBank = Math.Clamp(headingDiff * 3.0, -25.0, 25.0);
+        }
+        else
+        {
+            _currentBank = 0;
+        }
+    }
+    
+    private void SendPositionToSim(SimConnect sc)
+    {
+        var posData = new AircraftPositionData
+        {
+            Latitude = _currentLat,
+            Longitude = _currentLon,
+            Altitude = _currentAlt,
+            Pitch = _currentPitch,
+            Bank = _currentBank,
+            Heading = _currentHeading,
+            OnGround = (_state == AircraftState.Parked || _state == AircraftState.TaxiOut || _state == AircraftState.Rollout || _state == AircraftState.TaxiIn) ? 1 : 0
+        };
+        
+        sc.SetDataOnSimObject(DataDefinition.AircraftPosition, _aircraftObjectId!.Value, SIMCONNECT_DATA_SET_FLAG.DEFAULT, posData);
+        
+        var speed = (_state == AircraftState.TaxiOut || _state == AircraftState.TaxiIn) ? TAXI_SPEED_KTS :
+                    (_state == AircraftState.Takeoff) ? TAKEOFF_SPEED_KTS :
+                    (_state == AircraftState.Climb) ? CLIMB_SPEED_KTS :
+                    (_state == AircraftState.Final || _state == AircraftState.Landing) ? APPROACH_SPEED_KTS :
+                    CRUISE_SPEED_KTS;
+        
+        var velData = new AircraftVelocityData
+        {
+            VelocityBodyX = speed * 0.514444,
+            VelocityBodyY = 0,
+            VelocityBodyZ = 0
+        };
+        
+        sc.SetDataOnSimObject(DataDefinition.AircraftVelocity, _aircraftObjectId!.Value, SIMCONNECT_DATA_SET_FLAG.DEFAULT, velData);
+    }
+    
+    private void CalculatePatternWaypoints()
+    {
+        // Simple rectangular pattern
+        // Downwind: 2nm parallel to runway, opposite direction
+        // Base: 1nm perpendicular
+        // Final: aligned with runway
+        
+        var patternDistNm = 2.0;
+        var patternDistMeters = patternDistNm * 1852.0;
+        
+        // Downwind: fly perpendicular left, then parallel opposite
+        var perpHeading = (_currentHeading - 90 + 360) % 360;
+        var downwindLat = _currentLat + (patternDistMeters / 111320.0) * Math.Cos(perpHeading * Math.PI / 180.0);
+        var downwindLon = _currentLon + (patternDistMeters / (111320.0 * Math.Cos(_currentLat * Math.PI / 180.0))) * Math.Sin(perpHeading * Math.PI / 180.0);
+        
+        _downwindPoint = (downwindLat, downwindLon);
+        
+        // Base: turn back toward runway
+        var baseHeading = (_currentHeading + 180) % 360;
+        var baseLat = downwindLat + (patternDistMeters / 111320.0) * Math.Cos(baseHeading * Math.PI / 180.0);
+        var baseLon = downwindLon + (patternDistMeters / (111320.0 * Math.Cos(downwindLat * Math.PI / 180.0))) * Math.Sin(baseHeading * Math.PI / 180.0);
+        
+        _basePoint = (baseLat, baseLon);
+        
+        // Final: turn onto runway heading
+        var finalDist = 3000.0;  // 3km final
+        var finalLat = baseLat + (finalDist / 111320.0) * Math.Cos(perpHeading * Math.PI / 180.0);
+        var finalLon = baseLon + (finalDist / (111320.0 * Math.Cos(baseLat * Math.PI / 180.0))) * Math.Sin(perpHeading * Math.PI / 180.0);
+        
+        _finalPoint = (finalLat, finalLon);
+        
+        _logger.LogInformation("Pattern calculated: Downwind {DLat:F4},{DLon:F4} Base {BLat:F4},{BLon:F4} Final {FLat:F4},{FLon:F4}",
+            downwindLat, downwindLon, baseLat, baseLon, finalLat, finalLon);
+    }
+    
+    private double Distance(double lat1, double lon1, double lat2, double lon2)
+    {
+        const double R = 6371000.0;
+        var dLat = (lat2 - lat1) * Math.PI / 180.0;
+        var dLon = (lon2 - lon1) * Math.PI / 180.0;
+        var a = Math.Sin(dLat / 2) * Math.Sin(dLat / 2) +
+                Math.Cos(lat1 * Math.PI / 180.0) * Math.Cos(lat2 * Math.PI / 180.0) *
+                Math.Sin(dLon / 2) * Math.Sin(dLon / 2);
+        var c = 2 * Math.Atan2(Math.Sqrt(a), Math.Sqrt(1 - a));
+        return R * c;
+    }
+    
+    private double Bearing(double lat1, double lon1, double lat2, double lon2)
+    {
+        var dLon = (lon2 - lon1) * Math.PI / 180.0;
+        var lat1Rad = lat1 * Math.PI / 180.0;
+        var lat2Rad = lat2 * Math.PI / 180.0;
+        var y = Math.Sin(dLon) * Math.Cos(lat2Rad);
+        var x = Math.Cos(lat1Rad) * Math.Sin(lat2Rad) -
+                Math.Sin(lat1Rad) * Math.Cos(lat2Rad) * Math.Cos(dLon);
+        var bearing = Math.Atan2(y, x) * 180.0 / Math.PI;
+        return (bearing + 360.0) % 360.0;
+    }
+    
+    public void Despawn()
+    {
+        if (_aircraftObjectId.HasValue)
+        {
+            var objectId = _aircraftObjectId.Value;
+            _simConnect.Enqueue(sc =>
+            {
+                try
+                {
+                    sc.AIRemoveObject(objectId, DataRequest.SetPosition);
+                    _logger.LogInformation("Aircraft despawned");
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Failed to despawn");
+                }
+            });
+        }
+        
+        _aircraftObjectId = null;
+        _state = AircraftState.NotSpawned;
+    }    
+    public (double Lat, double Lon)? GetCurrentPosition()
+    {
+        if (!_aircraftObjectId.HasValue) return null;
+        return (_currentLat, _currentLon);
+    }
+}
+

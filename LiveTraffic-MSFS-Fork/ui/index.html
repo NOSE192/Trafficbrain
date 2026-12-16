@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="ru" data-lang="">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LiveTraffic MSFS</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="map-light">
+
+<header class="top">
+  <div class="brand">
+    <svg viewBox="0 0 24 24" class="logo" aria-hidden="true"><use href="#plane"/></svg>
+    <span class="name">livetraffic<span>msfs</span></span>
+  </div>
+  <div class="search">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.5 14h-.8l-.3-.3A6.5 6.5 0 1 0 14 15.5l.3.3v.8l5 5 1.5-1.5-5-5zm-6 0a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9z"/></svg>
+    <input id="q" placeholder="Найти рейс, самолёт или регистрацию" autocomplete="off">
+    <div id="suggest" class="suggest" hidden></div>
+  </div>
+  <nav class="status">
+    <span class="st" id="pSim"><i></i><span>MSFS</span></span>
+    <span class="st" id="pSrc"><i></i><span>Данные</span></span>
+    <span class="st" id="pQnh"><i></i><span>QNH</span></span>
+    <span class="st home" id="pHome" hidden><svg viewBox="0 0 24 24"><use href="#plane"/></svg><span></span></span>
+    <span class="count"><b id="pShown">0</b><span id="pCnt">в симуляторе</span><span class="buf" id="pBuf" hidden></span></span>
+  </nav>
+</header>
+
+<main>
+  <div id="map"></div>
+
+  <!-- buffering notice -->
+  <div id="buffer" class="buffer" role="status" aria-live="polite" hidden>
+    <div class="spin" aria-hidden="true"></div>
+    <div class="btxt"><b id="bufTitle"></b><span id="bufSub"></span></div>
+    <div class="bbar"><i id="bufBar"></i></div>
+  </div>
+
+  <!-- no models: the Community folder was not found -->
+  <div id="modelsWarn" class="buffer warnbox" role="alert" hidden>
+    <div class="btxt"><b>Самолёты не будут показаны</b><span id="mwSub"></span></div>
+    <button type="button" class="primary" id="bPickCommunity">Выбрать папку Community</button>
+  </div>
+
+  <!-- flight panel (left) -->
+  <section id="card" class="card" hidden>
+    <div class="card-head">
+      <div class="ch-left">
+        <div class="cs" id="cCs"></div>
+        <div class="sub" id="cSub"></div>
+      </div>
+      <button class="x" id="cClose" aria-label="Закрыть"><svg viewBox="0 0 24 24"><path d="M19 6.4 17.6 5 12 10.6 6.4 5 5 6.4 10.6 12 5 17.6 6.4 19 12 13.4 17.6 19 19 17.6 13.4 12z"/></svg></button>
+    </div>
+    <div class="hero">
+      <svg viewBox="0 0 24 24" class="hero-plane" aria-hidden="true"><use href="#plane"/></svg>
+      <div class="hero-type" id="cType"></div>
+      <div class="hero-model" id="cModelShort"></div>
+      <span class="badge" id="cBadge"></span>
+    </div>
+    <div class="phasebar">
+      <div class="pb-phase" id="cPhase"></div>
+      <div class="pb-proc" id="cProcShort"></div>
+    </div>
+    <div class="card-body">
+      <div class="sec">
+        <h5>Данные полёта</h5>
+        <div class="grid" id="cGrid"></div>
+      </div>
+      <div class="sec">
+        <h5>Самолёт</h5>
+        <div class="grid" id="cAc"></div>
+      </div>
+      <div class="sec">
+        <h5>Аэропорт</h5>
+        <div class="rows" id="cProc"></div>
+      </div>
+    </div>
+    <div class="card-foot">
+      <button id="cFollow"><svg viewBox="0 0 24 24"><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zm9 3h-2.1A7 7 0 0 0 13 5.1V3h-2v2.1A7 7 0 0 0 5.1 11H3v2h2.1a7 7 0 0 0 5.9 5.9V21h2v-2.1a7 7 0 0 0 5.9-5.9H21v-2zm-9 6a5 5 0 1 1 0-10 5 5 0 0 1 0 10z"/></svg><span>Следить</span></button>
+      <button id="cMark"><svg viewBox="0 0 24 24"><path d="M6 3h12v18l-6-4-6 4z"/></svg><span>Метка</span></button>
+      <button id="cCenter"><svg viewBox="0 0 24 24"><path d="M12 2a7 7 0 0 0-7 7c0 5.3 7 13 7 13s7-7.7 7-13a7 7 0 0 0-7-7zm0 9.5a2.5 2.5 0 1 1 0-5 2.5 2.5 0 0 1 0 5z"/></svg><span>На карте</span></button>
+    </div>
+    <div class="card-foot ctl" aria-label="Управление самолётом">
+      <button id="cHide" title="Убрать из симулятора, но оставить на карте. Вернуть — этой же кнопкой"><svg viewBox="0 0 24 24"><path d="M12 7a5 5 0 0 1 4.6 7l2.9 2.9A11.8 11.8 0 0 0 23 12 11.8 11.8 0 0 0 7.1 5.6L9.3 7.8A5 5 0 0 1 12 7zM2 4.3l2.7 2.7A11.8 11.8 0 0 0 1 12a11.8 11.8 0 0 0 15.3 6.7l3.4 3.3 1.3-1.3L3.3 3zM12 17a5 5 0 0 1-5-5c0-.8.2-1.5.5-2.1l1.6 1.6-.1.5a3 3 0 0 0 3 3l.5-.1 1.6 1.6c-.6.3-1.3.5-2.1.5z"/></svg><span id="cHideLbl">Скрыть</span></button>
+      <button id="cDelete" class="danger" title="Удалить из симулятора и больше не показывать в этой сессии"><svg viewBox="0 0 24 24"><path d="M6 7h12l-1 14H7zM9 3h6l1 2h4v2H4V5h4z"/></svg><span>Удалить</span></button>
+    </div>
+  </section>
+
+  <!-- right panel: list / settings / log -->
+  <aside id="drawer" class="drawer" hidden>
+    <div class="drawer-head">
+      <h3 id="dTitle"></h3>
+      <button class="x" id="dClose" aria-label="Закрыть"><svg viewBox="0 0 24 24"><path d="M19 6.4 17.6 5 12 10.6 6.4 5 5 6.4 10.6 12 5 17.6 6.4 19 12 13.4 17.6 19 19 17.6 13.4 12z"/></svg></button>
+    </div>
+    <div class="pane" id="pane-list">
+      <div class="ctlbox" id="ctlBox" hidden>
+        <h6>Скрытые и удалённые</h6>
+        <ul class="resv" id="ctlList"></ul>
+      </div>
+      <table class="list">
+        <thead><tr><th>Рейс</th><th>Тип</th><th>Фаза</th><th class="r">Высота</th><th class="r">Скор.</th><th class="r">NM</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <div class="pane" id="pane-settings">
+      <form id="form" autocomplete="off"></form>
+      <div class="formbar">
+        <span id="saveMsg" class="msg"></span>
+        <button id="bSave" class="primary">Сохранить</button>
+      </div>
+    </div>
+    <div class="pane" id="pane-log">
+      <pre id="log" class="log"></pre>
+    </div>
+  </aside>
+
+  <!-- map controls (right) -->
+  <div class="mapbtns">
+    <div class="grp">
+      <button id="bZoomIn" title="Приблизить"><svg viewBox="0 0 24 24"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6z"/></svg></button>
+      <button id="bZoomOut" title="Отдалить"><svg viewBox="0 0 24 24"><path d="M19 13H5v-2h14z"/></svg></button>
+    </div>
+    <button id="bCenter" class="solo" title="К моему самолёту"><svg viewBox="0 0 24 24"><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zm9 3h-2.1A7 7 0 0 0 13 5.1V3h-2v2.1A7 7 0 0 0 5.1 11H3v2h2.1a7 7 0 0 0 5.9 5.9V21h2v-2.1a7 7 0 0 0 5.9-5.9H21v-2zm-9 6a5 5 0 1 1 0-10 5 5 0 0 1 0 10z"/></svg></button>
+  </div>
+</main>
+
+<!-- bottom toolbar -->
+<footer class="toolbar">
+  <div class="tb-group">
+    <button data-open="settings"><svg viewBox="0 0 24 24"><path d="M19.4 13a7.6 7.6 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7 7 0 0 0-1.7-1L15 3h-4l-.4 2.9a7 7 0 0 0-1.7 1l-2.5-1-2 3.5L6.6 11a7.6 7.6 0 0 0 0 2l-2.1 1.6 2 3.5 2.5-1a7 7 0 0 0 1.7 1L11 21h4l.4-2.9a7 7 0 0 0 1.7-1l2.5 1 2-3.5zM13 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z" transform="translate(-1 0)"/></svg><span>Настройки</span></button>
+    <button data-open="list"><svg viewBox="0 0 24 24"><path d="M3 5h18v2H3zm0 6h18v2H3zm0 6h18v2H3z"/></svg><span>Трафик</span></button>
+    <button data-open="log"><svg viewBox="0 0 24 24"><path d="M4 4h16v2H4zm0 4h10v2H4zm0 4h16v2H4zm0 4h10v2H4z"/></svg><span>Журнал</span></button>
+    <button id="bMap"><svg viewBox="0 0 24 24"><path d="m20.5 3-.2.1L15 5.1 9 3 3.4 4.9c-.2.1-.4.3-.4.5v15.1c0 .3.2.5.5.5l.2-.1L9 18.9l6 2.1 5.6-1.9c.2-.1.4-.3.4-.5V3.5c0-.3-.2-.5-.5-.5zM15 19l-6-2.1V5l6 2.1z"/></svg><span id="bMapLbl">Карта</span></button>
+    <button id="bAirports" class="on"><svg viewBox="0 0 24 24"><path d="M21 16v-2l-8-5V3.5a1.5 1.5 0 0 0-3 0V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5z"/></svg><span>Аэропорты</span></button>
+    <button id="bLabels" class="on"><svg viewBox="0 0 24 24"><path d="M21.4 11.6 12.4 2.6A2 2 0 0 0 11 2H4a2 2 0 0 0-2 2v7c0 .6.2 1.1.6 1.4l9 9a2 2 0 0 0 2.8 0l7-7a2 2 0 0 0 0-2.8zM5.5 7A1.5 1.5 0 1 1 7 5.5 1.5 1.5 0 0 1 5.5 7z"/></svg><span>Позывные</span></button>
+  </div>
+  <div class="tb-group right">
+    <button id="bNearest" title="Выбрать ближайший к вам самолёт в симуляторе (чтобы скрыть или удалить его)"><svg viewBox="0 0 24 24"><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zm9 3h-2.1A7 7 0 0 0 13 5.1V3h-2v2.1A7 7 0 0 0 5.1 11H3v2h2.1a7 7 0 0 0 5.9 5.9V21h2v-2.1a7 7 0 0 0 5.9-5.9H21v-2zm-9 6a5 5 0 1 1 0-10 5 5 0 0 1 0 10z"/></svg><span>Ближайший</span></button>
+    <button id="bMyStand" title="Убрать трафик со стоянки, где стоит мой самолёт"><svg viewBox="0 0 24 24"><path d="M6 3h7a6 6 0 0 1 0 12H9v6H6zm3 3v6h4a3 3 0 0 0 0-6z"/></svg><span>Моя стоянка</span></button>
+    <button id="bMark"><svg viewBox="0 0 24 24"><path d="M6 3h12v18l-6-4-6 4z"/></svg><span>Метка</span></button>
+    <button id="bPause"><svg viewBox="0 0 24 24"><path d="M7 5h4v14H7zm6 0h4v14h-4z"/></svg><span id="bPauseLbl">Пауза</span></button>
+    <button id="bRemove" class="danger"><svg viewBox="0 0 24 24"><path d="M6 7h12l-1 14H7zM9 3h6l1 2h4v2H4V5h4z"/></svg><span>Удалить все</span></button>
+    <button id="bLogs"><svg viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span>Логи</span></button>
+    <span class="ver" id="ver"></span>
+  </div>
+</footer>
+
+<dialog id="dMark">
+  <form method="dialog">
+    <h3>Метка в лог</h3>
+    <p>Коротко опишите, что увидели — это попадёт в лог вместе со снимком всех самолётов.</p>
+    <input id="markNote" placeholder="Например: DLH4AB прыгнул на рулении" maxlength="200">
+    <div class="dbtn"><button value="cancel">Отмена</button><button value="ok" class="primary">Сохранить метку</button></div>
+  </form>
+</dialog>
+
+<!-- shared aircraft silhouette (top view, nose up) -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="plane" viewBox="0 0 24 24">
+    <path d="M12 1.6c.7 0 1.1.8 1.1 1.8v5.5l8.4 5v1.8l-8.4-2.6v5.1l2.3 1.7v1.4L12 20.4l-3.4 1v-1.4l2.3-1.7v-5.1l-8.4 2.6V14l8.4-5V3.4c0-1 .4-1.8 1.1-1.8z"/>
+  </symbol>
+  <!-- map markers by aircraft class (ac-*) are generated by app.js -->
+</svg>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="i18n.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,869 @@
+using System.Globalization;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Shapes;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
+using Serilog;
+using TrafficBrain.AirportData;
+using TrafficBrain.SimInterface;
+
+namespace TrafficBrain.Core;
+
+/// <summary>
+/// TrafficBrain H4 phase testing.
+///
+/// Fixes versus the previous version:
+///  - TAXI no longer invents a straight-line "fake path". It routes with A*
+///    over the repaired taxi graph from a parking node (P) to a hold-short
+///    node (HSND), draws the route on the minimap before spawning, and only
+///    accepts a parking/hold-short pair that actually has a route.
+///  - TAKEOFF / LANDING called StartTaxiOut(), which silently did nothing
+///    without a taxi path: the aircraft stayed Parked and the map marker
+///    never moved. They now call StartTakeoff() / StartFinalApproach(), and
+///    landing spawns airborne on a 5 km final instead of on the ground.
+///  - Runway spawn points were wrong (41.2881, 2.0729 is not a threshold of
+///    anything at LEBL, and the true runway heading is about 65.5 degrees,
+///    not 70). Runway ends now come from the Little Navmap DB via
+///    AirportDataRepository.GetRunways(), with the heading derived from the
+///    primary->secondary end bearing.
+///  - The minimap now uses a world-metres layer with a scale/translate
+///    transform. Follow mode only updates the transform, instead of
+///    rebuilding thousands of Line shapes, and the projection is no longer
+///    anisotropic. One 33 ms timer drives every phase; phase starts are
+///    scheduled on the UI thread instead of Task.Delay thread-pool threads.
+/// </summary>
+public class ProgramH4
+{
+    private enum Phase { None, Taxi, Takeoff, Landing }
+
+    private static SimConnectClient? _simConnect;
+    private static AircraftManager? _aircraftManager;
+    private static Airport? _airport;
+    private static List<Parking>? _parkings;
+    private static Dictionary<string, TaxiNode>? _taxiNodes;
+    private static List<TaxiEdge>? _taxiEdges;
+    private static PreparedTaxiGraph? _taxiGraph;
+
+    private static Phase _phase = Phase.None;
+    private static volatile bool _phaseRunning;
+    private static volatile bool _paused;
+    private static bool _definitionsRegistered;
+    private static DateTime? _pendingStartAt;
+    private static Action? _pendingStart;
+    private static DateTime? _completionAt;
+
+    // Map state: world coordinates are metres east/north of the airport
+    // reference point, with Y negated so north is up on the canvas.
+    private static Canvas? _mapCanvas;
+    private static Canvas? _worldLayer;
+    private static Ellipse? _aircraftMarker;
+    private static Polyline? _routeLine;
+    private static readonly List<Line> _mapLines = new();
+    private static double _originLat;
+    private static double _originLon;
+    private static double _centerX;          // world metres
+    private static double _centerY;
+    private static double _pixelsPerMeter = 0.05;
+    private static bool _followAircraft = true;
+    private static bool _mapBuilt;
+
+    // Runway ends derived from the Little Navmap DB at startup.
+    private static readonly List<(string Name, double Lat, double Lon, double Heading)> _runwayEnds = new();
+    private static double _groundAltitudeFt = 14.0;
+
+    [STAThread]
+    public static void Main(string[] args)
+    {
+        try
+        {
+            var configuration = new ConfigurationBuilder()
+                .SetBasePath(AppDomain.CurrentDomain.BaseDirectory)
+                .AddJsonFile("appsettings.json", optional: false)
+                .Build();
+
+            var logPath = "logs/trafficbrain-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".log";
+
+            Log.Logger = new LoggerConfiguration()
+                .MinimumLevel.Debug()
+                .WriteTo.File(logPath, rollOnFileSizeLimit: false, retainedFileCountLimit: 30,
+                    outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} [{Level:u3}] {Message:lj}{NewLine}{Exception}")
+                .CreateLogger();
+
+            Log.Information("=== TrafficBrain H4 - Phase Testing ===");
+
+            var loggerFactory = LoggerFactory.Create(builder => builder.AddSerilog(dispose: true));
+
+            var dbPath = configuration["AirportData:LittleNavmapDbPath"] ??
+                         @"C:\Users\User\AppData\Roaming\ABarthel\little_navmap_db\little_navmap_msfs24.sqlite";
+
+            var airportRepo = new AirportDataRepository(dbPath, loggerFactory.CreateLogger<AirportDataRepository>());
+            var testAirport = configuration["AirportData:TestAirport"] ?? "LEBL";
+
+            _airport = airportRepo.GetAirport(testAirport);
+            if (_airport == null)
+            {
+                Log.Error("Airport {Airport} not found!", testAirport);
+                MessageBox.Show($"Airport {testAirport} not found!", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                return;
+            }
+
+            _originLat = _airport.Latitude;
+            _originLon = _airport.Longitude;
+
+            Log.Information("Airport: {Name} ({Ident})", _airport.Name, _airport.Ident);
+
+            var taxiPaths = airportRepo.GetTaxiPaths(_airport.AirportId);
+            _parkings = airportRepo.GetParkings(_airport.AirportId);
+
+            var graphBuilder = new TaxiGraphBuilder(loggerFactory.CreateLogger<TaxiGraphBuilder>());
+            (_taxiNodes, _taxiEdges) = graphBuilder.BuildGraph(taxiPaths, _parkings);
+
+            Log.Information("Loaded: {Parkings} parkings, {Nodes} taxi nodes, {Edges} edges",
+                _parkings.Count, _taxiNodes.Count, _taxiEdges.Count);
+
+            // Repair + index the graph once. Diagnostics (merged nodes,
+            // components, bridges) go to the log; check them first if taxi
+            // routing still looks wrong.
+            var pathfinder = new TaxiPathfinder(loggerFactory.CreateLogger<TaxiPathfinder>());
+            _taxiGraph = pathfinder.Prepare(_taxiNodes, _taxiEdges);
+
+            _groundAltitudeFt = _airport.Altitude > 0 ? _airport.Altitude : 14.0;
+
+            foreach (var runway in airportRepo.GetRunways(_airport.AirportId))
+            {
+                var primaryHeading = Bearing(runway.PrimaryLatitude, runway.PrimaryLongitude,
+                                             runway.SecondaryLatitude, runway.SecondaryLongitude);
+                var endDistance = PreparedTaxiGraph.DistanceMeters(
+                    runway.PrimaryLatitude, runway.PrimaryLongitude,
+                    runway.SecondaryLatitude, runway.SecondaryLongitude);
+
+                if (runway.Length > 0 && Math.Abs(endDistance - runway.Length) > runway.Length * 0.2)
+                {
+                    Log.Warning(
+                        "Runway {RunwayId}: end-to-end distance {EndDistance:F0} m differs from " +
+                        "DB length {Length:F0} m; primary/secondary coordinates may not be thresholds",
+                        runway.RunwayId, endDistance, runway.Length);
+                }
+
+                _runwayEnds.Add(($"RWY{runway.RunwayId} primary",
+                                 runway.PrimaryLatitude, runway.PrimaryLongitude, primaryHeading));
+                _runwayEnds.Add(($"RWY{runway.RunwayId} secondary",
+                                 runway.SecondaryLatitude, runway.SecondaryLongitude,
+                                 (primaryHeading + 180.0) % 360.0));
+            }
+            Log.Information("Loaded {Count} runway ends, ground altitude {Alt:F0} ft",
+                            _runwayEnds.Count, _groundAltitudeFt);
+
+            _simConnect = new SimConnectClient(loggerFactory.CreateLogger<SimConnectClient>(), "TrafficBrain-H4");
+            _aircraftManager = new AircraftManager(loggerFactory.CreateLogger<AircraftManager>(), _simConnect);
+            _aircraftManager.SetGroundAltitudeFt(_groundAltitudeFt);
+
+            // Kinematics run on the SimConnect pump thread, synchronised to
+            // the simulator's visual frame. The UI timer below only refreshes
+            // text/marker and checks phase completion.
+            _simConnect.VisualFrame += () =>
+            {
+                if (_phaseRunning && !_paused)
+                    _aircraftManager?.UpdateKinematics();
+            };
+            _aircraftManager.AutoTakeoffAfterTaxi = false;
+
+            _simConnect.AircraftSpawned += (s, e) =>
+            {
+                Log.Information("Aircraft spawned: ObjectId={ObjectId}", e.ObjectId);
+                _aircraftManager?.OnAircraftSpawned(e.ObjectId, e.RequestId);
+            };
+
+            _simConnect.ExceptionReceived += (s, msg) =>
+            {
+                Log.Warning("SimConnect exception: {Message}", msg);
+                if (msg.Contains("CREATE_OBJECT_FAILED"))
+                    _aircraftManager?.OnSpawnFailed();
+            };
+
+            _simConnect.Start();
+
+            var app = new Application();
+            var window = new Window { Title = "TrafficBrain H4 - Phase Testing", Width = 1000, Height = 700 };
+
+            var mainGrid = new Grid();
+            mainGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(400) });
+            mainGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var leftPanel = new StackPanel { Margin = new Thickness(20) };
+
+            var statusText = new TextBlock
+            {
+                Text = $"TrafficBrain H4 - Phase Testing\n\n" +
+                       $"Airport: {_airport.Name} ({_airport.Ident})\n" +
+                       $"Taxi graph: {_taxiGraph.NodeCount} nodes, " +
+                       $"{_taxiGraph.ComponentCount} component(s), " +
+                       $"{_taxiGraph.BridgeCount} bridge(s)\n\n" +
+                       "Test phases (independent):\n" +
+                       "  TAXI: Parking -> Hold short (A* route)\n" +
+                       "  TAKEOFF: Threshold -> Airborne\n" +
+                       "  LANDING: 5 km final -> Rollout\n\n" +
+                       "Waiting for SimConnect...",
+                TextWrapping = TextWrapping.Wrap,
+                FontSize = 11,
+                Margin = new Thickness(0, 0, 0, 10)
+            };
+
+            var stateText = new TextBlock
+            {
+                Text = "State: Not started",
+                FontSize = 13,
+                FontWeight = FontWeights.Bold,
+                Margin = new Thickness(0, 10, 0, 10)
+            };
+
+            var coordText = new TextBlock
+            {
+                Text = "Position: --",
+                FontSize = 11,
+                Margin = new Thickness(0, 5, 0, 10)
+            };
+
+            Button MakeButton(string content) => new()
+            {
+                Content = content,
+                Width = 100,
+                Height = 32,
+                Margin = new Thickness(0, 0, 6, 6)
+            };
+
+            var taxiButton = MakeButton("TAXI Phase");
+            var takeoffButton = MakeButton("TAKEOFF");
+            var landingButton = MakeButton("LANDING");
+            taxiButton.IsEnabled = takeoffButton.IsEnabled = landingButton.IsEnabled = false;
+
+            var stopButton = MakeButton("Pause");
+            var resetButton = MakeButton("Reset");
+            stopButton.IsEnabled = resetButton.IsEnabled = false;
+
+            var zoomInButton = MakeButton("Zoom In (+)");
+            var zoomOutButton = MakeButton("Zoom Out (-)");
+            var closeButton = MakeButton("Close");
+
+            var followCheckBox = new CheckBox
+            {
+                Content = "Follow aircraft on map",
+                IsChecked = true,
+                Margin = new Thickness(0, 6, 0, 6)
+            };
+
+            var phaseRow = new WrapPanel();
+            phaseRow.Children.Add(taxiButton);
+            phaseRow.Children.Add(takeoffButton);
+            phaseRow.Children.Add(landingButton);
+
+            var controlRow = new WrapPanel();
+            controlRow.Children.Add(stopButton);
+            controlRow.Children.Add(resetButton);
+
+            var zoomRow = new WrapPanel();
+            zoomRow.Children.Add(zoomInButton);
+            zoomRow.Children.Add(zoomOutButton);
+            zoomRow.Children.Add(closeButton);
+
+            leftPanel.Children.Add(statusText);
+            leftPanel.Children.Add(stateText);
+            leftPanel.Children.Add(coordText);
+            leftPanel.Children.Add(phaseRow);
+            leftPanel.Children.Add(controlRow);
+            leftPanel.Children.Add(followCheckBox);
+            leftPanel.Children.Add(zoomRow);
+
+            Grid.SetColumn(leftPanel, 0);
+            mainGrid.Children.Add(leftPanel);
+
+            var mapBorder = new Border
+            {
+                Background = new SolidColorBrush(Color.FromRgb(30, 30, 30)),
+                BorderBrush = Brushes.Gray,
+                BorderThickness = new Thickness(1),
+                Margin = new Thickness(10)
+            };
+
+            _mapCanvas = new Canvas
+            {
+                Background = new SolidColorBrush(Color.FromRgb(40, 40, 40)),
+                ClipToBounds = true
+            };
+            _worldLayer = new Canvas();
+            _mapCanvas.Children.Add(_worldLayer);
+
+            mapBorder.Child = _mapCanvas;
+            Grid.SetColumn(mapBorder, 1);
+            mainGrid.Children.Add(mapBorder);
+
+            window.Content = mainGrid;
+
+            void SetPhaseButtonsEnabled(bool enabled)
+            {
+                taxiButton.IsEnabled = enabled;
+                takeoffButton.IsEnabled = enabled;
+                landingButton.IsEnabled = enabled;
+            }
+
+            void EnsureDefinitionsRegistered()
+            {
+                if (_definitionsRegistered) return;
+                _definitionsRegistered = true;
+                _aircraftManager?.RegisterDataDefinitions();
+            }
+
+            void OnConnected()
+            {
+                EnsureDefinitionsRegistered();
+                window.Dispatcher.Invoke(() =>
+                {
+                    SetPhaseButtonsEnabled(true);
+                    statusText.Text = statusText.Text.Replace(
+                        "Waiting for SimConnect...",
+                        "SimConnect connected! Select a phase to test.");
+                });
+            }
+
+            _simConnect.Connected += (s, e) =>
+            {
+                try { OnConnected(); }
+                catch (Exception ex) { Log.Error(ex, "Failed to handle Connected event"); }
+            };
+
+            var connectionPollTimer = new System.Windows.Threading.DispatcherTimer
+            {
+                Interval = TimeSpan.FromMilliseconds(100)
+            };
+            var pollAttempts = 0;
+            connectionPollTimer.Tick += (s, e) =>
+            {
+                pollAttempts++;
+                if (!_definitionsRegistered && _simConnect is { IsConnected: true })
+                {
+                    OnConnected();
+                    connectionPollTimer.Stop();
+                }
+                if (pollAttempts >= 100)
+                    connectionPollTimer.Stop();
+            };
+            connectionPollTimer.Start();
+
+            followCheckBox.Checked += (s, e) => _followAircraft = true;
+            followCheckBox.Unchecked += (s, e) => _followAircraft = false;
+
+            zoomInButton.Click += (s, e) => Zoom(1.6);
+            zoomOutButton.Click += (s, e) => Zoom(1.0 / 1.6);
+
+            void BeginPhase(Phase phase, string statusLine)
+            {
+                _phase = phase;
+                _phaseRunning = true;
+                _paused = false;
+                _pendingStart = null;
+                _pendingStartAt = null;
+                _completionAt = null;
+                stopButton.Content = "Pause";
+                stopButton.IsEnabled = true;
+                resetButton.IsEnabled = false;
+                SetPhaseButtonsEnabled(false);
+                statusText.Text += "\n\n" + statusLine;
+            }
+
+            void CompletePhase(string message, bool despawn)
+            {
+                if (!_phaseRunning) return;
+                _phaseRunning = false;
+                _phase = Phase.None;
+                _pendingStart = null;
+                _pendingStartAt = null;
+                _completionAt = null;
+                if (despawn) _aircraftManager?.Despawn();
+                statusText.Text += "\n\n" + message;
+                stopButton.IsEnabled = false;
+                resetButton.IsEnabled = true;
+                Log.Information("Phase complete: {Message}", message);
+            }
+
+            void ScheduleStart(Action start, double delaySeconds = 2.5)
+            {
+                _pendingStart = start;
+                _pendingStartAt = DateTime.UtcNow.AddSeconds(delaySeconds);
+            }
+
+            // ------------------------------------------------------ TAXI
+            taxiButton.Click += (s, e) =>
+            {
+                if (_phaseRunning || _taxiGraph == null || _aircraftManager == null) return;
+
+                var route = FindTestTaxiRoute(_taxiGraph);
+                if (route == null)
+                {
+                    statusText.Text += "\n\nNo parking -> hold-short route found. " +
+                                       "Check the taxi graph diagnostics in the log.";
+                    return;
+                }
+
+                var (path, startNode, endNode) = route.Value;
+                var heading = Bearing(path[0].Latitude, path[0].Longitude,
+                                      path[Math.Min(2, path.Count - 1)].Latitude,
+                                      path[Math.Min(2, path.Count - 1)].Longitude);
+
+                Log.Information("TAXI: {Start} ({StartType}) -> {End} ({EndType}), {Count} nodes",
+                    startNode.NodeId, startNode.NodeType, endNode.NodeId, endNode.NodeType, path.Count);
+
+                _aircraftManager.Despawn();
+                _aircraftManager.SetTaxiPath(path);
+                DrawRoute(path);
+                CentreMapOn(path[0].Latitude, path[0].Longitude, pixelsPerMeter: 0.15);
+                _aircraftManager.SpawnAtParking(path[0].Latitude, path[0].Longitude, heading);
+
+                BeginPhase(Phase.Taxi,
+                    $"TAXI Phase: {startNode.NodeId} -> {endNode.NodeId} ({path.Count} nodes, orange route)");
+                ScheduleStart(() => _aircraftManager.StartTaxiOut());
+            };
+
+            // --------------------------------------------------- TAKEOFF
+            takeoffButton.Click += (s, e) =>
+            {
+                if (_phaseRunning || _aircraftManager == null) return;
+
+                if (_runwayEnds.Count == 0)
+                {
+                    statusText.Text += "\n\nNo runways loaded from the DB; cannot run TAKEOFF.";
+                    return;
+                }
+
+                var rwy = _runwayEnds[new Random().Next(_runwayEnds.Count)];
+                // Spawn 60 m inside the physical runway end, on the centreline.
+                var (spawnLat, spawnLon) = OffsetMeters(rwy.Lat, rwy.Lon, rwy.Heading, 60);
+
+                Log.Information("TAKEOFF: runway {Name}, spawn {Lat:F6}, {Lon:F6}, hdg {Hdg:F1}",
+                    rwy.Name, spawnLat, spawnLon, rwy.Heading);
+
+                _aircraftManager.Despawn();
+                ClearRoute();
+                _aircraftManager.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading);
+                CentreMapOn(spawnLat, spawnLon, pixelsPerMeter: 0.08);
+                _aircraftManager.SpawnAtParking(spawnLat, spawnLon, rwy.Heading);
+
+                BeginPhase(Phase.Takeoff, $"TAKEOFF Phase: runway {rwy.Name}");
+                ScheduleStart(() => _aircraftManager.StartTakeoff());
+            };
+
+            // --------------------------------------------------- LANDING
+            landingButton.Click += (s, e) =>
+            {
+                if (_phaseRunning || _aircraftManager == null) return;
+
+                if (_runwayEnds.Count == 0)
+                {
+                    statusText.Text += "\n\nNo runways loaded from the DB; cannot run LANDING.";
+                    return;
+                }
+
+                var rwy = _runwayEnds[new Random().Next(_runwayEnds.Count)];
+                const double finalDistanceM = 5000;
+                var (spawnLat, spawnLon) = OffsetMeters(rwy.Lat, rwy.Lon, rwy.Heading, -finalDistanceM);
+                var spawnAltFt = _groundAltitudeFt +
+                                 finalDistanceM * Math.Tan(3.0 * Math.PI / 180.0) * 3.28084;
+
+                Log.Information("LANDING: runway {Name}, spawn {Lat:F6}, {Lon:F6}, alt {Alt:F0} ft, hdg {Hdg:F1}",
+                    rwy.Name, spawnLat, spawnLon, spawnAltFt, rwy.Heading);
+
+                _aircraftManager.Despawn();
+                ClearRoute();
+                CentreMapOn(spawnLat, spawnLon, pixelsPerMeter: 0.03);
+                _aircraftManager.Spawn(spawnLat, spawnLon, rwy.Heading,
+                                       spawnAltFt, onGround: false, speedKts: 140);
+
+                BeginPhase(Phase.Landing, $"LANDING Phase: runway {rwy.Name}, 5 km final");
+                ScheduleStart(() =>
+                    _aircraftManager.StartFinalApproach(rwy.Lat, rwy.Lon, rwy.Heading),
+                    delaySeconds: 1.0);
+            };
+
+            // ------------------------------------------------- STOP / RESET
+            stopButton.Click += (s, e) =>
+            {
+                if (!_phaseRunning) return;
+                _paused = !_paused;
+                stopButton.Content = _paused ? "Resume" : "Pause";
+                statusText.Text += _paused ? "\n\nPaused" : "\n\nResumed";
+                Log.Information("Phase {Action} by user", _paused ? "paused" : "resumed");
+            };
+
+            resetButton.Click += (s, e) =>
+            {
+                _aircraftManager?.Despawn();
+                _phaseRunning = false;
+                _phase = Phase.None;
+                _paused = false;
+                _pendingStart = null;
+                _pendingStartAt = null;
+                _completionAt = null;
+                ClearRoute();
+                CentreMapOn(_originLat, _originLon, pixelsPerMeter: 0.05);
+
+                statusText.Text =
+                    $"TrafficBrain H4 - Phase Testing\n\n" +
+                    $"Airport: {_airport.Name} ({_airport.Ident})\n\n" +
+                    "SimConnect connected! Select a phase to test.";
+                stateText.Text = "State: Not started";
+                coordText.Text = "Position: --";
+                SetPhaseButtonsEnabled(true);
+                stopButton.IsEnabled = false;
+                resetButton.IsEnabled = false;
+                Log.Information("Phase reset");
+            };
+
+            closeButton.Click += (s, e) =>
+            {
+                _aircraftManager?.Despawn();
+                window.Close();
+            };
+
+            window.Closed += (s, e) =>
+            {
+                _aircraftManager?.Despawn();
+                _simConnect?.Stop();
+            };
+
+            window.Loaded += (s, e) =>
+            {
+                BuildMap();
+                CentreMapOn(_originLat, _originLon, pixelsPerMeter: 0.05);
+            };
+
+            _mapCanvas.SizeChanged += (s, e) => ApplyMapTransform();
+
+            // UI refresh timer only (33 ms). Kinematics are driven by the
+            // SimConnect VisualFrame event on the pump thread.
+            var kinematicTimer = new System.Windows.Threading.DispatcherTimer
+            {
+                Interval = TimeSpan.FromMilliseconds(33)
+            };
+
+            kinematicTimer.Tick += (s, e) =>
+            {
+                if (_aircraftManager == null) return;
+
+                if (_phaseRunning && !_paused)
+                {
+                    if (_pendingStart != null && _pendingStartAt.HasValue &&
+                        DateTime.UtcNow >= _pendingStartAt.Value &&
+                        _aircraftManager.GetState() is AircraftManager.AircraftState.Parked
+                                                    or AircraftManager.AircraftState.Airborne)
+                    {
+                        var start = _pendingStart;
+                        _pendingStart = null;
+                        _pendingStartAt = null;
+                        start();
+                    }
+                }
+
+                var state = _aircraftManager.GetState();
+                var pos = _aircraftManager.GetCurrentPosition();
+
+                stateText.Text = $"State: {state}";
+                if (pos.HasValue)
+                {
+                    coordText.Text = string.Create(CultureInfo.InvariantCulture,
+                        $"Pos: {pos.Value.Lat:F6}, {pos.Value.Lon:F6}  " +
+                        $"Hdg {_aircraftManager.GetHeading():F0}  " +
+                        $"{_aircraftManager.GetSpeedKts():F0} kt  " +
+                        $"{_aircraftManager.GetAltitudeFt():F0} ft");
+                    UpdateAircraftMarker(pos.Value.Lat, pos.Value.Lon);
+                }
+
+                if (!_phaseRunning || _paused) return;
+
+                switch (_phase)
+                {
+                    case Phase.Taxi when state == AircraftManager.AircraftState.HoldingShort:
+                        CompletePhase("TAXI Phase complete: stopped at hold short. " +
+                                      "Aircraft left spawned for inspection; Reset to clear.",
+                                      despawn: false);
+                        break;
+
+                    case Phase.Takeoff when state == AircraftManager.AircraftState.Climb:
+                        _completionAt ??= DateTime.UtcNow.AddSeconds(5);
+                        if (DateTime.UtcNow >= _completionAt.Value)
+                            CompletePhase("TAKEOFF Phase complete!", despawn: true);
+                        break;
+
+                    case Phase.Landing when state == AircraftManager.AircraftState.Complete:
+                        CompletePhase("LANDING Phase complete!", despawn: true);
+                        break;
+                }
+            };
+            kinematicTimer.Start();
+
+            app.Run(window);
+        }
+        catch (Exception ex)
+        {
+            Log.Fatal(ex, "Application crashed");
+            MessageBox.Show($"Error: {ex.Message}\n\nCheck logs for details.", "TrafficBrain Error",
+                            MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            _simConnect?.Stop();
+            Log.CloseAndFlush();
+        }
+    }
+
+    // ------------------------------------------------------------ taxi route
+
+    private static (List<TaxiNode> Path, TaxiNode Start, TaxiNode End)? FindTestTaxiRoute(
+        PreparedTaxiGraph graph)
+    {
+        var random = new Random();
+        var starts = graph.Nodes
+            .Where(n => n.NodeType == "P" || n.ParkingId.HasValue)
+            .OrderBy(_ => random.Next())
+            .ToList();
+        var holdShorts = graph.Nodes
+            .Where(n => n.NodeType == "HSND")
+            .ToList();
+
+        if (starts.Count == 0 || holdShorts.Count == 0)
+        {
+            Log.Warning("Taxi test needs P and HSND nodes; found {Starts} P, {Ends} HSND",
+                        starts.Count, holdShorts.Count);
+            return null;
+        }
+
+        // Prefer a route long enough to judge taxiway following, but not a
+        // full airport tour. Fall back to any route that exists.
+        (List<TaxiNode> Path, TaxiNode Start, TaxiNode End)? fallback = null;
+
+        foreach (var start in starts.Take(40))
+        {
+            var candidates = holdShorts
+                .Select(end => (End: end,
+                                Straight: PreparedTaxiGraph.DistanceMeters(start, end)))
+                .Where(c => c.Straight is > 400 and < 3500)
+                .OrderBy(_ => random.Next())
+                .Take(10);
+
+            foreach (var (end, _) in candidates)
+            {
+                var path = graph.FindPathNodes(start.NodeId, end.NodeId);
+                if (path is not { Count: >= 2 }) continue;
+
+                var length = PathLengthMeters(path);
+                fallback ??= (path, start, end);
+
+                if (length is > 700 and < 4000)
+                {
+                    Log.Information("Taxi route {Start} -> {End}: {Length:F0} m, {Count} nodes",
+                                    start.NodeId, end.NodeId, length, path.Count);
+                    return (path, start, end);
+                }
+            }
+        }
+
+        if (fallback != null)
+            Log.Information("Taxi route (fallback) {Start} -> {End}: {Count} nodes",
+                            fallback.Value.Start.NodeId, fallback.Value.End.NodeId,
+                            fallback.Value.Path.Count);
+
+        return fallback;
+    }
+
+    private static double PathLengthMeters(List<TaxiNode> path)
+    {
+        var total = 0.0;
+        for (var i = 1; i < path.Count; i++)
+            total += PreparedTaxiGraph.DistanceMeters(path[i - 1], path[i]);
+        return total;
+    }
+
+    // ------------------------------------------------------------------- map
+
+    private static (double X, double Y) ToWorldMeters(double lat, double lon)
+    {
+        var metersPerDegreeLon = 111320.0 * Math.Cos(_originLat * Math.PI / 180.0);
+        return ((lon - _originLon) * metersPerDegreeLon,
+                -(lat - _originLat) * 111320.0);
+    }
+
+    private static void BuildMap()
+    {
+        if (_worldLayer == null || _mapBuilt) return;
+        _mapBuilt = true;
+        _worldLayer.Children.Clear();
+        _mapLines.Clear();
+
+        if (_taxiEdges != null && _taxiNodes != null)
+        {
+            var stroke = new SolidColorBrush(Color.FromRgb(90, 90, 90));
+            foreach (var edge in _taxiEdges)
+            {
+                if (!_taxiNodes.TryGetValue(edge.FromNodeId, out var a) ||
+                    !_taxiNodes.TryGetValue(edge.ToNodeId, out var b))
+                    continue;
+
+                var (x1, y1) = ToWorldMeters(a.Latitude, a.Longitude);
+                var (x2, y2) = ToWorldMeters(b.Latitude, b.Longitude);
+
+                var line = new Line
+                {
+                    X1 = x1, Y1 = y1, X2 = x2, Y2 = y2,
+                    Stroke = stroke,
+                    StrokeThickness = 1.2 / _pixelsPerMeter
+                };
+                _mapLines.Add(line);
+                _worldLayer.Children.Add(line);
+            }
+        }
+
+        if (_parkings != null)
+        {
+            foreach (var parking in _parkings)
+            {
+                var (x, y) = ToWorldMeters(parking.Latitude, parking.Longitude);
+                var size = 5.0 / _pixelsPerMeter;
+                var marker = new Ellipse
+                {
+                    Width = size,
+                    Height = size,
+                    Fill = parking.Type != null && parking.Type.StartsWith("G")
+                        ? Brushes.Yellow
+                        : Brushes.Gray
+                };
+                Canvas.SetLeft(marker, x - size / 2);
+                Canvas.SetTop(marker, y - size / 2);
+                _worldLayer.Children.Add(marker);
+            }
+        }
+
+        _routeLine = new Polyline
+        {
+            Stroke = Brushes.Orange,
+            StrokeThickness = 2.5 / _pixelsPerMeter,
+            StrokeLineJoin = PenLineJoin.Round
+        };
+        _worldLayer.Children.Add(_routeLine);
+
+        _aircraftMarker = new Ellipse
+        {
+            Fill = Brushes.Red,
+            Stroke = Brushes.White,
+            StrokeThickness = 2.0 / _pixelsPerMeter
+        };
+        _worldLayer.Children.Add(_aircraftMarker);
+        UpdateMarkerSize();
+    }
+
+    private static void DrawRoute(List<TaxiNode> path)
+    {
+        if (_routeLine == null) return;
+        _routeLine.Points = new PointCollection(
+            path.Select(n =>
+            {
+                var (x, y) = ToWorldMeters(n.Latitude, n.Longitude);
+                return new Point(x, y);
+            }));
+    }
+
+    private static void ClearRoute()
+    {
+        if (_routeLine != null)
+            _routeLine.Points = new PointCollection();
+    }
+
+    private static void CentreMapOn(double lat, double lon, double pixelsPerMeter)
+    {
+        (_centerX, _centerY) = ToWorldMeters(lat, lon);
+        _pixelsPerMeter = pixelsPerMeter;
+        RefreshStrokeThicknesses();
+        ApplyMapTransform();
+    }
+
+    private static void Zoom(double factor)
+    {
+        _pixelsPerMeter = Math.Clamp(_pixelsPerMeter * factor, 0.005, 2.0);
+        RefreshStrokeThicknesses();
+        ApplyMapTransform();
+    }
+
+    private static void RefreshStrokeThicknesses()
+    {
+        foreach (var line in _mapLines)
+            line.StrokeThickness = 1.2 / _pixelsPerMeter;
+        if (_routeLine != null)
+            _routeLine.StrokeThickness = 2.5 / _pixelsPerMeter;
+        UpdateMarkerSize();
+    }
+
+    private static void UpdateMarkerSize()
+    {
+        if (_aircraftMarker == null) return;
+        var size = 12.0 / _pixelsPerMeter;
+        _aircraftMarker.Width = size;
+        _aircraftMarker.Height = size;
+        _aircraftMarker.StrokeThickness = 2.0 / _pixelsPerMeter;
+    }
+
+    private static void ApplyMapTransform()
+    {
+        if (_mapCanvas == null || _worldLayer == null) return;
+
+        var width = _mapCanvas.ActualWidth;
+        var height = _mapCanvas.ActualHeight;
+        if (width < 10 || height < 10) return;
+
+        var transform = new TransformGroup();
+        transform.Children.Add(new ScaleTransform(_pixelsPerMeter, _pixelsPerMeter));
+        transform.Children.Add(new TranslateTransform(
+            width / 2 - _centerX * _pixelsPerMeter,
+            height / 2 - _centerY * _pixelsPerMeter));
+        _worldLayer.RenderTransform = transform;
+    }
+
+    private static void UpdateAircraftMarker(double lat, double lon)
+    {
+        if (_aircraftMarker == null) return;
+
+        var (x, y) = ToWorldMeters(lat, lon);
+        var size = _aircraftMarker.Width;
+        Canvas.SetLeft(_aircraftMarker, x - size / 2);
+        Canvas.SetTop(_aircraftMarker, y - size / 2);
+
+        if (_followAircraft && _phaseRunning)
+        {
+            // Smooth follow: ease the centre towards the aircraft.
+            _centerX += (x - _centerX) * 0.15;
+            _centerY += (y - _centerY) * 0.15;
+            ApplyMapTransform();
+        }
+    }
+
+    // --------------------------------------------------------------- helpers
+
+    private static (double Lat, double Lon) OffsetMeters(
+        double lat, double lon, double headingTrue, double meters)
+    {
+        var hdgRad = headingTrue * Math.PI / 180.0;
+        var newLat = lat + meters / 111320.0 * Math.Cos(hdgRad);
+        var newLon = lon + meters / (111320.0 * Math.Cos(lat * Math.PI / 180.0)) * Math.Sin(hdgRad);
+        return (newLat, newLon);
+    }
+
+    private static double Bearing(double lat1, double lon1, double lat2, double lon2)
+    {
+        var dLon = (lon2 - lon1) * Math.PI / 180.0;
+        var lat1Rad = lat1 * Math.PI / 180.0;
+        var lat2Rad = lat2 * Math.PI / 180.0;
+        var y = Math.Sin(dLon) * Math.Cos(lat2Rad);
+        var x = Math.Cos(lat1Rad) * Math.Sin(lat2Rad) -
+                Math.Sin(lat1Rad) * Math.Cos(lat2Rad) * Math.Cos(dLon);
+        var bearing = Math.Atan2(y, x) * 180.0 / Math.PI;
+        return (bearing + 360.0) % 360.0;
+    }
+}

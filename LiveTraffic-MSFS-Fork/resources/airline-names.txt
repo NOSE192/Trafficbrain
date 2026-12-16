@@ -1,0 +1,148 @@
+; Airline names -> ICAO airline code, for liveries that have only a name (the default MSFS aircraft:
+; "Lufthansa", "Air France - SkyTeam"...). One airline per line: ICAO<TAB>name|other name|...
+; Matching ignores case, accents and punctuation; the longest name found in the livery name wins.
+AAL	American Airlines|American
+ACA	Air Canada
+AEA	Air Europa
+AEE	Aegean Airlines|Aegean
+AFL	Aeroflot
+AFR	Air France
+AIC	Air India
+AMX	Aeromexico|Aeroméxico
+ANA	All Nippon Airways|ANA
+ANZ	Air New Zealand
+ASA	Alaska Airlines|Alaskan Airlines|Alaska
+AUA	Austrian Airlines|Austrian
+AVA	Avianca
+AZA	Alitalia
+AZU	Azul
+BAW	British Airways
+BEL	Brussels Airlines|Brussels
+BTI	airBaltic|Air Baltic
+CAL	China Airlines
+CCA	Air China
+CES	China Eastern
+CFG	Condor Airlines|Condor
+CPA	Cathay Pacific
+CSN	China Southern
+CTN	Croatia Airlines
+DAL	Delta Air Lines|Delta
+DLH	Lufthansa
+EIN	Aer Lingus
+EJU	easyJet Europe
+ELY	El Al
+ETD	Etihad Airways|Etihad
+ETH	Ethiopian Airlines|Ethiopian
+EVA	EVA Air
+EWG	Eurowings
+EXS	Jet2
+EZY	easyJet
+FDB	flydubai|fly dubai
+FFT	Frontier Airlines|Frontier
+FIN	Finnair
+GIA	Garuda Indonesia|Garuda
+GLO	Gol
+HAL	Hawaiian Airlines|Hawaiian
+IBE	Iberia
+ICE	Icelandair
+IGO	IndiGo
+ITY	ITA Airways
+JAL	Japan Airlines|JAL
+JBU	JetBlue Airways|JetBlue
+JJA	Jeju Air
+JST	Jetstar
+KAL	Korean Air|Korean Airlines|Korean
+KLM	KLM Royal Dutch Airlines|KLM
+KQA	Kenya Airways
+LAN	LATAM Airlines|LATAM
+LOT	LOT Polish Airlines|LOT
+MAS	Malaysia Airlines|Malaysia
+MSR	EgyptAir|Egypt Air
+NAX	Norwegian Air Shuttle|Norwegian
+NKS	Spirit Airlines|Spirit
+OMA	Oman Air
+PAL	Philippine Airlines
+PGT	Pegasus Airlines|Pegasus
+QFA	Qantas
+QTR	Qatar Airways|Qatar
+RAM	Royal Air Maroc
+RJA	Royal Jordanian
+ROT	TAROM|Tarom
+RYR	Ryanair
+SAA	South African Airways
+SAS	Scandinavian Airlines|SAS
+SIA	Singapore Airlines
+SKW	SkyWest Airlines|SkyWest
+SVA	Saudia|Saudi Arabian Airlines
+SWA	Southwest Airlines|Southwest
+SWR	Swiss International Air Lines|Swiss
+SXS	SunExpress
+TAM	LATAM Brasil
+TAP	TAP Air Portugal|TAP Portugal|TAP
+THA	Thai Airways|Thai
+THY	Turkish Airlines|Turkish
+TOM	TUI Airways
+TRA	Transavia
+TUI	TUIfly|TUI fly
+UAE	Emirates
+UAL	United Airlines|United Express|United
+VIR	Virgin Atlantic
+VJC	VietJet Air|VietJet
+VLG	Vueling
+VOZ	Virgin Australia
+VTI	Vistara
+WJA	WestJet
+WZZ	Wizz Air|Wizzair
+FDX	FedEx Express|FedEx
+UPS	UPS Airlines|UPS
+DHK	DHL Air|DHL
+GTI	Atlas Air
+CLX	Cargolux
+BOX	AeroLogic
+SKY	Skymark Airlines|Skymark
+SFJ	StarFlyer
+APJ	Peach Aviation|Peach
+ADO	Air Do|AIRDO
+SNJ	Solaseed Air
+HVN	Vietnam Airlines
+CXA	Xiamen Airlines
+CHH	Hainan Airlines
+SEJ	SpiceJet
+AXB	Air India Express
+ABY	Air Arabia
+KZR	Air Astana
+UZB	Uzbekistan Airways
+AZE	Azerbaijan Airlines|AZAL
+SBI	S7 Airlines|S7
+SDM	Rossiya
+UTA	UTair
+PBD	Pobeda
+ENT	Enter Air
+EDW	Edelweiss
+LGL	Luxair
+BCS	European Air Transport
+ASL	ASL Airlines
+VOE	Volotea
+BEE	Flybe
+LOG	Loganair
+EFW	BA Euroflyer
+CFE	BA CityFlyer
+RPA	Republic Airways|Republic
+ENY	Envoy Air
+ASH	Mesa Airlines|Mesa
+JIA	PSA Airlines
+EDV	Endeavor Air
+QXE	Horizon Air
+JZA	Jazz Aviation|Air Canada Jazz
+ROU	Air Canada Rouge|Rouge
+TSC	Air Transat
+POE	Porter Airlines|Porter
+AAY	Allegiant Air|Allegiant
+SCX	Sun Country Airlines|Sun Country
+VIV	Viva Aerobus
+VOI	Volaris
+CMP	Copa Airlines|Copa
+ARG	Aerolineas Argentinas
+OCN	Discover Airlines|Discover
+FFM	Firefly
+AXM	AirAsia|Air Asia

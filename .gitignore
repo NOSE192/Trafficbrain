@@ -1,0 +1,46 @@
+# .NET build outputs
+bin/
+obj/
+*.dll
+*.exe
+*.pdb
+
+# Exceptions: keep SimConnect DLL reference documentation
+!**/SimConnect.xml
+
+# User-specific files
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# Visual Studio cache/options
+.vs/
+*.vspscc
+*.vssscc
+
+# Rider
+.idea/
+
+# Logs
+logs/
+*.log
+
+# Config overrides (keep base appsettings.json)
+appsettings.*.json
+!appsettings.json
+
+# NuGet packages
+packages/
+*.nupkg
+
+# Test results
+TestResults/
+*.trx
+
+# macOS
+.DS_Store
+
+# Windows
+Thumbs.db
+desktop.ini

@@ -1,0 +1,32 @@
+{
+  "displayRadiusNm": 80,
+  "maxAircraft": 150,
+  "bufferDelaySec": 60,
+  "sources": {
+    "trafficbrain": {
+      "enabled": true,
+      "intervalSec": 1
+    },
+    "adsbfi": {
+      "enabled": false
+    },
+    "adsblol": {
+      "enabled": false
+    },
+    "opensky": {
+      "enabled": false
+    }
+  },
+  "static": {
+    "destination": "Lemd"
+  },
+  "modelPriority": [
+    "fsltl",
+    "aig",
+    "fstraffic"
+  ],
+  "tailNumber": null,
+  "groundVehicles": {
+    "mode": null
+  }
+}

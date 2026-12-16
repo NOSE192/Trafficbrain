@@ -1,0 +1,29 @@
+{
+ "_comment": "Terminal zones for parked aircraft (see src/gaterules.js). Areas are [lat, lon] polygons. Airlines not listed anywhere may park in any non-strict zone and outside the zones. Airlines with airline codes in the scenery follow those codes instead. Override or add airports in config.json -> static.gateRules.",
+
+ "EGLL": {
+  "zones": [
+   {
+    "name": "T2",
+    "airlines": ["DLH", "SWR", "AUA", "BEL", "EWG", "SAS", "SIA", "UAL", "ACA", "ANA", "AIC", "THA", "TAP", "THY", "EIN", "ICE", "LOT", "EVA", "CCA", "ETH", "MSR", "AEE", "CTN", "ETD", "SVA"],
+    "polygon": [[51.4665, -0.4535], [51.4760, -0.4535], [51.4760, -0.4370], [51.4665, -0.4370]]
+   },
+   {
+    "name": "T3",
+    "airlines": ["BAW", "SHT", "AAL", "DAL", "VIR", "UAE", "CPA", "QFA", "JAL", "FIN", "AFR", "KLM", "ALK", "RJA"],
+    "polygon": [[51.4665, -0.4665], [51.4760, -0.4665], [51.4760, -0.4535], [51.4665, -0.4535]]
+   },
+   {
+    "name": "T4",
+    "airlines": ["KAL", "QTR", "MAS", "GFA", "OMA", "KAC", "MEA", "RAM", "KQA", "CES", "CSN", "HVN", "UZB", "KZR"],
+    "polygon": [[51.4555, -0.4600], [51.4640, -0.4600], [51.4640, -0.4360], [51.4555, -0.4360]]
+   },
+   {
+    "name": "T5",
+    "airlines": ["BAW", "SHT", "IBE", "AAL"],
+    "strict": true,
+    "polygon": [[51.4680, -0.4960], [51.4760, -0.4960], [51.4760, -0.4720], [51.4680, -0.4720]]
+   }
+  ]
+ }
+}

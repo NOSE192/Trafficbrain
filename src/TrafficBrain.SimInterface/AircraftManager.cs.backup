@@ -1,0 +1,435 @@
+using System.Runtime.InteropServices;
+using Microsoft.Extensions.Logging;
+using Microsoft.FlightSimulator.SimConnect;
+
+namespace TrafficBrain.SimInterface;
+
+/// <summary>
+/// Manages AI aircraft spawning and kinematic control.
+/// H1: Single aircraft taxiing near user position on ground at LEBL.
+/// Pattern based on JoinFS: no AI flight plans, kinematic updates at 20 Hz.
+/// </summary>
+public class AircraftManager
+{
+    private readonly ILogger<AircraftManager> _logger;
+    private readonly SimConnectClient _simConnect;
+    
+    // H1: Single test aircraft
+    private uint? _testAircraftObjectId;
+    private double _testAircraftAngle; // radians, for circular motion
+    private DateTime _lastKinematicUpdate;
+    private int _spawnAttemptIndex = 0;
+    
+    // Smooth heading interpolation
+    private double _currentHeading = 0;
+    private double _targetHeading = 0;
+    
+    // User position (updated from SimConnect)
+    private double _userLatitude = 41.2913;   // LEBL default
+    private double _userLongitude = 2.0789;
+    private double _userHeading = 0;
+    
+    // H1 test parameters - GROUND TAXIING
+    private const double CIRCLE_RADIUS_METERS = 50;    // 50m radius around user
+    private const double TAXI_SPEED_KNOTS = 8;         // slow taxi
+    private const double KINEMATIC_UPDATE_HZ = 20;
+    
+    // FSLTL traffic models only (optimized, no interior cockpits)
+    private readonly string[] AIRCRAFT_TITLES = new[]
+    {
+        "FSLTL_A20N_ZZZZ",                      // A320neo base model
+        "FSLTL_FAIB_A20N_OasisVA_Fictional",    // A320neo livery
+        "FSLTL_A20N_AFL",                       // A320neo Aeroflot
+        "FSLTL_A20N_BAW",                       // A320neo British Airways
+        "FSLTL_B733",                           // 737-300 base
+        "FSLTL_B733F",                          // 737-300F cargo
+        "Asobo_Generic_Airliner_TwinEngines"    // Generic fallback
+    };
+    
+    // Data definition IDs
+    private enum DataDefinition
+    {
+        AircraftPosition = 10,
+        AircraftVelocity = 11
+    }
+    
+    private enum DataRequest
+    {
+        SetPosition = 100
+    }
+    
+    // Position data (matches SimConnect expected structure)
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
+    private struct AircraftPositionData
+    {
+        public double Latitude;      // degrees
+        public double Longitude;     // degrees
+        public double Altitude;      // feet
+        public double Pitch;         // degrees
+        public double Bank;          // degrees
+        public double Heading;       // degrees (true)
+        public int OnGround;         // 0=airborne, 1=on ground
+    }
+    
+    // Velocity data (body frame, matches SimConnect)
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
+    private struct AircraftVelocityData
+    {
+        public double VelocityBodyX;   // m/s forward
+        public double VelocityBodyY;   // m/s right
+        public double VelocityBodyZ;   // m/s down
+    }
+    
+    public AircraftManager(ILogger<AircraftManager> logger, SimConnectClient simConnect)
+    {
+        _logger = logger;
+        _simConnect = simConnect;
+        _testAircraftAngle = 0;
+        _lastKinematicUpdate = DateTime.MinValue;
+    }
+    
+    /// <summary>
+    /// Update user position for spawn reference.
+    /// Called from UserPositionReceived event.
+    /// </summary>
+    public void UpdateUserPosition(double lat, double lon, double heading)
+    {
+        _userLatitude = lat;
+        _userLongitude = lon;
+        _userHeading = heading;
+    }
+    
+    /// <summary>
+    /// Register SimConnect data definitions for aircraft control.
+    /// Must be called after SimConnect is connected.
+    /// </summary>
+    public void RegisterDataDefinitions()
+    {
+        var simConnect = _simConnect.GetSimConnectInstance();
+        if (simConnect == null)
+        {
+            _logger.LogWarning("Cannot register definitions - SimConnect not connected");
+            return;
+        }
+        
+        // POSITION - for SetDataOnSimObject
+        simConnect.AddToDataDefinition(
+            DataDefinition.AircraftPosition,
+            "PLANE LATITUDE",
+            "degrees",
+            SIMCONNECT_DATATYPE.FLOAT64,
+            0.0f,
+            SimConnect.SIMCONNECT_UNUSED
+        );
+        
+        simConnect.AddToDataDefinition(
+            DataDefinition.AircraftPosition,
+            "PLANE LONGITUDE",
+            "degrees",
+            SIMCONNECT_DATATYPE.FLOAT64,
+            0.0f,
+            SimConnect.SIMCONNECT_UNUSED
+        );
+        
+        simConnect.AddToDataDefinition(
+            DataDefinition.AircraftPosition,
+            "PLANE ALTITUDE",
+            "feet",
+            SIMCONNECT_DATATYPE.FLOAT64,
+            0.0f,
+            SimConnect.SIMCONNECT_UNUSED
+        );
+        
+        simConnect.AddToDataDefinition(
+            DataDefinition.AircraftPosition,
+            "PLANE PITCH DEGREES",
+            "degrees",
+            SIMCONNECT_DATATYPE.FLOAT64,
+            0.0f,
+            SimConnect.SIMCONNECT_UNUSED
+        );
+        
+        simConnect.AddToDataDefinition(
+            DataDefinition.AircraftPosition,
+            "PLANE BANK DEGREES",
+            "degrees",
+            SIMCONNECT_DATATYPE.FLOAT64,
+            0.0f,
+            SimConnect.SIMCONNECT_UNUSED
+        );
+        
+        simConnect.AddToDataDefinition(
+            DataDefinition.AircraftPosition,
+            "PLANE HEADING DEGREES TRUE",
+            "degrees",
+            SIMCONNECT_DATATYPE.FLOAT64,
+            0.0f,
+            SimConnect.SIMCONNECT_UNUSED
+        );
+        
+        simConnect.AddToDataDefinition(
+            DataDefinition.AircraftPosition,
+            "SIM ON GROUND",
+            "bool",
+            SIMCONNECT_DATATYPE.INT32,
+            0.0f,
+            SimConnect.SIMCONNECT_UNUSED
+        );
+        
+        simConnect.RegisterDataDefineStruct<AircraftPositionData>(DataDefinition.AircraftPosition);
+        
+        // VELOCITY - for SetDataOnSimObject
+        simConnect.AddToDataDefinition(
+            DataDefinition.AircraftVelocity,
+            "VELOCITY BODY X",
+            "meters per second",
+            SIMCONNECT_DATATYPE.FLOAT64,
+            0.0f,
+            SimConnect.SIMCONNECT_UNUSED
+        );
+        
+        simConnect.AddToDataDefinition(
+            DataDefinition.AircraftVelocity,
+            "VELOCITY BODY Y",
+            "meters per second",
+            SIMCONNECT_DATATYPE.FLOAT64,
+            0.0f,
+            SimConnect.SIMCONNECT_UNUSED
+        );
+        
+        simConnect.AddToDataDefinition(
+            DataDefinition.AircraftVelocity,
+            "VELOCITY BODY Z",
+            "meters per second",
+            SIMCONNECT_DATATYPE.FLOAT64,
+            0.0f,
+            SimConnect.SIMCONNECT_UNUSED
+        );
+        
+        simConnect.RegisterDataDefineStruct<AircraftVelocityData>(DataDefinition.AircraftVelocity);
+        
+        _logger.LogInformation("Aircraft data definitions registered");
+    }
+    
+    /// <summary>
+    /// Spawn test aircraft near user position ON GROUND.
+    /// Tries multiple aircraft titles until one succeeds.
+    /// </summary>
+    public void SpawnTestAircraft()
+    {
+        var simConnect = _simConnect.GetSimConnectInstance();
+        if (simConnect == null)
+        {
+            _logger.LogWarning("Cannot spawn - SimConnect not connected");
+            return;
+        }
+        
+        if (_testAircraftObjectId.HasValue)
+        {
+            _logger.LogWarning("Test aircraft already spawned");
+            return;
+        }
+        
+        // Try current title from list
+        if (_spawnAttemptIndex >= AIRCRAFT_TITLES.Length)
+        {
+            _logger.LogError("❌ All aircraft titles failed. Available titles:");
+            foreach (var title in AIRCRAFT_TITLES)
+            {
+                _logger.LogError("   - {Title}", title);
+            }
+            _logger.LogError("Enable MSFS Developer Mode → Tools → Aircraft Selector to see exact titles");
+            return;
+        }
+        
+        var aircraftTitle = AIRCRAFT_TITLES[_spawnAttemptIndex];
+        
+        try
+        {
+            // Spawn 50m to the right of user (east)
+            var offsetLon = 50.0 / (111320.0 * Math.Cos(_userLatitude * Math.PI / 180.0));
+            
+            var initPos = new SIMCONNECT_DATA_INITPOSITION
+            {
+                Latitude = _userLatitude,
+                Longitude = _userLongitude + offsetLon,
+                Altitude = 6, // ~2m elevation in feet (ground contact)
+                Pitch = 0,
+                Bank = 0,
+                Heading = _userHeading,
+                OnGround = 1,  // ON GROUND
+                Airspeed = 0
+            };
+            
+            simConnect.AICreateNonATCAircraft(
+                aircraftTitle,
+                "TBRN01",
+                initPos,
+                DataRequest.SetPosition
+            );
+            
+            _logger.LogInformation(
+                "🛩️ Spawn attempt #{Attempt}: {Title}\n" +
+                "   Position: 50m east at {Lat:F4}°, {Lon:F4}°\n" +
+                "   Callsign: TBRN01",
+                _spawnAttemptIndex + 1,
+                aircraftTitle,
+                initPos.Latitude,
+                initPos.Longitude
+            );
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to spawn with title: {Title}", aircraftTitle);
+        }
+    }
+    
+    /// <summary>
+    /// Handle SimConnect ASSIGNED_OBJECT_ID event.
+    /// Called when AICreateNonATCAircraft succeeds.
+    /// </summary>
+    public void OnAircraftSpawned(uint objectId, uint requestId)
+    {
+        if (requestId == (uint)DataRequest.SetPosition)
+        {
+            _testAircraftObjectId = objectId;
+            _testAircraftAngle = 0;
+            _lastKinematicUpdate = DateTime.UtcNow;
+            
+            var successTitle = AIRCRAFT_TITLES[_spawnAttemptIndex];
+            _logger.LogInformation(
+                "✅ SUCCESS! Aircraft spawned with '{Title}'\n" +
+                "   Object ID: {ObjectId}\n" +
+                "   Location: 50m to your right!\n" +
+                "   Will start taxiing in circle...",
+                successTitle,
+                objectId
+            );
+        }
+    }
+    
+    /// <summary>
+    /// Handle CREATE_OBJECT_FAILED exception - try next aircraft title.
+    /// </summary>
+    public void OnSpawnFailed()
+    {
+        var failedTitle = AIRCRAFT_TITLES[_spawnAttemptIndex];
+        _logger.LogWarning("❌ Spawn failed with '{Title}' - trying next...", failedTitle);
+        
+        _spawnAttemptIndex++;
+        
+        // Auto-retry with next title
+        if (_spawnAttemptIndex < AIRCRAFT_TITLES.Length)
+        {
+            Task.Delay(500).ContinueWith(_ => SpawnTestAircraft());
+        }
+    }
+    
+    /// <summary>
+    /// Update kinematic state with smooth heading interpolation.
+    /// Prevents jitter by lerping heading changes over multiple frames.
+    /// </summary>
+    public void UpdateKinematics()
+    {
+        var simConnect = _simConnect.GetSimConnectInstance();
+        if (simConnect == null || !_testAircraftObjectId.HasValue)
+            return;
+        
+        var now = DateTime.UtcNow;
+        var dt = (now - _lastKinematicUpdate).TotalSeconds;
+        
+        // Clamp dt to prevent large jumps
+        if (dt < 0.016) return;  // Min 16ms (~60 fps)
+        if (dt > 0.1) dt = 0.1;   // Max 100ms (prevent teleport on lag)
+        
+        _lastKinematicUpdate = now;
+        
+        // Smooth angular velocity
+        var speedMs = TAXI_SPEED_KNOTS * 0.514444; // knots to m/s
+        var angularVelocity = speedMs / CIRCLE_RADIUS_METERS; // rad/s
+        _testAircraftAngle += angularVelocity * dt;
+        if (_testAircraftAngle > 2 * Math.PI)
+            _testAircraftAngle -= 2 * Math.PI;
+        
+        // Position on circle around user (clockwise)
+        var offsetLat = Math.Cos(_testAircraftAngle) * CIRCLE_RADIUS_METERS / 111320.0;
+        var offsetLon = Math.Sin(_testAircraftAngle) * CIRCLE_RADIUS_METERS / (111320.0 * Math.Cos(_userLatitude * Math.PI / 180.0));
+        
+        var lat = _userLatitude + offsetLat;
+        var lon = _userLongitude + offsetLon;
+        
+        // Calculate target heading (tangent to circle)
+        _targetHeading = (_testAircraftAngle * 180 / Math.PI + 90) % 360;
+        if (_targetHeading < 0) _targetHeading += 360;
+        
+        // Smooth heading interpolation (lerp with max turn rate)
+        var headingDiff = _targetHeading - _currentHeading;
+        
+        // Normalize to shortest path (-180 to +180)
+        if (headingDiff > 180) headingDiff -= 360;
+        if (headingDiff < -180) headingDiff += 360;
+        
+        // Max turn rate: 15 deg/sec (smooth for taxi)
+        var maxTurn = 15.0 * dt;
+        headingDiff = Math.Clamp(headingDiff, -maxTurn, maxTurn);
+        
+        _currentHeading += headingDiff;
+        if (_currentHeading < 0) _currentHeading += 360;
+        if (_currentHeading >= 360) _currentHeading -= 360;
+        
+        // Set position with smooth heading
+        var posData = new AircraftPositionData
+        {
+            Latitude = lat,
+            Longitude = lon,
+            Altitude = 6, // ground contact (A320 gear height)
+            Pitch = 0,
+            Bank = 0,  // no bank on ground
+            Heading = _currentHeading,
+            OnGround = 1  // STAY ON GROUND
+        };
+        
+        simConnect.SetDataOnSimObject(
+            DataDefinition.AircraftPosition,
+            _testAircraftObjectId.Value,
+            SIMCONNECT_DATA_SET_FLAG.DEFAULT,
+            posData
+        );
+        
+        // Smooth velocity - always forward in aircraft frame
+        var velData = new AircraftVelocityData
+        {
+            VelocityBodyX = speedMs,  // forward velocity
+            VelocityBodyY = 0,         // no lateral slip
+            VelocityBodyZ = 0          // on ground
+        };
+        
+        simConnect.SetDataOnSimObject(
+            DataDefinition.AircraftVelocity,
+            _testAircraftObjectId.Value,
+            SIMCONNECT_DATA_SET_FLAG.DEFAULT,
+            velData
+        );
+    }
+    
+    /// <summary>
+    /// Remove test aircraft from sim.
+    /// </summary>
+    public void DespawnTestAircraft()
+    {
+        var simConnect = _simConnect.GetSimConnectInstance();
+        if (simConnect == null || !_testAircraftObjectId.HasValue)
+            return;
+        
+        try
+        {
+            simConnect.AIRemoveObject(_testAircraftObjectId.Value, DataRequest.SetPosition);
+            _logger.LogInformation("Test aircraft despawned (object ID {ObjectId})", _testAircraftObjectId.Value);
+            _testAircraftObjectId = null;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to despawn test aircraft");
+        }
+    }
+}
