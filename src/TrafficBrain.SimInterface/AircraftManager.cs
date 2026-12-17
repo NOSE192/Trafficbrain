@@ -182,7 +182,7 @@ public class AircraftManager
     // Default false: direct SimConnect mode (H4/H5 tests) unchanged.
     public bool UseLiveTrafficBridge { get; set; } = false;
     public string BridgeOutputPath { get; set; } =
-        @"C:\Users\User\Music\MAFA\trafficbrain-output.json";
+        @"C:\Users\User\Music\Trafficbrain\trafficbrain-output.json";
     public string BridgeHex { get; set; } = "484001";
     public string BridgeCallsign { get; set; } = "TBR001";
     public string BridgeRegistration { get; set; } = "";

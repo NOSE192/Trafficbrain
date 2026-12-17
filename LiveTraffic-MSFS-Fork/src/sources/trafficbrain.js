@@ -6,7 +6,7 @@ import { diag } from '../diag.js';
 import { nowSec } from '../clock.js';
 
 // TrafficBrain output file (written by TrafficBrain.Core C#)
-const OUTPUT_FILE = 'C:\\Users\\User\\Music\\MAFA\\trafficbrain-output.json';
+const OUTPUT_FILE = 'C:\\Users\\User\\Music\\Trafficbrain\\trafficbrain-output.json';
 
 // Aircraft type database (ICAO code → category)
 const AIRCRAFT_CATEGORIES = {
