@@ -181,8 +181,19 @@ public class AircraftManager
     // object here as well would put two aircraft in the sim.
     // Default false: direct SimConnect mode (H4/H5 tests) unchanged.
     public bool UseLiveTrafficBridge { get; set; } = false;
-    public string BridgeOutputPath { get; set; } =
-        @"C:\Users\User\Music\Trafficbrain\trafficbrain-output.json";
+    public string BridgeOutputPath { get; set; } = DefaultBridgeOutputPath();
+
+    // Solution root (folder containing TrafficBrain.sln), found by
+    // walking up from the exe folder, so the JSON lands next to the
+    // fork wherever the project was cloned.
+    private static string DefaultBridgeOutputPath()
+    {
+        var dir = new DirectoryInfo(AppDomain.CurrentDomain.BaseDirectory);
+        while (dir != null && !File.Exists(Path.Combine(dir.FullName, "TrafficBrain.sln")))
+            dir = dir.Parent;
+        var root = dir?.FullName ?? AppDomain.CurrentDomain.BaseDirectory;
+        return Path.Combine(root, "trafficbrain-output.json");
+    }
     public string BridgeHex { get; set; } = "484001";
     public string BridgeCallsign { get; set; } = "TBR001";
     public string BridgeRegistration { get; set; } = "";

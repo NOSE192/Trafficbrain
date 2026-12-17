@@ -1,12 +1,15 @@
 // TrafficBrain offline AI traffic source - replaces ADS-B sources with synthetic traffic
 import { Source } from './source.js';
 import fs from 'node:fs';
+import path from 'node:path';
+import { ROOT } from '../config.js';
 import { log } from '../log.js';
 import { diag } from '../diag.js';
 import { nowSec } from '../clock.js';
 
 // TrafficBrain output file (written by TrafficBrain.Core C#)
-const OUTPUT_FILE = 'C:\\Users\\User\\Music\\Trafficbrain\\trafficbrain-output.json';
+// Repo root is the fork's parent folder, wherever the project lives.
+const OUTPUT_FILE = path.join(ROOT, '..', 'trafficbrain-output.json');
 
 // Aircraft type database (ICAO code → category)
 const AIRCRAFT_CATEGORIES = {
@@ -34,6 +37,10 @@ export class TrafficBrainSource extends Source {
             // traffic rather than inventing a ghost aircraft at JFK.
             // Synthetic fallback is opt-in via cfg.syntheticFallback.
             if (!fs.existsSync(OUTPUT_FILE)) {
+                if (!this._warnedMissing) {
+                    this._warnedMissing = true;
+                    log.warn(`TrafficBrain source: no output file at ${OUTPUT_FILE} - is TrafficBrain.Core running with the bridge on?`);
+                }
                 return this.cfg.syntheticFallback
                     ? this.generateSyntheticTraffic(center)
                     : [];
