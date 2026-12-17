@@ -172,6 +172,24 @@ public class AircraftManager
     }
 
     public bool AutoTakeoffAfterTaxi { get; set; } = true;
+
+    // ---- LiveTraffic JSON bridge (Phase 2) ----
+    // When true, this manager is a pure logic engine: it does NOT
+    // create a SimConnect object and does NOT write positions. It
+    // publishes snapshots to trafficbrain-output.json and the
+    // LiveTraffic fork spawns and moves the aircraft. Creating the
+    // object here as well would put two aircraft in the sim.
+    // Default false: direct SimConnect mode (H4/H5 tests) unchanged.
+    public bool UseLiveTrafficBridge { get; set; } = false;
+    public string BridgeOutputPath { get; set; } =
+        @"C:\Users\User\Music\MAFA\trafficbrain-output.json";
+    public string BridgeHex { get; set; } = "484001";
+    public string BridgeCallsign { get; set; } = "TBR001";
+    public string BridgeRegistration { get; set; } = "";
+    public string BridgeTypeCode { get; set; } = "A20N";
+    private TrafficBrainJsonExporter? _jsonExporter;
+    private TrafficBrainJsonExporter JsonExporter =>
+        _jsonExporter ??= new TrafficBrainJsonExporter(_logger, BridgeOutputPath);
     
     public AircraftManager(ILogger<AircraftManager> logger, SimConnectClient simConnect)
     {
@@ -231,7 +249,8 @@ public class AircraftManager
         string title;
         lock (_sync)
         {
-            if (_aircraftObjectId.HasValue)
+            if (_aircraftObjectId.HasValue ||
+                (UseLiveTrafficBridge && _state != AircraftState.NotSpawned))
             {
                 _logger.LogWarning("Spawn ignored: aircraft already exists. Despawn first.");
                 return;
@@ -253,6 +272,23 @@ public class AircraftManager
             _pendingLiftoffInit = false;
             _pendingTouchdownInit = false;
             _state = AircraftState.NotSpawned;
+
+            if (UseLiveTrafficBridge)
+            {
+                // LiveTraffic owns spawn/motion; we only run the state
+                // machine. Internal altitude is the reference point,
+                // so a ground spawn sits at ground + gear height.
+                if (onGround) _currentAlt = GroundPlaneAltitudeFt;
+                _state = onGround ? AircraftState.Parked : AircraftState.Airborne;
+                _stateEntryTime = DateTime.UtcNow;
+                _lastKinematicUpdate = DateTime.UtcNow;
+                _lastSimulationTimeSeconds = null;
+                ExportSnapshotLocked(force: true);
+                _logger.LogInformation(
+                    "Bridge spawn {Callsign}: {Lat:F6}, {Lon:F6}, hdg {Hdg:F0}, {State} -> {Path}",
+                    BridgeCallsign, lat, lon, heading, _state, BridgeOutputPath);
+                return;
+            }
         }
 
         _simConnect.Enqueue(sc =>
@@ -429,7 +465,11 @@ public class AircraftManager
         lock (_sync)
         {
             var sc = _simConnect.GetSimConnectInstance();
-            if (sc == null || !_aircraftObjectId.HasValue) return;
+            if (UseLiveTrafficBridge)
+            {
+                if (_state == AircraftState.NotSpawned) return;
+            }
+            else if (sc == null || !_aircraftObjectId.HasValue) return;
 
             double dt;
             if (simulationTimeSeconds.HasValue && _lastSimulationTimeSeconds.HasValue)
@@ -495,7 +535,10 @@ public class AircraftManager
                     break;
             }
 
-            SendPositionToSim(sc);
+            if (UseLiveTrafficBridge)
+                ExportSnapshotLocked();
+            else
+                SendPositionToSim(sc!);
         }
     }
 
@@ -963,6 +1006,42 @@ public class AircraftManager
             !_liftoffSent) ||
         (_state == AircraftState.Landing && _currentAlt <= GroundPlaneAltitudeFt + 5);
 
+    // Caller must hold _sync. Altitude is converted from the internal
+    // reference point to geometric altitude (see exporter docs).
+    private void ExportSnapshotLocked(bool force = false)
+    {
+        var snapshot = new TrafficBrainAircraftSnapshot(
+            Hex: BridgeHex,
+            Callsign: BridgeCallsign,
+            Registration: BridgeRegistration,
+            Type: BridgeTypeCode,
+            Lat: _currentLat,
+            Lon: _currentLon,
+            AltFt: Math.Max(_groundAltitudeFt, _currentAlt - GearHeightFt),
+            SpeedKts: _currentSpeedKts,
+            Heading: _currentHeading,
+            VerticalSpeedFpm: _verticalSpeedFpm,
+            OnGround: IsOnGroundState(),
+            Phase: _state switch
+            {
+                AircraftState.Parked => "parked",
+                AircraftState.TaxiOut or AircraftState.TaxiIn => "taxi",
+                AircraftState.HoldingShort => "holding_short",
+                AircraftState.Takeoff or AircraftState.TakingOff => "takeoff",
+                AircraftState.Climb => "climb",
+                AircraftState.Cruise or AircraftState.Airborne => "cruise",
+                AircraftState.Downwind => "downwind",
+                AircraftState.Base => "base",
+                AircraftState.Final or AircraftState.FinalApproach => "final",
+                AircraftState.Landing => "landing",
+                AircraftState.Rollout => "rollout",
+                AircraftState.Complete => "complete",
+                _ => "unknown",
+            },
+            TimestampMs: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        JsonExporter.Export(new[] { snapshot }, force);
+    }
+
     private void SendPositionToSim(SimConnect sc)
     {
         var objectId = _aircraftObjectId!.Value;
@@ -1105,6 +1184,9 @@ public class AircraftManager
             });
         }
         
+        if (UseLiveTrafficBridge)
+            JsonExporter.Clear();
+
         lock (_sync)
         {
             _aircraftObjectId = null;

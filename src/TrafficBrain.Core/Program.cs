@@ -160,6 +160,19 @@ public class ProgramH4
             _aircraftManager = new AircraftManager(loggerFactory.CreateLogger<AircraftManager>(), _simConnect);
             _aircraftManager.SetGroundAltitudeFt(_groundAltitudeFt);
 
+            // Phase 2: LiveTraffic JSON bridge. When enabled, the
+            // manager publishes trafficbrain-output.json and the
+            // LiveTraffic fork spawns/moves the aircraft; direct
+            // SimConnect writes stay off so there is no duplicate.
+            var bridgeEnabled = bool.TryParse(
+                configuration["LiveTrafficBridge:Enabled"], out var be) && be;
+            _aircraftManager.UseLiveTrafficBridge = bridgeEnabled;
+            var bridgePath = configuration["LiveTrafficBridge:OutputPath"];
+            if (!string.IsNullOrWhiteSpace(bridgePath))
+                _aircraftManager.BridgeOutputPath = bridgePath;
+            Log.Information("LiveTraffic bridge: {State} -> {Path}",
+                bridgeEnabled ? "ON" : "off", _aircraftManager.BridgeOutputPath);
+
             // Kinematics run on the SimConnect pump thread, synchronised to
             // the simulator's visual frame. The UI timer below only refreshes
             // text/marker and checks phase completion.

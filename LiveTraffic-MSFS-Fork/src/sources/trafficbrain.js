@@ -29,10 +29,14 @@ export class TrafficBrainSource extends Source {
 
     async fetch(center, radiusNm) {
         try {
-            // Read TrafficBrain output file
+            // Read TrafficBrain output file. No file (or a stale one)
+            // means TrafficBrain.Core is not running: return no
+            // traffic rather than inventing a ghost aircraft at JFK.
+            // Synthetic fallback is opt-in via cfg.syntheticFallback.
             if (!fs.existsSync(OUTPUT_FILE)) {
-                // No file yet - generate synthetic fallback traffic
-                return this.generateSyntheticTraffic(center);
+                return this.cfg.syntheticFallback
+                    ? this.generateSyntheticTraffic(center)
+                    : [];
             }
 
             const data = fs.readFileSync(OUTPUT_FILE, 'utf8');
@@ -41,6 +45,10 @@ export class TrafficBrainSource extends Source {
             const positions = [];
 
             for (const ac of aircraft) {
+                // Drop snapshots older than 5 s: the writer is dead or
+                // paused, and extrapolating them would fly a ghost.
+                const tSec = ac.t ? ac.t / 1000 : now;
+                if (now - tSec > 5) continue;
                 // Convert TrafficBrain format to LiveTraffic position format
                 positions.push({
                     hex: ac.hex || this.generateHex(ac.callsign),
@@ -56,7 +64,7 @@ export class TrafficBrainSource extends Source {
                     track: ac.heading,
                     vsFpm: ac.verticalSpeedFpm || 0,
                     onGround: ac.onGround || false,
-                    t: now,
+                    t: tSec,
                     source: 'trafficbrain',
                     kind: 'synthetic',
                 });
@@ -79,8 +87,9 @@ export class TrafficBrainSource extends Source {
             if (e.code !== 'ENOENT') {
                 log.warn(`TrafficBrain source: error reading output file: ${e.message}`);
             }
-            // Fall back to synthetic traffic
-            return this.generateSyntheticTraffic(center);
+            return this.cfg.syntheticFallback
+                ? this.generateSyntheticTraffic(center)
+                : [];
         }
     }
 

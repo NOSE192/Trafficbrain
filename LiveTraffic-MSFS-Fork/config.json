@@ -1,11 +1,12 @@
 {
   "displayRadiusNm": 80,
   "maxAircraft": 150,
-  "bufferDelaySec": 60,
+  "bufferDelaySec": 3,
   "sources": {
     "trafficbrain": {
       "enabled": true,
-      "intervalSec": 1
+      "intervalSec": 1,
+      "syntheticFallback": false
     },
     "adsbfi": {
       "enabled": false
