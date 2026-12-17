@@ -7,15 +7,6 @@
       "enabled": true,
       "intervalSec": 1,
       "syntheticFallback": false
-    },
-    "adsbfi": {
-      "enabled": false
-    },
-    "adsblol": {
-      "enabled": false
-    },
-    "opensky": {
-      "enabled": false
     }
   },
   "static": {

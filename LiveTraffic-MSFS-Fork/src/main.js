@@ -15,8 +15,6 @@ import { initLog, log } from './log.js';
 import { diag } from './diag.js';
 import { Flight, systemsFor, smoothAttitude, smoothPosition } from './flight.js';
 import { ModelMatcher, loadDoc8643, markerClass } from './models.js';
-import { ReadsbSource } from './sources/readsb.js';
-import { OpenSkySource } from './sources/opensky.js';
 import { TrafficBrainSource } from './sources/trafficbrain.js';
 import { loadAircraftDb } from './aircraftdb.js';
 import { Sim } from './sim.js';
@@ -221,9 +219,7 @@ async function makeSources() {
     const list = [];
     // TrafficBrain offline AI traffic (priority over ADS-B sources)
     if (cfg.sources.trafficbrain?.enabled) list.push(new TrafficBrainSource(cfg.sources.trafficbrain));
-    // ADS-B sources (adsb.fi, adsb.lol, OpenSky)
-    for (const id of ['adsbfi', 'adsblol']) if (cfg.sources[id]?.enabled) list.push(new ReadsbSource(id, cfg.sources[id]));
-    if (cfg.sources.opensky?.enabled) list.push(new OpenSkySource(cfg.sources.opensky, await loadAircraftDb(cfg.aircraftDbCsv)));
+    // Real-traffic ADS-B sources removed: TrafficBrain AI is the only source.
     if (!list.length) throw new Error('No traffic source enabled in config');
     return list;
 }

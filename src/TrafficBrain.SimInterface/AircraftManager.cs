@@ -187,6 +187,7 @@ public class AircraftManager
     public string BridgeCallsign { get; set; } = "TBR001";
     public string BridgeRegistration { get; set; } = "";
     public string BridgeTypeCode { get; set; } = "A20N";
+    private DateTime _lastBridgeHeartbeatUtc = DateTime.MinValue;
     private TrafficBrainJsonExporter? _jsonExporter;
     private TrafficBrainJsonExporter JsonExporter =>
         _jsonExporter ??= new TrafficBrainJsonExporter(_logger, BridgeOutputPath);
@@ -278,7 +279,10 @@ public class AircraftManager
                 // LiveTraffic owns spawn/motion; we only run the state
                 // machine. Internal altitude is the reference point,
                 // so a ground spawn sits at ground + gear height.
-                if (onGround) _currentAlt = GroundPlaneAltitudeFt;
+                // Spawn altitude arrives geometric; internal altitude is
+                // the reference point, airborne spawns included.
+                _currentAlt = onGround ? GroundPlaneAltitudeFt
+                                       : altitudeFt + GearHeightFt;
                 _state = onGround ? AircraftState.Parked : AircraftState.Airborne;
                 _stateEntryTime = DateTime.UtcNow;
                 _lastKinematicUpdate = DateTime.UtcNow;
@@ -1042,6 +1046,27 @@ public class AircraftManager
         JsonExporter.Export(new[] { snapshot }, force);
     }
 
+    /// <summary>
+    /// Keep the bridge snapshot fresh while no phase is running
+    /// (paused, or parked for inspection after TAXI completes).
+    /// UpdateKinematics only runs during a phase, and the Node side
+    /// drops snapshots older than 5 s, so without this heartbeat
+    /// LiveTraffic would despawn a live aircraft. 1 Hz is plenty
+    /// for a reader polling at 1 Hz.
+    /// </summary>
+    public void PublishBridgeHeartbeat()
+    {
+        if (!UseLiveTrafficBridge) return;
+        lock (_sync)
+        {
+            if (_state == AircraftState.NotSpawned) return;
+            var now = DateTime.UtcNow;
+            if (now - _lastBridgeHeartbeatUtc < TimeSpan.FromSeconds(1)) return;
+            _lastBridgeHeartbeatUtc = now;
+            ExportSnapshotLocked(force: true);
+        }
+    }
+
     private void SendPositionToSim(SimConnect sc)
     {
         var objectId = _aircraftObjectId!.Value;
@@ -1184,9 +1209,8 @@ public class AircraftManager
             });
         }
         
-        if (UseLiveTrafficBridge)
-            JsonExporter.Clear();
-
+        // State first, then clear the file: a VisualFrame tick between
+        // the two must not re-export a snapshot after the clear.
         lock (_sync)
         {
             _aircraftObjectId = null;
@@ -1196,11 +1220,21 @@ public class AircraftManager
             _yawRateDegSec = 0;
             _spawnAttemptIndex = 0;
         }
+
+        if (UseLiveTrafficBridge)
+            JsonExporter.Clear();
     }    
     public (double Lat, double Lon)? GetCurrentPosition()
     {
-        if (!_aircraftObjectId.HasValue) return null;
-        return (_currentLat, _currentLon);
+        lock (_sync)
+        {
+            // Bridge mode has no SimConnect object; the state machine
+            // position is still real and the UI marker needs it.
+            if (!_aircraftObjectId.HasValue &&
+                !(UseLiveTrafficBridge && _state != AircraftState.NotSpawned))
+                return null;
+            return (_currentLat, _currentLon);
+        }
     }
 }
 
