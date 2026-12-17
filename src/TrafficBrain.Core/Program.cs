@@ -184,10 +184,6 @@ public class ProgramH4
                     // Bridge mode: keep the JSON snapshot fresh while
                     // paused / parked, or LiveTraffic drops it as stale.
                     _aircraftManager?.PublishBridgeHeartbeat();
-                else
-                    // Bridge mode: keep the JSON snapshot fresh while
-                    // paused / parked, or LiveTraffic drops it as stale.
-                    _aircraftManager?.PublishBridgeHeartbeat();
             };
             _aircraftManager.AutoTakeoffAfterTaxi = false;
 
