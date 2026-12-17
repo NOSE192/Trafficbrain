@@ -118,6 +118,23 @@ public class AircraftManager
     {
         SetPosition = 100
     }
+
+    // Phase A (ported from LiveTraffic sim.js takeOver): release the
+    // object from the sim AI and freeze it, so only we move it and the
+    // sim never corrects/snaps it. This replaces the INITPOSITION
+    // ground-lock fight that caused the liftoff/touchdown teleports.
+    private enum ClientEvent
+    {
+        FreezeLatLon = 10,
+        FreezeAlt = 11,
+        FreezeAtt = 12,
+        EngineAutoStart = 13,
+    }
+
+    private enum EventGroup
+    {
+        Highest = 1,
+    }
     
     // On the ground only lat/lon/pitch/heading are written: altitude and
     // bank belong to the ground-contact model while the gear is loaded.
@@ -219,6 +236,16 @@ public class AircraftManager
 
         _simConnect.Enqueue(sc =>
         {
+            sc.MapClientEventToSimEvent(ClientEvent.FreezeLatLon, "FREEZE_LATITUDE_LONGITUDE_SET");
+            sc.MapClientEventToSimEvent(ClientEvent.FreezeAlt, "FREEZE_ALTITUDE_SET");
+            sc.MapClientEventToSimEvent(ClientEvent.FreezeAtt, "FREEZE_ATTITUDE_SET");
+            sc.MapClientEventToSimEvent(ClientEvent.EngineAutoStart, "ENGINE_AUTO_START");
+            sc.AddClientEventToNotificationGroup(EventGroup.Highest, ClientEvent.FreezeLatLon, false);
+            sc.AddClientEventToNotificationGroup(EventGroup.Highest, ClientEvent.FreezeAlt, false);
+            sc.AddClientEventToNotificationGroup(EventGroup.Highest, ClientEvent.FreezeAtt, false);
+            sc.AddClientEventToNotificationGroup(EventGroup.Highest, ClientEvent.EngineAutoStart, false);
+            sc.SetNotificationGroupPriority(EventGroup.Highest, SimConnect.SIMCONNECT_GROUP_PRIORITY_HIGHEST);
+
             sc.AddToDataDefinition(DataDefinition.GroundPosition, "PLANE LATITUDE", "degrees", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
             sc.AddToDataDefinition(DataDefinition.GroundPosition, "PLANE LONGITUDE", "degrees", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
             sc.AddToDataDefinition(DataDefinition.GroundPosition, "PLANE PITCH DEGREES", "degrees", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
@@ -319,7 +346,7 @@ public class AircraftManager
                     Bank = 0,
                     Heading = heading,
                     OnGround = (uint)(onGround ? 1 : 0),
-                    Airspeed = (uint)Math.Max(0, speedKts)
+                    Airspeed = (uint)Math.Clamp(speedKts, 0, 200)
                 };
 
                 sc.AICreateNonATCAircraft(title, "TBRN01", initPos, DataRequest.SetPosition);
@@ -346,6 +373,26 @@ public class AircraftManager
                 _lastSimulationTimeSeconds = null;
             }
             _logger.LogInformation("✅ Aircraft spawned, ObjectID={ObjectId}, State={State}", objectId, _state);
+
+            // Take over from the sim AI and freeze: from here only our
+            // per-frame position writes move the aircraft.
+            _simConnect.Enqueue(sc =>
+            {
+                try
+                {
+                    sc.AIReleaseControl(objectId, DataRequest.SetPosition);
+                    foreach (var ev in new[] { ClientEvent.FreezeLatLon, ClientEvent.FreezeAlt, ClientEvent.FreezeAtt })
+                        sc.TransmitClientEvent(objectId, ev, 1, EventGroup.Highest,
+                            SIMCONNECT_EVENT_FLAG.GROUPID_IS_PRIORITY);
+                    sc.TransmitClientEvent(objectId, ClientEvent.EngineAutoStart, 0,
+                        EventGroup.Highest, SIMCONNECT_EVENT_FLAG.GROUPID_IS_PRIORITY);
+                    _logger.LogInformation("🧊 Takeover: AI released, position frozen, ObjectID={ObjectId}", objectId);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Takeover failed");
+                }
+            });
         }
     }
     
@@ -621,7 +668,7 @@ public class AircraftManager
             // aircraft visually already has (reference point above the
             // pavement), so there is no downward teleport.
             _liftoffSent = true;
-            _pendingLiftoffInit = true;
+            // Phase A: frozen object, altitude writes just work; no INITPOSITION.
             _currentAlt = GroundPlaneAltitudeFt;
             _verticalSpeedFpm = 300.0;
             _logger.LogInformation("✈ Liftoff at {Speed:F0} kt, pitch {Pitch:F1}°",
@@ -1082,61 +1129,32 @@ public class AircraftManager
     {
         var objectId = _aircraftObjectId!.Value;
 
-        if (_pendingLiftoffInit || _pendingTouchdownInit)
+        // Phase A: the object is frozen and released from the AI, so a
+        // single full position write per frame is authoritative in
+        // every state, ground included. No ground/air split, no
+        // INITPOSITION, no ground snap fighting us.
+        var pos = new AirPositionData
         {
-            var init = new SIMCONNECT_DATA_INITPOSITION
-            {
-                Latitude = _currentLat,
-                Longitude = _currentLon,
-                Altitude = _currentAlt,
-                Pitch = -_currentPitch,
-                Bank = -_currentBank,
-                Heading = _currentHeading,
-                OnGround = _pendingTouchdownInit ? 1u : 0u,
-                Airspeed = (uint)Math.Max(0, (int)Math.Round(_currentSpeedKts))
-            };
-            sc.SetDataOnSimObject(DataDefinition.InitPosition, objectId,
-                                  SIMCONNECT_DATA_SET_FLAG.DEFAULT, init);
-            _pendingLiftoffInit = false;
-            _pendingTouchdownInit = false;
-        }
+            Latitude = _currentLat,
+            Longitude = _currentLon,
+            Altitude = _currentAlt,
+            Pitch = -_currentPitch,
+            Bank = -_currentBank,
+            Heading = _currentHeading
+        };
+        sc.SetDataOnSimObject(DataDefinition.AirPosition, objectId,
+                              SIMCONNECT_DATA_SET_FLAG.DEFAULT, pos);
 
-        if (IsOnGroundState())
-        {
-            var ground = new GroundPositionData
-            {
-                Latitude = _currentLat,
-                Longitude = _currentLon,
-                Pitch = -_currentPitch,
-                Heading = _currentHeading
-            };
-            sc.SetDataOnSimObject(DataDefinition.GroundPosition, objectId,
-                                  SIMCONNECT_DATA_SET_FLAG.DEFAULT, ground);
-        }
-        else
-        {
-            var air = new AirPositionData
-            {
-                Latitude = _currentLat,
-                Longitude = _currentLon,
-                Altitude = _currentAlt,
-                Pitch = -_currentPitch,
-                Bank = -_currentBank,
-                Heading = _currentHeading
-            };
-            sc.SetDataOnSimObject(DataDefinition.AirPosition, objectId,
-                                  SIMCONNECT_DATA_SET_FLAG.DEFAULT, air);
-        }
-
-        // Velocity consistent with the position writes so the simulator
-        // extrapolates between frames instead of stopping the aircraft.
-        // X = lateral, Y = vertical, Z = longitudinal (forward). Writing the
-        // forward speed into X was the original vibration bug.
+        // Body velocity: zero on the ground (a ground speed makes the
+        // sim work wheels/suspension against the frozen object and the
+        // nose dips), forward speed in the air so the sim's own speed
+        // (gear logic, sound) follows ours. Z = longitudinal.
+        var onGround = IsOnGroundState();
         var velData = new AircraftVelocityData
         {
             VelocityBodyX = 0,
-            VelocityBodyY = _verticalSpeedFpm / 60.0 * 0.3048,
-            VelocityBodyZ = _currentSpeedKts * 0.514444
+            VelocityBodyY = onGround ? 0 : _verticalSpeedFpm / 60.0 * 0.3048,
+            VelocityBodyZ = onGround ? 0 : _currentSpeedKts * 0.514444
         };
         sc.SetDataOnSimObject(DataDefinition.AircraftVelocity, objectId,
                               SIMCONNECT_DATA_SET_FLAG.DEFAULT, velData);
