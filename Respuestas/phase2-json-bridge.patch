@@ -1,0 +1,399 @@
+diff --git a/LiveTraffic-MSFS-Fork/config.json b/LiveTraffic-MSFS-Fork/config.json
+index 7537ec9..a3f7604 100644
+--- a/LiveTraffic-MSFS-Fork/config.json
++++ b/LiveTraffic-MSFS-Fork/config.json
+@@ -1,11 +1,12 @@
+ {
+   "displayRadiusNm": 80,
+   "maxAircraft": 150,
+-  "bufferDelaySec": 60,
++  "bufferDelaySec": 3,
+   "sources": {
+     "trafficbrain": {
+       "enabled": true,
+-      "intervalSec": 1
++      "intervalSec": 1,
++      "syntheticFallback": false
+     },
+     "adsbfi": {
+       "enabled": false
+diff --git a/LiveTraffic-MSFS-Fork/src/sources/trafficbrain.js b/LiveTraffic-MSFS-Fork/src/sources/trafficbrain.js
+index c5acd8d..fd0db60 100644
+--- a/LiveTraffic-MSFS-Fork/src/sources/trafficbrain.js
++++ b/LiveTraffic-MSFS-Fork/src/sources/trafficbrain.js
+@@ -29,10 +29,14 @@ export class TrafficBrainSource extends Source {
+ 
+     async fetch(center, radiusNm) {
+         try {
+-            // Read TrafficBrain output file
++            // Read TrafficBrain output file. No file (or a stale one)
++            // means TrafficBrain.Core is not running: return no
++            // traffic rather than inventing a ghost aircraft at JFK.
++            // Synthetic fallback is opt-in via cfg.syntheticFallback.
+             if (!fs.existsSync(OUTPUT_FILE)) {
+-                // No file yet - generate synthetic fallback traffic
+-                return this.generateSyntheticTraffic(center);
++                return this.cfg.syntheticFallback
++                    ? this.generateSyntheticTraffic(center)
++                    : [];
+             }
+ 
+             const data = fs.readFileSync(OUTPUT_FILE, 'utf8');
+@@ -41,6 +45,10 @@ export class TrafficBrainSource extends Source {
+             const positions = [];
+ 
+             for (const ac of aircraft) {
++                // Drop snapshots older than 5 s: the writer is dead or
++                // paused, and extrapolating them would fly a ghost.
++                const tSec = ac.t ? ac.t / 1000 : now;
++                if (now - tSec > 5) continue;
+                 // Convert TrafficBrain format to LiveTraffic position format
+                 positions.push({
+                     hex: ac.hex || this.generateHex(ac.callsign),
+@@ -56,7 +64,7 @@ export class TrafficBrainSource extends Source {
+                     track: ac.heading,
+                     vsFpm: ac.verticalSpeedFpm || 0,
+                     onGround: ac.onGround || false,
+-                    t: now,
++                    t: tSec,
+                     source: 'trafficbrain',
+                     kind: 'synthetic',
+                 });
+@@ -79,8 +87,9 @@ export class TrafficBrainSource extends Source {
+             if (e.code !== 'ENOENT') {
+                 log.warn(`TrafficBrain source: error reading output file: ${e.message}`);
+             }
+-            // Fall back to synthetic traffic
+-            return this.generateSyntheticTraffic(center);
++            return this.cfg.syntheticFallback
++                ? this.generateSyntheticTraffic(center)
++                : [];
+         }
+     }
+ 
+diff --git a/src/TrafficBrain.Core/Program.cs b/src/TrafficBrain.Core/Program.cs
+index 0ace540..18dc02b 100644
+--- a/src/TrafficBrain.Core/Program.cs
++++ b/src/TrafficBrain.Core/Program.cs
+@@ -160,6 +160,19 @@ public class ProgramH4
+             _aircraftManager = new AircraftManager(loggerFactory.CreateLogger<AircraftManager>(), _simConnect);
+             _aircraftManager.SetGroundAltitudeFt(_groundAltitudeFt);
+ 
++            // Phase 2: LiveTraffic JSON bridge. When enabled, the
++            // manager publishes trafficbrain-output.json and the
++            // LiveTraffic fork spawns/moves the aircraft; direct
++            // SimConnect writes stay off so there is no duplicate.
++            var bridgeEnabled = bool.TryParse(
++                configuration["LiveTrafficBridge:Enabled"], out var be) && be;
++            _aircraftManager.UseLiveTrafficBridge = bridgeEnabled;
++            var bridgePath = configuration["LiveTrafficBridge:OutputPath"];
++            if (!string.IsNullOrWhiteSpace(bridgePath))
++                _aircraftManager.BridgeOutputPath = bridgePath;
++            Log.Information("LiveTraffic bridge: {State} -> {Path}",
++                bridgeEnabled ? "ON" : "off", _aircraftManager.BridgeOutputPath);
++
+             // Kinematics run on the SimConnect pump thread, synchronised to
+             // the simulator's visual frame. The UI timer below only refreshes
+             // text/marker and checks phase completion.
+diff --git a/src/TrafficBrain.Core/appsettings.json b/src/TrafficBrain.Core/appsettings.json
+index 0332446..c4f1fc1 100644
+--- a/src/TrafficBrain.Core/appsettings.json
++++ b/src/TrafficBrain.Core/appsettings.json
+@@ -1,4 +1,8 @@
+ {
++    "LiveTrafficBridge":  {
++                       "Enabled":  false,
++                       "OutputPath":  "C:\\Users\\User\\Music\\MAFA\\trafficbrain-output.json"
++                   },
+     "SimConnect":  {
+                        "ApplicationName":  "TrafficBrain",
+                        "UpdateRateHz":  30,
+diff --git a/src/TrafficBrain.SimInterface/AircraftManager.cs b/src/TrafficBrain.SimInterface/AircraftManager.cs
+index dbccfa4..7b2dfc7 100644
+--- a/src/TrafficBrain.SimInterface/AircraftManager.cs
++++ b/src/TrafficBrain.SimInterface/AircraftManager.cs
+@@ -172,6 +172,24 @@ public class AircraftManager
+     }
+ 
+     public bool AutoTakeoffAfterTaxi { get; set; } = true;
++
++    // ---- LiveTraffic JSON bridge (Phase 2) ----
++    // When true, this manager is a pure logic engine: it does NOT
++    // create a SimConnect object and does NOT write positions. It
++    // publishes snapshots to trafficbrain-output.json and the
++    // LiveTraffic fork spawns and moves the aircraft. Creating the
++    // object here as well would put two aircraft in the sim.
++    // Default false: direct SimConnect mode (H4/H5 tests) unchanged.
++    public bool UseLiveTrafficBridge { get; set; } = false;
++    public string BridgeOutputPath { get; set; } =
++        @"C:\Users\User\Music\MAFA\trafficbrain-output.json";
++    public string BridgeHex { get; set; } = "484001";
++    public string BridgeCallsign { get; set; } = "TBR001";
++    public string BridgeRegistration { get; set; } = "";
++    public string BridgeTypeCode { get; set; } = "A20N";
++    private TrafficBrainJsonExporter? _jsonExporter;
++    private TrafficBrainJsonExporter JsonExporter =>
++        _jsonExporter ??= new TrafficBrainJsonExporter(_logger, BridgeOutputPath);
+     
+     public AircraftManager(ILogger<AircraftManager> logger, SimConnectClient simConnect)
+     {
+@@ -231,7 +249,8 @@ public class AircraftManager
+         string title;
+         lock (_sync)
+         {
+-            if (_aircraftObjectId.HasValue)
++            if (_aircraftObjectId.HasValue ||
++                (UseLiveTrafficBridge && _state != AircraftState.NotSpawned))
+             {
+                 _logger.LogWarning("Spawn ignored: aircraft already exists. Despawn first.");
+                 return;
+@@ -253,6 +272,23 @@ public class AircraftManager
+             _pendingLiftoffInit = false;
+             _pendingTouchdownInit = false;
+             _state = AircraftState.NotSpawned;
++
++            if (UseLiveTrafficBridge)
++            {
++                // LiveTraffic owns spawn/motion; we only run the state
++                // machine. Internal altitude is the reference point,
++                // so a ground spawn sits at ground + gear height.
++                if (onGround) _currentAlt = GroundPlaneAltitudeFt;
++                _state = onGround ? AircraftState.Parked : AircraftState.Airborne;
++                _stateEntryTime = DateTime.UtcNow;
++                _lastKinematicUpdate = DateTime.UtcNow;
++                _lastSimulationTimeSeconds = null;
++                ExportSnapshotLocked(force: true);
++                _logger.LogInformation(
++                    "Bridge spawn {Callsign}: {Lat:F6}, {Lon:F6}, hdg {Hdg:F0}, {State} -> {Path}",
++                    BridgeCallsign, lat, lon, heading, _state, BridgeOutputPath);
++                return;
++            }
+         }
+ 
+         _simConnect.Enqueue(sc =>
+@@ -429,7 +465,11 @@ public class AircraftManager
+         lock (_sync)
+         {
+             var sc = _simConnect.GetSimConnectInstance();
+-            if (sc == null || !_aircraftObjectId.HasValue) return;
++            if (UseLiveTrafficBridge)
++            {
++                if (_state == AircraftState.NotSpawned) return;
++            }
++            else if (sc == null || !_aircraftObjectId.HasValue) return;
+ 
+             double dt;
+             if (simulationTimeSeconds.HasValue && _lastSimulationTimeSeconds.HasValue)
+@@ -495,7 +535,10 @@ public class AircraftManager
+                     break;
+             }
+ 
+-            SendPositionToSim(sc);
++            if (UseLiveTrafficBridge)
++                ExportSnapshotLocked();
++            else
++                SendPositionToSim(sc!);
+         }
+     }
+ 
+@@ -963,6 +1006,42 @@ public class AircraftManager
+             !_liftoffSent) ||
+         (_state == AircraftState.Landing && _currentAlt <= GroundPlaneAltitudeFt + 5);
+ 
++    // Caller must hold _sync. Altitude is converted from the internal
++    // reference point to geometric altitude (see exporter docs).
++    private void ExportSnapshotLocked(bool force = false)
++    {
++        var snapshot = new TrafficBrainAircraftSnapshot(
++            Hex: BridgeHex,
++            Callsign: BridgeCallsign,
++            Registration: BridgeRegistration,
++            Type: BridgeTypeCode,
++            Lat: _currentLat,
++            Lon: _currentLon,
++            AltFt: Math.Max(_groundAltitudeFt, _currentAlt - GearHeightFt),
++            SpeedKts: _currentSpeedKts,
++            Heading: _currentHeading,
++            VerticalSpeedFpm: _verticalSpeedFpm,
++            OnGround: IsOnGroundState(),
++            Phase: _state switch
++            {
++                AircraftState.Parked => "parked",
++                AircraftState.TaxiOut or AircraftState.TaxiIn => "taxi",
++                AircraftState.HoldingShort => "holding_short",
++                AircraftState.Takeoff or AircraftState.TakingOff => "takeoff",
++                AircraftState.Climb => "climb",
++                AircraftState.Cruise or AircraftState.Airborne => "cruise",
++                AircraftState.Downwind => "downwind",
++                AircraftState.Base => "base",
++                AircraftState.Final or AircraftState.FinalApproach => "final",
++                AircraftState.Landing => "landing",
++                AircraftState.Rollout => "rollout",
++                AircraftState.Complete => "complete",
++                _ => "unknown",
++            },
++            TimestampMs: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
++        JsonExporter.Export(new[] { snapshot }, force);
++    }
++
+     private void SendPositionToSim(SimConnect sc)
+     {
+         var objectId = _aircraftObjectId!.Value;
+@@ -1105,6 +1184,9 @@ public class AircraftManager
+             });
+         }
+         
++        if (UseLiveTrafficBridge)
++            JsonExporter.Clear();
++
+         lock (_sync)
+         {
+             _aircraftObjectId = null;
+diff --git a/src/TrafficBrain.SimInterface/TrafficBrainJsonExporter.cs b/src/TrafficBrain.SimInterface/TrafficBrainJsonExporter.cs
+new file mode 100644
+index 0000000..ed1b6e2
+--- /dev/null
++++ b/src/TrafficBrain.SimInterface/TrafficBrainJsonExporter.cs
+@@ -0,0 +1,142 @@
++using System.Text.Json;
++using System.Text.Json.Serialization;
++using Microsoft.Extensions.Logging;
++
++namespace TrafficBrain.SimInterface;
++
++/// <summary>
++/// One aircraft snapshot in the JSON bridge format consumed by the
++/// LiveTraffic fork (LiveTraffic-MSFS-Fork/src/sources/trafficbrain.js).
++/// Field names are camelCase on the wire via JsonPropertyName so the
++/// Node side needs no mapping layer.
++///
++/// Altitude semantics: altFt is geometric altitude of the aircraft,
++/// i.e. airport elevation while on the ground. AircraftManager's
++/// internal altitude is the SimConnect reference point (gear height
++/// above the pavement), so the manager subtracts GearHeightFt before
++/// building a snapshot. LiveTraffic does its own ground snapping;
++/// feeding it reference-point altitude would float every parked
++/// aircraft by the gear height.
++/// </summary>
++public sealed record TrafficBrainAircraftSnapshot(
++    [property: JsonPropertyName("hex")] string Hex,
++    [property: JsonPropertyName("callsign")] string Callsign,
++    [property: JsonPropertyName("registration")] string Registration,
++    [property: JsonPropertyName("type")] string Type,
++    [property: JsonPropertyName("lat")] double Lat,
++    [property: JsonPropertyName("lon")] double Lon,
++    [property: JsonPropertyName("altFt")] double AltFt,
++    [property: JsonPropertyName("speedKts")] double SpeedKts,
++    [property: JsonPropertyName("heading")] double Heading,
++    [property: JsonPropertyName("verticalSpeedFpm")] double VerticalSpeedFpm,
++    [property: JsonPropertyName("onGround")] bool OnGround,
++    [property: JsonPropertyName("phase")] string Phase,
++    // Unix epoch milliseconds when the snapshot was taken. The Node
++    // source uses it to drop stale data instead of extrapolating a
++    // dead TrafficBrain.Core forever.
++    [property: JsonPropertyName("t")] long TimestampMs);
++
++/// <summary>
++/// Writes aircraft snapshots to trafficbrain-output.json for the
++/// LiveTraffic fork to read once per second.
++///
++/// Design choices:
++///  - System.Text.Json: in-framework, no extra package, and the
++///    payload is tiny (~250 bytes per aircraft).
++///  - Atomic publish: serialize to a temp file in the same folder,
++///    then File.Move(overwrite). The reader therefore only ever sees
++///    a complete old file or a complete new file, never a torn write,
++///    so the Node side needs no retry/parse-error recovery path.
++///  - Throttled to 10 Hz by default. UpdateKinematics runs per visual
++///    frame; writing at frame rate would be pure disk churn for a
++///    reader polling at 1 Hz. 100 ms keeps the file fresh enough that
++///    the reader's 1 s poll never sees data older than ~1.1 s.
++///  - Failures are non-fatal: a locked/full disk logs once per
++///    backoff window and the next tick retries. TrafficBrain must
++///    never crash because its output file could not be written.
++///  - Thread-safe: all state is under one lock; Export may be called
++///    from the SimConnect pump thread while Despawn clears from UI.
++/// </summary>
++public sealed class TrafficBrainJsonExporter
++{
++    private static readonly JsonSerializerOptions JsonOptions = new()
++    {
++        WriteIndented = false,
++    };
++
++    private readonly ILogger _logger;
++    private readonly string _outputPath;
++    private readonly string _tempPath;
++    private readonly TimeSpan _minInterval;
++    private readonly object _sync = new();
++
++    private DateTime _lastWriteUtc = DateTime.MinValue;
++    private DateTime _nextErrorLogUtc = DateTime.MinValue;
++    private int _consecutiveFailures;
++
++    public TrafficBrainJsonExporter(
++        ILogger logger,
++        string outputPath,
++        int minIntervalMs = 100)
++    {
++        _logger = logger;
++        _outputPath = outputPath;
++        _tempPath = outputPath + ".tmp";
++        _minInterval = TimeSpan.FromMilliseconds(Math.Max(10, minIntervalMs));
++    }
++
++    public string OutputPath => _outputPath;
++
++    /// <summary>
++    /// Publish a snapshot list if the throttle interval has elapsed.
++    /// Pass force: true for spawn/despawn so LiveTraffic sees the
++    /// change immediately instead of up to 100 ms later.
++    /// Returns true when the file was written.
++    /// </summary>
++    public bool Export(IReadOnlyList<TrafficBrainAircraftSnapshot> aircraft, bool force = false)
++    {
++        lock (_sync)
++        {
++            var now = DateTime.UtcNow;
++            if (!force && now - _lastWriteUtc < _minInterval)
++                return false;
++
++            try
++            {
++                var json = JsonSerializer.Serialize(aircraft, JsonOptions);
++                var directory = Path.GetDirectoryName(_outputPath);
++                if (!string.IsNullOrEmpty(directory))
++                    Directory.CreateDirectory(directory);
++
++                File.WriteAllText(_tempPath, json);
++                File.Move(_tempPath, _outputPath, overwrite: true);
++
++                _lastWriteUtc = now;
++                if (_consecutiveFailures > 0)
++                {
++                    _logger.LogInformation(
++                        "TrafficBrain JSON bridge recovered after {Failures} failed writes",
++                        _consecutiveFailures);
++                    _consecutiveFailures = 0;
++                }
++                return true;
++            }
++            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
++            {
++                _consecutiveFailures++;
++                if (now >= _nextErrorLogUtc)
++                {
++                    _logger.LogWarning(
++                        "TrafficBrain JSON bridge write failed ({Failures} in a row): {Message}",
++                        _consecutiveFailures, ex.Message);
++                    // Log at most once per 10 s; retry every tick.
++                    _nextErrorLogUtc = now.AddSeconds(10);
++                }
++                return false;
++            }
++        }
++    }
++
++    /// <summary>Publish an empty list so LiveTraffic despawns everything.</summary>
++    public void Clear() => Export(Array.Empty<TrafficBrainAircraftSnapshot>(), force: true);
++}
