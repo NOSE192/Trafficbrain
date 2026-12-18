@@ -51,8 +51,15 @@ public class AircraftManager
     // altitude at liftoff teleports the aircraft down by the gear height,
     // and descending to airport elevation before touchdown buries it by
     // the same amount, so the ground snap teleports it back up.
-    private const double GearHeightFt = 12.0;
-    private double GroundPlaneAltitudeFt => _groundAltitudeFt + GearHeightFt;
+    // Measured from the sim before takeover (planeAlt - groundAlt
+    // while it rests on its gear), like the fork's gearOffset. The
+    // assumed 12 ft fought the gear compression: magnet down after
+    // liftoff, then a sudden release nose-up.
+    private double _gearHeightFt = 12.0;
+    private double GearHeightFt => _gearHeightFt;
+    private double GroundPlaneAltitudeFt => _groundAltitudeFt + _gearHeightFt;
+    private bool _takenOver;
+    private DateTime _spawnedAtUtc = DateTime.MinValue;
     private double _runwayHeading = 0;
     
     // Aircraft state
@@ -237,6 +244,55 @@ public class AircraftManager
     {
         _logger = logger;
         _simConnect = simConnect;
+        _simConnect.ObjectInfoReceived += OnObjectInfo;
+    }
+
+    private void OnObjectInfo(object? sender, ObjectInfoEventArgs e)
+    {
+        lock (_sync)
+        {
+            if (_takenOver || !_aircraftObjectId.HasValue ||
+                e.ObjectId != _aircraftObjectId.Value || !e.SimOnGround)
+                return;
+            var measured = e.PlaneAltitudeFt - e.GroundAltitudeFt;
+            if (measured is > 3.0 and < 30.0)
+            {
+                _gearHeightFt = measured;
+                _groundAltitudeFt = e.GroundAltitudeFt;
+                if (_state == AircraftState.Parked)
+                    _currentAlt = GroundPlaneAltitudeFt;
+                _logger.LogInformation(
+                    "📏 Gear height measured {Gear:F2} ft (static CG {Cg:F2} ft), ground {Ground:F1} ft",
+                    _gearHeightFt, e.StaticCgToGroundFt, _groundAltitudeFt);
+            }
+        }
+        TakeOver(e.ObjectId);
+    }
+
+    private void TakeOver(uint objectId)
+    {
+        lock (_sync)
+        {
+            if (_takenOver) return;
+            _takenOver = true;
+        }
+        _simConnect.Enqueue(sc =>
+        {
+            try
+            {
+                sc.AIReleaseControl(objectId, DataRequest.ReleaseControl);
+                foreach (var ev in new[] { ClientEvent.FreezeLatLon, ClientEvent.FreezeAlt, ClientEvent.FreezeAtt })
+                    sc.TransmitClientEvent(objectId, ev, 1, EventGroup.Highest,
+                        SIMCONNECT_EVENT_FLAG.GROUPID_IS_PRIORITY);
+                sc.TransmitClientEvent(objectId, ClientEvent.EngineAutoStart, 0,
+                    EventGroup.Highest, SIMCONNECT_EVENT_FLAG.GROUPID_IS_PRIORITY);
+                _logger.LogInformation("🧊 Takeover: AI released, position frozen, ObjectID={ObjectId}", objectId);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Takeover failed");
+            }
+        });
     }
     
     public void RegisterDataDefinitions()
@@ -394,25 +450,21 @@ public class AircraftManager
             }
             _logger.LogInformation("✅ Aircraft spawned, ObjectID={ObjectId}, State={State}", objectId, _state);
 
-            // Take over from the sim AI and freeze: from here only our
-            // per-frame position writes move the aircraft.
-            _simConnect.Enqueue(sc =>
+            lock (_sync)
             {
-                try
-                {
-                    sc.AIReleaseControl(objectId, DataRequest.ReleaseControl);
-                    foreach (var ev in new[] { ClientEvent.FreezeLatLon, ClientEvent.FreezeAlt, ClientEvent.FreezeAtt })
-                        sc.TransmitClientEvent(objectId, ev, 1, EventGroup.Highest,
-                            SIMCONNECT_EVENT_FLAG.GROUPID_IS_PRIORITY);
-                    sc.TransmitClientEvent(objectId, ClientEvent.EngineAutoStart, 0,
-                        EventGroup.Highest, SIMCONNECT_EVENT_FLAG.GROUPID_IS_PRIORITY);
-                    _logger.LogInformation("🧊 Takeover: AI released, position frozen, ObjectID={ObjectId}", objectId);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex, "Takeover failed");
-                }
-            });
+                _takenOver = false;
+                _spawnedAtUtc = DateTime.UtcNow;
+            }
+            if (_spawnOnGround)
+            {
+                // Let the sim rest it on its gear and measure the real
+                // gear height first; OnObjectInfo then takes over.
+                _simConnect.RequestObjectInfo(objectId);
+            }
+            else
+            {
+                TakeOver(objectId);
+            }
         }
     }
     
@@ -619,8 +671,14 @@ public class AircraftManager
 
             if (UseLiveTrafficBridge)
                 ExportSnapshotLocked();
-            else
+            else if (_takenOver)
                 SendPositionToSim(sc!);
+            else if ((DateTime.UtcNow - _spawnedAtUtc).TotalSeconds > 3.0 &&
+                     _aircraftObjectId.HasValue)
+            {
+                _logger.LogWarning("No object info after 3 s; taking over with assumed gear height");
+                TakeOver(_aircraftObjectId.Value);
+            }
         }
     }
 

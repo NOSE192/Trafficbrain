@@ -37,13 +37,24 @@ public class SimConnectClient : IDisposable
     private enum DataDefinition
     {
         UserPosition = 0,
-        FrameTick = 1
+        FrameTick = 1,
+        ObjectInfo = 2
     }
 
     private enum DataRequest
     {
         UserPosition = 0,
-        FrameTick = 1
+        FrameTick = 1,
+        ObjectInfo = 2
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
+    private struct ObjectInfoData
+    {
+        public double PlaneAltitudeFt;
+        public double GroundAltitudeFt;
+        public double StaticCgToGroundFt;
+        public double SimOnGround;
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
@@ -76,6 +87,15 @@ public class SimConnectClient : IDisposable
     // Carries the simulator clock (seconds) so kinematics integrate
     // on sim time, not jittery wall-clock dt.
     public event Action<double>? VisualFrame;
+    public event EventHandler<ObjectInfoEventArgs>? ObjectInfoReceived;
+
+    /// <summary>Ask the sim for an object's resting height data (1 Hz).</summary>
+    public void RequestObjectInfo(uint objectId)
+    {
+        Enqueue(sc => sc.RequestDataOnSimObject(DataRequest.ObjectInfo,
+            DataDefinition.ObjectInfo, objectId, SIMCONNECT_PERIOD.SECOND,
+            SIMCONNECT_DATA_REQUEST_FLAG.DEFAULT, 0, 0, 0));
+    }
 
     public bool IsConnected => _connected;
 
@@ -262,6 +282,13 @@ public class SimConnectClient : IDisposable
             SimConnect.SIMCONNECT_OBJECT_ID_USER, SIMCONNECT_PERIOD.VISUAL_FRAME,
             SIMCONNECT_DATA_REQUEST_FLAG.DEFAULT, 0, 0, 0);
 
+        // Object info: how high the sim rests an AI object on its gear.
+        _simConnect.AddToDataDefinition(DataDefinition.ObjectInfo, "PLANE ALTITUDE", "feet", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+        _simConnect.AddToDataDefinition(DataDefinition.ObjectInfo, "GROUND ALTITUDE", "feet", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+        _simConnect.AddToDataDefinition(DataDefinition.ObjectInfo, "STATIC CG TO GROUND", "feet", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+        _simConnect.AddToDataDefinition(DataDefinition.ObjectInfo, "SIM ON GROUND", "bool", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+        _simConnect.RegisterDataDefineStruct<ObjectInfoData>(DataDefinition.ObjectInfo);
+
         _logger.LogInformation("Data definitions registered + user position and visual-frame tick requested");
     }
 
@@ -307,6 +334,20 @@ public class SimConnectClient : IDisposable
         {
             var tick = (FrameTickData)data.dwData[0];
             VisualFrame?.Invoke(tick.SimulationTime);
+            return;
+        }
+
+        if (data.dwRequestID == (uint)DataRequest.ObjectInfo)
+        {
+            var info = (ObjectInfoData)data.dwData[0];
+            ObjectInfoReceived?.Invoke(this, new ObjectInfoEventArgs
+            {
+                ObjectId = data.dwObjectID,
+                PlaneAltitudeFt = info.PlaneAltitudeFt,
+                GroundAltitudeFt = info.GroundAltitudeFt,
+                StaticCgToGroundFt = info.StaticCgToGroundFt,
+                SimOnGround = info.SimOnGround != 0
+            });
             return;
         }
 
@@ -380,4 +421,14 @@ public class AircraftSpawnedEventArgs : EventArgs
 {
     public uint ObjectId { get; init; }
     public uint RequestId { get; init; }
+}
+
+
+public class ObjectInfoEventArgs : EventArgs
+{
+    public uint ObjectId { get; init; }
+    public double PlaneAltitudeFt { get; init; }
+    public double GroundAltitudeFt { get; init; }
+    public double StaticCgToGroundFt { get; init; }
+    public bool SimOnGround { get; init; }
 }
