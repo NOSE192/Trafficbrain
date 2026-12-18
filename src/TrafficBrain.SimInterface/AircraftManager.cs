@@ -30,6 +30,7 @@ public class AircraftManager
     private double _groundAltitudeFt = 14.0;
     private double _currentSpeedKts = 0;
     private double _verticalSpeedFpm = 0;
+    private double _pitchRateDegPerSec = 0;
     private double _yawRateDegSec = 0;
     private double? _lastSimulationTimeSeconds;
     private bool _spawnOnGround = true;
@@ -321,6 +322,7 @@ public class AircraftManager
             _currentBank = 0;
             _currentSpeedKts = onGround ? 0 : speedKts;
             _verticalSpeedFpm = 0;
+            _pitchRateDegPerSec = 0;
             _yawRateDegSec = 0;
             _liftoffSent = false;
             _pendingLiftoffInit = false;
@@ -674,10 +676,15 @@ public class AircraftManager
         SteerToRunwayCentreline(dt, maxYawRate: _liftoffSent ? 3.0 : 1.5);
         MoveAlongHeading(dt);
 
-        if (_currentSpeedKts >= 145.0)
-            _currentPitch = Math.Min(11.0, _currentPitch + 2.5 * dt);
+        // Progressive rotation: pitch rate itself ramps up from 0 to
+        // 2.5 deg/s, so the nose eases up instead of snapping up.
+        if (_currentSpeedKts >= 145.0 && !_liftoffSent)
+        {
+            _pitchRateDegPerSec = Math.Min(2.5, _pitchRateDegPerSec + 1.2 * dt);
+            _currentPitch = Math.Min(11.0, _currentPitch + _pitchRateDegPerSec * dt);
+        }
 
-        if (!_liftoffSent && _currentSpeedKts >= 152.0 && _currentPitch >= 8.5)
+        if (!_liftoffSent && _currentSpeedKts >= 152.0 && _currentPitch >= 9.5)
         {
             // Break the ground lock with INITPOSITION, at the altitude the
             // aircraft visually already has (reference point above the
