@@ -58,7 +58,9 @@ public class AircraftManager
     private double _gustBurst;
     private double _flapTarget;   // 0..1
     private double _flapCurrent;  // ramped
-    private bool _reverseOn;        // occasional strong burst, decays
+    private bool _reverseOn;
+    private bool _goAroundGearUpSent;
+    private bool _goAroundFlapsUpSent;        // occasional strong burst, decays
     private double _lateralDriftM;    // sideways displacement from track
 
     private void UpdateWind(double dt)
@@ -1246,7 +1248,13 @@ public class AircraftManager
         // limits / unstable in gusts (missed approach). ATC-ordered
         // go-arounds come with the ATC module after V1.
         var unstable = Math.Abs(_gustBurst) > 12.0 || Math.Abs(CrosswindKt) > 35.0;
-        if ((RunwayOccupied && heightAglFt < 800) ||
+        // Anticipated separation: ATC lets a departure go with an
+        // arrival on final; the arrival only goes around when it is
+        // ~30 s from the threshold and the runway is still not free.
+        var groundKts = Math.Max(60, _currentSpeedKts - HeadwindKt);
+        var secondsToThreshold = Math.Max(0, -AlongTrackFromThreshold()) /
+                                 (groundKts * 0.514444);
+        if ((RunwayOccupied && secondsToThreshold <= 30) ||
             (unstable && heightAglFt < 500))
         {
             StartGoAround(RunwayOccupied ? "runway occupied" : "weather/unstable");
@@ -1303,6 +1311,8 @@ public class AircraftManager
                 return;
             _state = AircraftState.GoAround;
             _stateEntryTime = DateTime.UtcNow;
+            _goAroundGearUpSent = false;
+            _goAroundFlapsUpSent = false;
         }
         SetFlaps(3);
         _logger.LogWarning("🛫 GO AROUND ({Reason}) at {Alt:F0} ft AGL, {Speed:F0} kt",
@@ -1323,8 +1333,16 @@ public class AircraftManager
         _currentAlt += _verticalSpeedFpm / 60.0 * dt;
 
         var t = (DateTime.UtcNow - _stateEntryTime).TotalSeconds;
-        if (t > 3 && _verticalSpeedFpm > 500) SetGear(false);
-        if (t > 12) SetFlaps(0);
+        if (t > 3 && _verticalSpeedFpm > 500 && !_goAroundGearUpSent)
+        {
+            _goAroundGearUpSent = true;
+            SetGear(false);
+        }
+        if (t > 12 && !_goAroundFlapsUpSent)
+        {
+            _goAroundFlapsUpSent = true;
+            SetFlaps(0);
+        }
         if (_currentAlt > _groundAltitudeFt + 2000)
         {
             _state = AircraftState.Complete;

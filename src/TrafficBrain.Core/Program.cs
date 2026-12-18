@@ -42,12 +42,13 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 14;
+    private const int TestNumber = 15;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
     private static int _selectedAircraft;
     private static int _nextRequestOffset;
+    private static (double Lat, double Lon)? _userPosition;
     private static AircraftManager? _aircraftManager =>
         _fleet.Count == 0 ? null :
         _fleet[Math.Clamp(_selectedAircraft, 0, _fleet.Count - 1)];
@@ -214,6 +215,9 @@ public class ProgramH4
                 foreach (var m in _fleet.ToArray())
                     m.OnAircraftSpawned(e.ObjectId, e.RequestId);
             };
+
+            _simConnect.UserPositionReceived += (s, e) =>
+                _userPosition = (e.Latitude, e.Longitude);
 
             _simConnect.ExceptionReceived += (s, msg) =>
             {
@@ -569,9 +573,14 @@ public class ProgramH4
                 taxiButton.IsEnabled = enabled;
                 takeoffButton.IsEnabled = enabled;
                 landingButton.IsEnabled = enabled;
-                spawnStandButton.IsEnabled = enabled;
-                spawnTaxiwayButton.IsEnabled = enabled;
-                spawnRunwayButton.IsEnabled = enabled;
+                // Static spawn always available once connected, even
+                // while another aircraft is moving (surprise traffic).
+                if (enabled)
+                {
+                    spawnStandButton.IsEnabled = true;
+                    spawnTaxiwayButton.IsEnabled = true;
+                    spawnRunwayButton.IsEnabled = true;
+                }
             }
 
             void EnsureDefinitionsRegistered()
@@ -919,15 +928,21 @@ public class ProgramH4
                     : default;
                 foreach (var m in _fleet)
                 {
-                    m.RunwayOccupied = _fleet.Any(other =>
+                    m.RunwayOccupied = UserOnRunway(selRwy) || _fleet.Any(other =>
                     {
                         if (ReferenceEquals(other, m)) return false;
                         var pos = other.GetCurrentPosition();
                         if (!pos.HasValue) return false;
-                        var dLat = (pos.Value.Lat - selRwy.Lat) * 111320.0;
-                        var dLon = (pos.Value.Lon - selRwy.Lon) * 111320.0 *
+                        // Box over the runway axis, not a circle: a
+                        // stand/taxiway near the threshold must not
+                        // count as occupying the runway.
+                        var east = (pos.Value.Lon - selRwy.Lon) * 111320.0 *
                                    Math.Cos(selRwy.Lat * Math.PI / 180.0);
-                        return Math.Sqrt(dLat * dLat + dLon * dLon) < 800;
+                        var north = (pos.Value.Lat - selRwy.Lat) * 111320.0;
+                        var hdgRad = selRwy.Heading * Math.PI / 180.0;
+                        var along = east * Math.Sin(hdgRad) + north * Math.Cos(hdgRad);
+                        var cross = east * Math.Cos(hdgRad) - north * Math.Sin(hdgRad);
+                        return along > -100 && along < 4000 && Math.Abs(cross) < 60;
                     });
                 }
 
@@ -1156,6 +1171,19 @@ public class ProgramH4
     {
         if (_routeLine != null)
             _routeLine.Points = new PointCollection();
+    }
+
+    private static bool UserOnRunway(
+        (string Name, double Lat, double Lon, double Heading) rwy)
+    {
+        if (!_userPosition.HasValue || rwy.Name == null) return false;
+        var east = (_userPosition.Value.Lon - rwy.Lon) * 111320.0 *
+                   Math.Cos(rwy.Lat * Math.PI / 180.0);
+        var north = (_userPosition.Value.Lat - rwy.Lat) * 111320.0;
+        var hdgRad = rwy.Heading * Math.PI / 180.0;
+        var along = east * Math.Sin(hdgRad) + north * Math.Cos(hdgRad);
+        var cross = east * Math.Cos(hdgRad) - north * Math.Sin(hdgRad);
+        return along > -100 && along < 4000 && Math.Abs(cross) < 60;
     }
 
     private static void CentreMapOn(double lat, double lon, double pixelsPerMeter)
