@@ -42,7 +42,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 21;
+    private const int TestNumber = 22;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -57,6 +57,7 @@ public class ProgramH4
     private static Dictionary<string, TaxiNode>? _taxiNodes;
     private static List<TaxiEdge>? _taxiEdges;
     private static PreparedTaxiGraph? _taxiGraph;
+    private static PreparedTaxiGraph? _runwayGraph;
 
     private static Phase _phase = Phase.None;
     private static volatile bool _phaseRunning;
@@ -142,6 +143,10 @@ public class ProgramH4
             // routing still looks wrong.
             var pathfinder = new TaxiPathfinder(loggerFactory.CreateLogger<TaxiPathfinder>());
             _taxiGraph = pathfinder.Prepare(_taxiNodes, _taxiEdges);
+            // Second graph including runway edges, only to pathfind
+            // the entry segment hold-short -> runway centreline.
+            _runwayGraph = pathfinder.Prepare(_taxiNodes, _taxiEdges,
+                                              includeRunwayEdges: true);
 
             _groundAltitudeFt = _airport.Altitude > 0 ? _airport.Altitude : 14.0;
 
@@ -779,6 +784,32 @@ public class ProgramH4
                 }
                 var (path, startNode, endNode) = route.Value;
                 var rwy = rwySel;
+                // Pathfind INTO the runway: hold-short -> centreline
+                // node 150 m past threshold, over real taxiway/runway
+                // edges, instead of a straight line across the grass.
+                if (_runwayGraph != null)
+                {
+                    var hRad = rwy.Heading * Math.PI / 180.0;
+                    var entryLat = rwy.Lat + 150 / 111320.0 * Math.Cos(hRad);
+                    var entryLon = rwy.Lon + 150 / (111320.0 * Math.Cos(rwy.Lat * Math.PI / 180.0)) * Math.Sin(hRad);
+                    var entryNode = _runwayGraph.Nodes
+                        .OrderBy(n => PreparedTaxiGraph.DistanceMeters(
+                            n.Latitude, n.Longitude, entryLat, entryLon))
+                        .FirstOrDefault();
+                    var entryPath = entryNode == null ? null
+                        : _runwayGraph.FindPathNodes(endNode.NodeId, entryNode.NodeId);
+                    if (entryPath is { Count: > 1 })
+                    {
+                        path = path.Concat(entryPath.Skip(1)).ToList();
+                        Log.Information("Runway entry path: {Count} nodes to {Entry}",
+                                        entryPath.Count, entryNode!.NodeId);
+                    }
+                    else
+                    {
+                        Log.Warning("No runway entry path from {End}; line-up will drive direct",
+                                    endNode.NodeId);
+                    }
+                }
                 var heading = Bearing(path[0].Latitude, path[0].Longitude,
                                       path[Math.Min(2, path.Count - 1)].Latitude,
                                       path[Math.Min(2, path.Count - 1)].Longitude);

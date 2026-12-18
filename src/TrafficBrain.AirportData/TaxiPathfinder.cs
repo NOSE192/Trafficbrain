@@ -38,8 +38,10 @@ public sealed class TaxiPathfinder
         List<TaxiEdge> edges,
         double snapMeters = 2.0,
         double maxBridgeMeters = 75.0,
-        bool respectEdgeDirection = false)
-        => PreparedTaxiGraph.Prepare(nodes, edges, _logger, snapMeters, maxBridgeMeters, respectEdgeDirection);
+        bool respectEdgeDirection = false,
+        bool includeRunwayEdges = false)
+        => PreparedTaxiGraph.Prepare(nodes, edges, _logger, snapMeters, maxBridgeMeters,
+                                     respectEdgeDirection, includeRunwayEdges);
 
     /// <summary>
     /// Compatibility entry point used by the existing tests. This rebuilds and
@@ -100,7 +102,8 @@ public sealed class PreparedTaxiGraph
         ILogger? logger = null,
         double snapMeters = 2.0,
         double maxBridgeMeters = 75.0,
-        bool respectEdgeDirection = false)
+        bool respectEdgeDirection = false,
+        bool includeRunwayEdges = false)
     {
         if (nodes.Count == 0)
         {
@@ -206,8 +209,9 @@ public sealed class PreparedTaxiGraph
 
             if (from == to) continue;
 
-            if (edge.PathType != null &&
-                edge.PathType.Contains("RUNWAY", StringComparison.OrdinalIgnoreCase))
+            var isRunway = edge.PathType != null &&
+                edge.PathType.Contains("RUNWAY", StringComparison.OrdinalIgnoreCase);
+            if (isRunway && !includeRunwayEdges)
             {
                 runwayEdgesSkipped++;
                 continue;
@@ -223,6 +227,7 @@ public sealed class PreparedTaxiGraph
             // streets it should instead of cutting across aprons.
             var name = string.IsNullOrWhiteSpace(edge.Name) ? null : edge.Name.Trim();
             if (name == null) cost *= 2.5;
+            if (isRunway) cost *= 3.0; // runway only for entry/exit segment
             if (edge.PathType != null &&
                 edge.PathType.Contains("PATH", StringComparison.OrdinalIgnoreCase))
                 cost *= 1.5;
