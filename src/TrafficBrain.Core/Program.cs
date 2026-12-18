@@ -42,7 +42,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 10;
+    private const int TestNumber = 11;
 
     private static SimConnectClient? _simConnect;
     private static AircraftManager? _aircraftManager;
@@ -447,6 +447,53 @@ public class ProgramH4
                     _aircraftManager.WindDirectionDeg = e2.NewValue;
             };
             leftPanel.Children.Add(windDirSlider);
+
+            // Systems test panel: gear, flaps, spoilers, reverse.
+            var systemsTitle = new TextBlock
+            {
+                Text = "SYSTEMS TEST",
+                FontSize = 12, FontWeight = FontWeights.Bold,
+                Margin = new Thickness(0, 14, 0, 6)
+            };
+            leftPanel.Children.Add(systemsTitle);
+            var systemsPanel = new WrapPanel();
+
+            var gearLevel = 1;
+            var gearButton = new Button { Content = "GEAR: DOWN", Width = 118, Height = 32, Margin = new Thickness(0, 0, 6, 6) };
+            gearButton.Click += (s2, e2) =>
+            {
+                gearLevel = 1 - gearLevel;
+                gearButton.Content = gearLevel == 1 ? "GEAR: DOWN" : "GEAR: UP";
+                _aircraftManager?.SetGear(gearLevel == 1);
+            };
+            systemsPanel.Children.Add(gearButton);
+
+            var flapLevel = 0;
+            var flapButton = new Button { Content = "FLAPS: 0", Width = 118, Height = 32, Margin = new Thickness(0, 0, 6, 6) };
+            flapButton.Click += (s2, e2) =>
+            {
+                flapLevel = (flapLevel + 1) % 5;
+                flapButton.Content = $"FLAPS: {flapLevel}";
+                _aircraftManager?.SetFlaps(flapLevel);
+            };
+            systemsPanel.Children.Add(flapButton);
+
+            var spoilerLevel = 0;
+            var spoilerButton = new Button { Content = "SPOILERS: OFF", Width = 118, Height = 32, Margin = new Thickness(0, 0, 6, 6) };
+            spoilerButton.Click += (s2, e2) =>
+            {
+                spoilerLevel = (spoilerLevel + 1) % 3;
+                spoilerButton.Content = spoilerLevel switch
+                { 0 => "SPOILERS: OFF", 1 => "SPOILERS: HALF", _ => "SPOILERS: FULL" };
+                _aircraftManager?.SetSpoilers(spoilerLevel);
+            };
+            systemsPanel.Children.Add(spoilerButton);
+
+            var reverseButton = new Button { Content = "REVERSE THRUST", Width = 118, Height = 32, Margin = new Thickness(0, 0, 6, 6) };
+            reverseButton.Click += (s2, e2) => _aircraftManager?.ToggleReverseThrust();
+            systemsPanel.Children.Add(reverseButton);
+
+            leftPanel.Children.Add(systemsPanel);
 
             var leftScroll = new ScrollViewer
             {

@@ -48,9 +48,12 @@ public class AircraftManager
     private double _crabDeg;          // heading offset into wind
     private double _windBankDeg;      // bank into wind / gust roll
     private double _windPitchDeg;     // gust pitch wobble
+    private double _lastDt = 0.016;   // for smoothing in SendPositionToSim
     public double CurrentWindKt { get; private set; }
     public double HeadwindKt { get; private set; }
     public double CrosswindKt { get; private set; }
+    private double _gustBurst;        // occasional strong burst, decays
+    private double _lateralDriftM;    // sideways displacement from track
 
     private void UpdateWind(double dt)
     {
@@ -58,10 +61,16 @@ public class AircraftManager
         var tau = 2.5;
         _gustState += -_gustState * dt / tau +
                       Math.Sqrt(2 * dt / tau) * (_windRandom.NextDouble() * 2 - 1);
-        _gustState = Math.Clamp(_gustState, -1.5, 1.5);
+        _gustState = Math.Clamp(_gustState, -1.0, 1.0); // peak = preset gust
         _gustDirState += -_gustDirState * dt / 4.0 +
                          Math.Sqrt(2 * dt / 4.0) * (_windRandom.NextDouble() * 2 - 1) * 8;
         _gustDirState = Math.Clamp(_gustDirState, -25, 25);
+
+        // Occasional gust burst: brief loss-of-control feel, then the
+        // aircraft recovers as the burst decays.
+        if (WindGustKt > 0 && _windRandom.NextDouble() < dt * 0.08)
+            _gustBurst = (_windRandom.NextDouble() * 2 - 1) * WindGustKt;
+        _gustBurst *= Math.Exp(-dt / 1.2);
 
         CurrentWindKt = Math.Max(0, WindSpeedKt + _gustState * WindGustKt);
         var rel = (WindDirectionDeg + _gustDirState - _runwayHeading) * Math.PI / 180.0;
@@ -199,6 +208,12 @@ public class AircraftManager
         CabinLights = 29,
         RecognitionLights = 30,
         PanelLights = 31,
+        GearSet = 20,
+        FlapsSet = 21,
+        GearDown = 32,
+        GearUp = 33,
+        SpoilersSet = 34,
+        ReverseThrustToggle = 35,
     }
 
     public enum AircraftLight
@@ -375,10 +390,19 @@ public class AircraftManager
             sc.MapClientEventToSimEvent(ClientEvent.CabinLights, "CABIN_LIGHTS_SET");
             sc.MapClientEventToSimEvent(ClientEvent.RecognitionLights, "RECOGNITION_LIGHTS_SET");
             sc.MapClientEventToSimEvent(ClientEvent.PanelLights, "PANEL_LIGHTS_SET");
+            sc.MapClientEventToSimEvent(ClientEvent.GearSet, "GEAR_SET");
+            sc.MapClientEventToSimEvent(ClientEvent.GearDown, "GEAR_DOWN");
+            sc.MapClientEventToSimEvent(ClientEvent.GearUp, "GEAR_UP");
+            sc.MapClientEventToSimEvent(ClientEvent.FlapsSet, "FLAPS_SET");
+            sc.MapClientEventToSimEvent(ClientEvent.SpoilersSet, "SPOILERS_SET");
+            sc.MapClientEventToSimEvent(ClientEvent.ReverseThrustToggle, "THROTTLE_REVERSE_THRUST_TOGGLE");
             foreach (var ev in new[] { ClientEvent.LandingLights, ClientEvent.StrobeLights,
                 ClientEvent.BeaconLights, ClientEvent.NavLights, ClientEvent.TaxiLights,
                 ClientEvent.LogoLights, ClientEvent.WingLights, ClientEvent.CabinLights,
-                ClientEvent.RecognitionLights, ClientEvent.PanelLights })
+                ClientEvent.RecognitionLights, ClientEvent.PanelLights,
+                ClientEvent.GearSet, ClientEvent.GearDown, ClientEvent.GearUp,
+                ClientEvent.FlapsSet, ClientEvent.SpoilersSet,
+                ClientEvent.ReverseThrustToggle })
                 sc.AddClientEventToNotificationGroup(EventGroup.Highest, ev, false);
             sc.AddClientEventToNotificationGroup(EventGroup.Highest, ClientEvent.FreezeLatLon, false);
             sc.AddClientEventToNotificationGroup(EventGroup.Highest, ClientEvent.FreezeAlt, false);
@@ -595,6 +619,40 @@ public class AircraftManager
         _logger.LogInformation("💡 {Light} -> level {Level}", light, level);
     }
 
+    private void SendSystemEvent(ClientEvent ev, uint value, string what)
+    {
+        uint? objectId;
+        lock (_sync) objectId = _aircraftObjectId;
+        if (!objectId.HasValue)
+        {
+            _logger.LogWarning("{What} ignored: no aircraft spawned", what);
+            return;
+        }
+        _simConnect.Enqueue(sc => sc.TransmitClientEvent(objectId.Value, ev,
+            value, EventGroup.Highest, SIMCONNECT_EVENT_FLAG.GROUPID_IS_PRIORITY));
+        _logger.LogInformation("⚙ {What} -> {Value}", what, value);
+    }
+
+    public void SetGear(bool down)
+    {
+        SendSystemEvent(down ? ClientEvent.GearDown : ClientEvent.GearUp, 0,
+            down ? "GEAR DOWN" : "GEAR UP");
+        SendSystemEvent(ClientEvent.GearSet, down ? 1u : 0u, "GEAR_SET");
+    }
+
+    /// <summary>Flaps 0=up, 1, 2, 3, 4=full (A320 detents).</summary>
+    public void SetFlaps(int detent) =>
+        SendSystemEvent(ClientEvent.FlapsSet,
+            (uint)(Math.Clamp(detent, 0, 4) * 16383 / 4), $"FLAPS {detent}");
+
+    /// <summary>Spoilers 0=retracted, 1=half, 2=full.</summary>
+    public void SetSpoilers(int level) =>
+        SendSystemEvent(ClientEvent.SpoilersSet,
+            (uint)(Math.Clamp(level, 0, 2) * 16383 / 2), $"SPOILERS {level}");
+
+    public void ToggleReverseThrust() =>
+        SendSystemEvent(ClientEvent.ReverseThrustToggle, 0, "REVERSE THRUST");
+
     public void SetTaxiPath(List<TaxiNode> path)
     {
         _taxiPath = path;
@@ -671,6 +729,8 @@ public class AircraftManager
             _runwayThreshold = (thresholdLat, thresholdLon);
             _runwayHeading = NormalizeHeading(heading);
             _finalPoint = (thresholdLat, thresholdLon);
+            SetGear(true);
+            SetFlaps(4);
             if (_currentSpeedKts < 80) _currentSpeedKts = APPROACH_SPEED_KTS;
             _state = AircraftState.FinalApproach;
             _stateEntryTime = DateTime.UtcNow;
@@ -725,6 +785,7 @@ public class AircraftManager
                 _lastSimulationTimeSeconds = simulationTimeSeconds;
             }
             if (dt > 0.1) dt = 0.1;
+            _lastDt = dt;
             UpdateWind(dt);
 
             switch (_state)
@@ -844,7 +905,7 @@ public class AircraftManager
         if (!_liftoffSent)
             _currentHeading = NormalizeHeading(_currentHeading +
                 CrosswindKt * 0.004 * (_currentSpeedKts / 100.0) * dt * 10);
-        MoveAlongHeading(dt);
+        MoveAlongHeading(dt, applyWind: true);
 
         // Progressive rotation: pitch rate itself ramps up from 0 to
         // 2.5 deg/s, so the nose eases up instead of snapping up.
@@ -907,6 +968,8 @@ public class AircraftManager
             _state = AircraftState.Climb;
             _stateEntryTime = DateTime.UtcNow;
             _targetAlt = PATTERN_ALTITUDE_FT;
+            SetGear(false);
+            SetFlaps(0);
             _logger.LogInformation("▶ State: Climb to {Alt}ft", PATTERN_ALTITUDE_FT);
         }
     }
@@ -942,9 +1005,17 @@ public class AircraftManager
             _currentHeading + Math.Clamp(error, -maxYawRate * dt, maxYawRate * dt));
     }
 
-    private void MoveAlongHeading(double dt)
+    private void MoveAlongHeading(double dt, bool applyWind = false)
     {
-        var groundKts = Math.Max(0, _currentSpeedKts - HeadwindKt);
+        // Wind changes ground speed only where _currentSpeedKts is an
+        // airspeed (takeoff roll, final, flare, airborne). Taxi and
+        // rollout speeds are ground speeds: subtracting a 20 kt
+        // headwind there froze the taxi completely.
+        var headwindAlongHeading = applyWind
+            ? CurrentWindKt * Math.Cos(
+                (WindDirectionDeg + _gustDirState - _currentHeading) * Math.PI / 180.0)
+            : 0.0;
+        var groundKts = Math.Max(0, _currentSpeedKts - headwindAlongHeading);
         var distMeters = groundKts * 0.514444 * dt;
         var hdgRad = _currentHeading * Math.PI / 180.0;
         _currentLat += distMeters / 111320.0 * Math.Cos(hdgRad);
@@ -999,7 +1070,7 @@ public class AircraftManager
         _currentSpeedKts = Approach(_currentSpeedKts, CRUISE_SPEED_KTS, 5.0 * dt);
         _verticalSpeedFpm = 0;
         _currentPitch = Approach(_currentPitch, 0, 3.0 * dt);
-        MoveAlongHeading(dt);
+        MoveAlongHeading(dt, applyWind: true);
     }
 
     private void UpdateDownwind(double dt)
@@ -1090,11 +1161,14 @@ public class AircraftManager
 
         _currentSpeedKts = Approach(_currentSpeedKts, ApproachSpeedWithWind(), 4.0 * dt);
         SteerToRunwayCentreline(dt, maxYawRate: 3.0);
-        MoveAlongHeading(dt);
+        MoveAlongHeading(dt, applyWind: true);
 
         var glideAglFt = Math.Max(0.0, remainingToAimM) *
                          Math.Tan(3.0 * Math.PI / 180.0) * 3.28084;
-        var feedForwardFpm = -_currentSpeedKts * 0.514444 *
+        // Glidepath sink follows ground speed: with a headwind the
+        // same 3 deg path needs less VS, or we fly below the path.
+        var groundSpeedKts = Math.Max(0, _currentSpeedKts - HeadwindKt);
+        var feedForwardFpm = -groundSpeedKts * 0.514444 *
                              Math.Tan(3.0 * Math.PI / 180.0) * 196.85;
         var targetVsFpm = Math.Clamp(
             feedForwardFpm + (glideAglFt - heightAglFt) * 6.0 +
@@ -1124,7 +1198,7 @@ public class AircraftManager
         var heightAglFt = Math.Max(0.0, _currentAlt - GroundPlaneAltitudeFt);
 
         SteerToRunwayCentreline(dt, maxYawRate: 2.0);
-        MoveAlongHeading(dt);
+        MoveAlongHeading(dt, applyWind: true);
         _currentSpeedKts = Approach(_currentSpeedKts, 130.0, 2.0 * dt);
 
         var targetPitch = Math.Clamp(5.0 - heightAglFt * 0.05, 2.5, 5.0);
@@ -1242,7 +1316,7 @@ public class AircraftManager
                                   (onGround ? 5.0 : 3.0) * dt);
         _currentHeading = NormalizeHeading(_currentHeading + _yawRateDegSec * dt);
 
-        MoveAlongHeading(dt);
+        MoveAlongHeading(dt, applyWind: !onGround);
 
         if (!onGround)
         {
@@ -1361,17 +1435,36 @@ public class AircraftManager
             if (_state == AircraftState.Landing)
                 crabTarget *= Math.Clamp((_currentAlt - GroundPlaneAltitudeFt) / 50.0, 0, 1);
         }
-        _crabDeg = Approach(_crabDeg, crabTarget, 1.5 * 0.016);
-        var bankTarget = Math.Clamp(-CrosswindKt * 0.12, -5, 5) +
-                         _gustState * WindGustKt * 0.25;
-        _windBankDeg = Approach(_windBankDeg, airborne ? bankTarget * 0.5 : bankTarget, 0.05);
+        _crabDeg = Approach(_crabDeg, crabTarget, 1.5 * _lastDt);
+        // No visual bank on the ground: aileron into wind is a control
+        // surface, not a wing dip. Parked/taxi/static stay level.
+        var bankTarget = airborne
+            ? Math.Clamp(-CrosswindKt * 0.06 + _gustState * WindGustKt * 0.25, -6, 6)
+            : 0.0;
+        _windBankDeg = Approach(_windBankDeg, bankTarget, 3.0 * _lastDt);
         _windPitchDeg = Approach(_windPitchDeg,
-            airborne ? _gustState * WindGustKt * 0.12 : 0, 0.05);
+            airborne ? _gustState * WindGustKt * 0.12 : 0, 3.0 * _lastDt);
+
+        // Lateral drift: crosswind + bursts push the aircraft sideways
+        // off track, strongest just after liftoff and in the flare;
+        // centreline steering slowly wins it back.
+        if (airborne)
+        {
+            var driftRate = (CrosswindKt * 0.25 + _gustBurst * 0.9) * 0.514444;
+            _lateralDriftM += driftRate * 0.016;
+            _lateralDriftM *= Math.Exp(-0.016 / 6.0); // pilot correction
+            _lateralDriftM = Math.Clamp(_lateralDriftM, -60, 60);
+        }
+        else _lateralDriftM = 0;
+        var driftHdg = (_currentHeading + 90) * Math.PI / 180.0;
+        var driftLat = _currentLat + _lateralDriftM / 111320.0 * Math.Cos(driftHdg);
+        var driftLon = _currentLon + _lateralDriftM /
+            (111320.0 * Math.Cos(_currentLat * Math.PI / 180.0)) * Math.Sin(driftHdg);
 
         var pos = new AirPositionData
         {
-            Latitude = _currentLat,
-            Longitude = _currentLon,
+            Latitude = driftLat,
+            Longitude = driftLon,
             Altitude = _currentAlt,
             Pitch = -(_currentPitch + _windPitchDeg),
             Bank = -(_currentBank + _windBankDeg),
