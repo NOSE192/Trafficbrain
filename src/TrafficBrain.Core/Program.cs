@@ -42,10 +42,15 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 13;
+    private const int TestNumber = 14;
 
     private static SimConnectClient? _simConnect;
-    private static AircraftManager? _aircraftManager;
+    private static readonly List<AircraftManager> _fleet = new();
+    private static int _selectedAircraft;
+    private static int _nextRequestOffset;
+    private static AircraftManager? _aircraftManager =>
+        _fleet.Count == 0 ? null :
+        _fleet[Math.Clamp(_selectedAircraft, 0, _fleet.Count - 1)];
     private static Airport? _airport;
     private static List<Parking>? _parkings;
     private static Dictionary<string, TaxiNode>? _taxiNodes;
@@ -163,8 +168,13 @@ public class ProgramH4
                             _runwayEnds.Count, _groundAltitudeFt);
 
             _simConnect = new SimConnectClient(loggerFactory.CreateLogger<SimConnectClient>(), "TrafficBrain-H4");
-            _aircraftManager = new AircraftManager(loggerFactory.CreateLogger<AircraftManager>(), _simConnect);
-            _aircraftManager.SetGroundAltitudeFt(_groundAltitudeFt);
+            var firstManager = new AircraftManager(
+                loggerFactory.CreateLogger<AircraftManager>(), _simConnect, _nextRequestOffset);
+            _nextRequestOffset += 10;
+            firstManager.Callsign = "TBR001";
+            firstManager.SetGroundAltitudeFt(_groundAltitudeFt);
+            firstManager.AutoTakeoffAfterTaxi = false;
+            _fleet.Add(firstManager);
 
             // Phase 2: LiveTraffic JSON bridge. When enabled, the
             // manager publishes trafficbrain-output.json and the
@@ -172,12 +182,12 @@ public class ProgramH4
             // SimConnect writes stay off so there is no duplicate.
             var bridgeEnabled = bool.TryParse(
                 configuration["LiveTrafficBridge:Enabled"], out var be) && be;
-            _aircraftManager.UseLiveTrafficBridge = bridgeEnabled;
+            firstManager.UseLiveTrafficBridge = bridgeEnabled;
             var bridgePath = configuration["LiveTrafficBridge:OutputPath"];
             if (!string.IsNullOrWhiteSpace(bridgePath))
-                _aircraftManager.BridgeOutputPath = bridgePath;
+                firstManager.BridgeOutputPath = bridgePath;
             Log.Information("LiveTraffic bridge: {State} -> {Path}",
-                bridgeEnabled ? "ON" : "off", _aircraftManager.BridgeOutputPath);
+                bridgeEnabled ? "ON" : "off", firstManager.BridgeOutputPath);
 
             // Kinematics run on the SimConnect pump thread, synchronised to
             // the simulator's visual frame. The UI timer below only refreshes
@@ -188,18 +198,21 @@ public class ProgramH4
                 // flap surfaces ramp and position holds; only Pause
                 // stops it.
                 if (!_paused)
-                    _aircraftManager?.UpdateKinematics(simTime);
+                {
+                    foreach (var m in _fleet.ToArray())
+                        m.UpdateKinematics(simTime);
+                }
                 else
                     // Bridge mode: keep the JSON snapshot fresh while
                     // paused / parked, or LiveTraffic drops it as stale.
                     _aircraftManager?.PublishBridgeHeartbeat();
             };
-            _aircraftManager.AutoTakeoffAfterTaxi = false;
 
             _simConnect.AircraftSpawned += (s, e) =>
             {
                 Log.Information("Aircraft spawned: ObjectId={ObjectId}", e.ObjectId);
-                _aircraftManager?.OnAircraftSpawned(e.ObjectId, e.RequestId);
+                foreach (var m in _fleet.ToArray())
+                    m.OnAircraftSpawned(e.ObjectId, e.RequestId);
             };
 
             _simConnect.ExceptionReceived += (s, msg) =>
@@ -330,6 +343,25 @@ public class ProgramH4
             spawnRow.Children.Add(spawnRunwayButton);
             leftPanel.Children.Add(spawnRow);
 
+            var fleetTitle = new TextBlock
+            {
+                Text = "AIRCRAFT (select + delete)",
+                FontSize = 12, FontWeight = FontWeights.Bold,
+                Margin = new Thickness(0, 10, 0, 6)
+            };
+            leftPanel.Children.Add(fleetTitle);
+            var fleetList = new ListBox { Height = 90, Width = 340, Margin = new Thickness(0, 0, 0, 6) };
+            fleetList.Items.Add("TBR001");
+            fleetList.SelectedIndex = 0;
+            fleetList.SelectionChanged += (s2, e2) =>
+            {
+                if (fleetList.SelectedIndex >= 0)
+                    _selectedAircraft = fleetList.SelectedIndex;
+            };
+            leftPanel.Children.Add(fleetList);
+            var deleteAircraftButton = MakeButton("Delete selected");
+            leftPanel.Children.Add(deleteAircraftButton);
+
             // Lights test panel, EXT LT style: click cycles the light.
             // Most are OFF/ON; NAV, LOGO, CABIN and PANEL also have a
             // bright/max level, LANDING and TAXI/NOSE a third position.
@@ -419,8 +451,11 @@ public class ProgramH4
                 b.Click += (s2, e2) =>
                 {
                     if (_aircraftManager == null) return;
-                    _aircraftManager.WindSpeedKt = captured.Speed;
-                    _aircraftManager.WindGustKt = captured.Gust;
+                    foreach (var m in _fleet)
+                    {
+                        m.WindSpeedKt = captured.Speed;
+                        m.WindGustKt = captured.Gust;
+                    }
                     windReadout.Text =
                         $"{captured.Name} · {_aircraftManager.WindDirectionDeg:F0}° · " +
                         $"{captured.Speed:F0} kt rachas +{captured.Gust:F0}";
@@ -446,8 +481,8 @@ public class ProgramH4
             windDirSlider.ValueChanged += (s2, e2) =>
             {
                 windDirLabel.Text = $"Dirección (desde): {e2.NewValue:F0}°";
-                if (_aircraftManager != null)
-                    _aircraftManager.WindDirectionDeg = e2.NewValue;
+                foreach (var m in _fleet)
+                    m.WindDirectionDeg = e2.NewValue;
             };
             leftPanel.Children.Add(windDirSlider);
 
@@ -627,15 +662,43 @@ public class ProgramH4
             // ------------------------------------------- STATIC SPAWN
             void SpawnStatic(double lat, double lon, double heading, string where)
             {
-                if (_aircraftManager == null) return;
-                _aircraftManager.Despawn();
-                ClearRoute();
+                if (_simConnect == null) return;
+                var manager = new AircraftManager(
+                    loggerFactory.CreateLogger<AircraftManager>(), _simConnect,
+                    _nextRequestOffset);
+                _nextRequestOffset += 10;
+                manager.Callsign = $"TBR{_fleet.Count + 1:D3}";
+                manager.SetGroundAltitudeFt(_groundAltitudeFt);
+                manager.AutoTakeoffAfterTaxi = false;
+                if (_fleet.Count > 0)
+                {
+                    manager.WindDirectionDeg = _fleet[0].WindDirectionDeg;
+                    manager.WindSpeedKt = _fleet[0].WindSpeedKt;
+                    manager.WindGustKt = _fleet[0].WindGustKt;
+                }
+                manager.RegisterDataDefinitions();
+                _fleet.Add(manager);
+                _selectedAircraft = _fleet.Count - 1;
+                fleetList.Items.Add(manager.Callsign);
+                fleetList.SelectedIndex = _selectedAircraft;
                 CentreMapOn(lat, lon, pixelsPerMeter: 0.15);
-                _aircraftManager.SpawnAtParking(lat, lon, heading);
-                statusText.Text += $"\n\nStatic aircraft spawned: {where}. " +
+                manager.SpawnAtParking(lat, lon, heading);
+                statusText.Text += $"\n\n{manager.Callsign} spawned: {where}. " +
                                    "It stays parked; test lights/systems.";
                 resetButton.IsEnabled = true;
             }
+
+            deleteAircraftButton.Click += (s, e) =>
+            {
+                var idx = fleetList.SelectedIndex;
+                if (idx < 0 || idx >= _fleet.Count) return;
+                _fleet[idx].Despawn();
+                statusText.Text += $"\n\n{_fleet[idx].Callsign} deleted.";
+                _fleet.RemoveAt(idx);
+                fleetList.Items.RemoveAt(idx);
+                _selectedAircraft = Math.Max(0, Math.Min(idx, _fleet.Count - 1));
+                if (_fleet.Count > 0) fleetList.SelectedIndex = _selectedAircraft;
+            };
 
             spawnStandButton.Click += (s, e) =>
             {
@@ -706,7 +769,7 @@ public class ProgramH4
                     return;
                 }
 
-                var rwy = _runwayEnds[new Random().Next(_runwayEnds.Count)];
+                var rwy = _runwayEnds[Math.Clamp(runwayCombo.SelectedIndex, 0, _runwayEnds.Count - 1)];
                 // Spawn 60 m inside the physical runway end, on the centreline.
                 var (spawnLat, spawnLon) = OffsetMeters(rwy.Lat, rwy.Lon, rwy.Heading, 60);
 
@@ -734,7 +797,7 @@ public class ProgramH4
                     return;
                 }
 
-                var rwy = _runwayEnds[new Random().Next(_runwayEnds.Count)];
+                var rwy = _runwayEnds[Math.Clamp(runwayCombo.SelectedIndex, 0, _runwayEnds.Count - 1)];
                 const double finalDistanceM = 5000;
                 var (spawnLat, spawnLon) = OffsetMeters(rwy.Lat, rwy.Lon, rwy.Heading, -finalDistanceM);
                 var spawnAltFt = _groundAltitudeFt +
@@ -848,6 +911,25 @@ public class ProgramH4
             kinematicTimer.Tick += (s, e) =>
             {
                 if (_aircraftManager == null) return;
+
+                // Runway occupancy: another fleet aircraft near the
+                // selected runway threshold/centreline blocks landing.
+                var selRwy = _runwayEnds.Count > 0
+                    ? _runwayEnds[Math.Clamp(runwayCombo.SelectedIndex, 0, _runwayEnds.Count - 1)]
+                    : default;
+                foreach (var m in _fleet)
+                {
+                    m.RunwayOccupied = _fleet.Any(other =>
+                    {
+                        if (ReferenceEquals(other, m)) return false;
+                        var pos = other.GetCurrentPosition();
+                        if (!pos.HasValue) return false;
+                        var dLat = (pos.Value.Lat - selRwy.Lat) * 111320.0;
+                        var dLon = (pos.Value.Lon - selRwy.Lon) * 111320.0 *
+                                   Math.Cos(selRwy.Lat * Math.PI / 180.0);
+                        return Math.Sqrt(dLat * dLat + dLon * dLon) < 800;
+                    });
+                }
 
                 if (_phaseRunning && !_paused)
                 {

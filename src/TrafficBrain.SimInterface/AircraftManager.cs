@@ -26,7 +26,10 @@ public class AircraftManager
     private readonly ILogger<AircraftManager> _logger;
     private readonly SimConnectClient _simConnect;
     private readonly object _sync = new();
-    private bool _definitionsRegistered;
+    private static bool _definitionsRegistered;
+    private readonly int _requestOffset;
+    public string Callsign { get; set; } = "TBR001";
+    public bool RunwayOccupied { get; set; }
     private double _groundAltitudeFt = 14.0;
     private double _currentSpeedKts = 0;
     private double _verticalSpeedFpm = 0;
@@ -297,6 +300,7 @@ public class AircraftManager
         Landing,
         Rollout,
         TaxiIn,
+        GoAround,
         Complete
     }
 
@@ -332,12 +336,18 @@ public class AircraftManager
     private TrafficBrainJsonExporter JsonExporter =>
         _jsonExporter ??= new TrafficBrainJsonExporter(_logger, BridgeOutputPath);
     
-    public AircraftManager(ILogger<AircraftManager> logger, SimConnectClient simConnect)
+    public AircraftManager(ILogger<AircraftManager> logger, SimConnectClient simConnect,
+                           int requestOffset = 0)
     {
         _logger = logger;
         _simConnect = simConnect;
+        _requestOffset = requestOffset;
         _simConnect.ObjectInfoReceived += OnObjectInfo;
     }
+
+    private DataRequest CreateRequest => (DataRequest)(100 + _requestOffset);
+    private DataRequest ReleaseRequest => (DataRequest)(101 + _requestOffset);
+    private DataRequest RemoveRequest => (DataRequest)(102 + _requestOffset);
 
     private void OnObjectInfo(object? sender, ObjectInfoEventArgs e)
     {
@@ -372,7 +382,7 @@ public class AircraftManager
         {
             try
             {
-                sc.AIReleaseControl(objectId, DataRequest.ReleaseControl);
+                sc.AIReleaseControl(objectId, ReleaseRequest);
                 foreach (var ev in new[] { ClientEvent.FreezeLatLon, ClientEvent.FreezeAlt, ClientEvent.FreezeAtt })
                     sc.TransmitClientEvent(objectId, ev, 1, EventGroup.Highest,
                         SIMCONNECT_EVENT_FLAG.GROUPID_IS_PRIORITY);
@@ -553,7 +563,7 @@ public class AircraftManager
                     Airspeed = (uint)Math.Clamp(speedKts, 0, 200)
                 };
 
-                sc.AICreateNonATCAircraft(title, "TBRN01", initPos, DataRequest.CreateAircraft);
+                sc.AICreateNonATCAircraft(title, Callsign, initPos, CreateRequest);
                 _logger.LogInformation("Spawning {Title}: {Lat:F6}, {Lon:F6}, {Alt:F0} ft, hdg {Hdg:F0}, {Ground}, {Speed} kt",
                     title, lat, lon, altitudeFt, heading, onGround ? "on ground" : "airborne", speedKts);
             }
@@ -566,7 +576,7 @@ public class AircraftManager
 
     public void OnAircraftSpawned(uint objectId, uint requestId)
     {
-        if (requestId == (uint)DataRequest.CreateAircraft)
+        if (requestId == (uint)CreateRequest)
         {
             lock (_sync)
             {
@@ -874,6 +884,9 @@ public class AircraftManager
                     break;
                 case AircraftState.Rollout:
                     UpdateRollout(dt);
+                    break;
+                case AircraftState.GoAround:
+                    UpdateGoAround(dt);
                     break;
                 default:
                     // Parked / HoldingShort / Airborne / Complete: hold
@@ -1229,6 +1242,17 @@ public class AircraftManager
         // A320 on final flies about 2.5 deg nose up, not nose down.
         _currentPitch = Approach(_currentPitch, 2.5, 1.0 * dt);
 
+        // Go-around triggers: runway occupied, or weather beyond
+        // limits / unstable in gusts (missed approach). ATC-ordered
+        // go-arounds come with the ATC module after V1.
+        var unstable = Math.Abs(_gustBurst) > 12.0 || Math.Abs(CrosswindKt) > 35.0;
+        if ((RunwayOccupied && heightAglFt < 800) ||
+            (unstable && heightAglFt < 500))
+        {
+            StartGoAround(RunwayOccupied ? "runway occupied" : "weather/unstable");
+            return;
+        }
+
         if (heightAglFt <= 50.0)
         {
             _state = AircraftState.Landing;
@@ -1267,6 +1291,45 @@ public class AircraftManager
             _stateEntryTime = DateTime.UtcNow;
             _logger.LogInformation("🛬 Touchdown {Dist:F0} m past threshold at {Speed:F0} kt",
                                    AlongTrackFromThreshold(), _currentSpeedKts);
+        }
+    }
+
+    public void StartGoAround(string reason)
+    {
+        lock (_sync)
+        {
+            if (_state is not (AircraftState.FinalApproach or AircraftState.Landing
+                               or AircraftState.Final))
+                return;
+            _state = AircraftState.GoAround;
+            _stateEntryTime = DateTime.UtcNow;
+        }
+        SetFlaps(3);
+        _logger.LogWarning("🛫 GO AROUND ({Reason}) at {Alt:F0} ft AGL, {Speed:F0} kt",
+            reason, _currentAlt - GroundPlaneAltitudeFt, _currentSpeedKts);
+    }
+
+    private void UpdateGoAround(double dt)
+    {
+        // TOGA: pitch to 15 deg progressively, VS builds to ~2200 fpm,
+        // gear up with positive climb, flaps retract in stages. Wind
+        // keeps pushing; crab/bank stabilization applies as in climb.
+        MoveAlongHeading(dt);
+        SteerToRunwayCentreline(dt, maxYawRate: 3.0);
+        _currentSpeedKts = Approach(_currentSpeedKts, 165.0, 6.0 * dt);
+        _currentPitch = Approach(_currentPitch, 15.0, 1.2 * dt);
+        _verticalSpeedFpm = Approach(_verticalSpeedFpm,
+            2200.0 + _gustState * WindGustKt * 45.0, 500.0 * dt);
+        _currentAlt += _verticalSpeedFpm / 60.0 * dt;
+
+        var t = (DateTime.UtcNow - _stateEntryTime).TotalSeconds;
+        if (t > 3 && _verticalSpeedFpm > 500) SetGear(false);
+        if (t > 12) SetFlaps(0);
+        if (_currentAlt > _groundAltitudeFt + 2000)
+        {
+            _state = AircraftState.Complete;
+            _stateEntryTime = DateTime.UtcNow;
+            _logger.LogInformation("▶ Go-around complete at 2000 ft AGL");
         }
     }
 
@@ -1633,7 +1696,7 @@ public class AircraftManager
             {
                 try
                 {
-                    sc.AIRemoveObject(objectId, DataRequest.RemoveObject);
+                    sc.AIRemoveObject(objectId, RemoveRequest);
                     _logger.LogInformation("Aircraft despawned");
                 }
                 catch (Exception ex)
