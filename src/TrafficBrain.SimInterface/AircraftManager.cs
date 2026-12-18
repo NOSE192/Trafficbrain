@@ -1804,6 +1804,12 @@ public class AircraftManager
         {
             _aircraftObjectId = null;
             _state = AircraftState.NotSpawned;
+            // A fresh object starts with lights off and no pattern:
+            // forget the sent light mask or the automatic sequence
+            // would skip re-sending it, and clear FullPattern or the
+            // next TAXI test would line up and take off by itself.
+            _lastLightMask = -1;
+            FullPattern = false;
             _currentSpeedKts = 0;
             _verticalSpeedFpm = 0;
             _yawRateDegSec = 0;

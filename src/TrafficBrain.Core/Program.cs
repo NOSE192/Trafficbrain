@@ -42,7 +42,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 16;
+    private const int TestNumber = 17;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -356,6 +356,12 @@ public class ProgramH4
                 Margin = new Thickness(0, 10, 0, 6)
             };
             leftPanel.Children.Add(fleetTitle);
+            var profileText = new TextBlock
+            {
+                Text = "Profile: select an aircraft",
+                FontSize = 11, TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 8, 0, 6)
+            };
             var fleetList = new ListBox { Height = 90, Width = 340, Margin = new Thickness(0, 0, 0, 6) };
             fleetList.Items.Add("TBR001");
             fleetList.SelectedIndex = 0;
@@ -371,12 +377,6 @@ public class ProgramH4
             var deleteAircraftButton = MakeButton("Delete selected");
             leftPanel.Children.Add(deleteAircraftButton);
 
-            var profileText = new TextBlock
-            {
-                Text = "Profile: select an aircraft",
-                FontSize = 11, TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 8, 0, 6)
-            };
             leftPanel.Children.Add(profileText);
 
             void RefreshProfile()
@@ -979,9 +979,13 @@ public class ProgramH4
                 Interval = TimeSpan.FromMilliseconds(33)
             };
 
+            var profileTick = 0;
             kinematicTimer.Tick += (s, e) =>
             {
                 if (_aircraftManager == null) return;
+                // Keep the aircraft profile live (~2 Hz), not only on
+                // selection clicks.
+                if (++profileTick % 15 == 0) RefreshProfile();
 
                 // Runway occupancy: another fleet aircraft near the
                 // selected runway threshold/centreline blocks landing.
@@ -1052,8 +1056,16 @@ public class ProgramH4
                             CompletePhase("TAKEOFF Phase complete!", despawn: true);
                         break;
 
-                    case Phase.Landing when state == AircraftManager.AircraftState.Complete:
+                    case Phase.Landing when state == AircraftState.Complete:
                         CompletePhase("LANDING Phase complete!", despawn: true);
+                        break;
+
+                    case Phase.Pattern when state == AircraftManager.AircraftState.Complete:
+                        // Leave the aircraft parked at the stand; Jon
+                        // asked for no despawn until it gets there, and
+                        // it stays for inspection afterwards.
+                        CompletePhase("GATE→GATE complete: back at the stand.",
+                                      despawn: false);
                         break;
                 }
             };
