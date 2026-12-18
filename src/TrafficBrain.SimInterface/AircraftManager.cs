@@ -30,6 +30,14 @@ public class AircraftManager
     private readonly int _requestOffset;
     public string Callsign { get; set; } = "TBR001";
     public bool RunwayOccupied { get; set; }
+    public bool FullPattern { get; set; }
+    public string OriginStand { get; set; } = "-";
+    public string RouteFrom { get; set; } = "LEBL";
+    public string RouteTo { get; set; } = "LEBL";
+    public DateTime? DepartureTime { get; set; }
+    public DateTime? ArrivalTime { get; set; }
+    private int _lastLightMask = -1;
+    private bool _rolloutSystemsSent;
     private double _groundAltitudeFt = 14.0;
     private double _currentSpeedKts = 0;
     private double _verticalSpeedFpm = 0;
@@ -303,6 +311,7 @@ public class AircraftManager
         Rollout,
         TaxiIn,
         GoAround,
+        LineUp,
         Complete
     }
 
@@ -756,7 +765,8 @@ public class AircraftManager
     {
         lock (_sync)
         {
-            if (_state != AircraftState.Parked && _state != AircraftState.HoldingShort)
+            if (_state != AircraftState.Parked && _state != AircraftState.HoldingShort &&
+                _state != AircraftState.LineUp)
             {
                 _logger.LogWarning("StartTakeoff ignored in state {State}", _state);
                 return;
@@ -850,6 +860,7 @@ public class AircraftManager
             if (dt > 0.1) dt = 0.1;
             _lastDt = dt;
             UpdateWind(dt);
+            ApplyAutomaticLights();
 
             switch (_state)
             {
@@ -890,6 +901,9 @@ public class AircraftManager
                 case AircraftState.GoAround:
                     UpdateGoAround(dt);
                     break;
+                case AircraftState.LineUp:
+                    UpdateLineUp(dt);
+                    break;
                 default:
                     // Parked / HoldingShort / Airborne / Complete: hold
                     // position with zero velocity. (The old fall-through
@@ -913,6 +927,39 @@ public class AircraftManager
         }
     }
 
+    private void ApplyAutomaticLights()
+    {
+        if (!_takenOver || UseLiveTrafficBridge) return;
+        var mask = _state switch
+        {
+            AircraftState.Parked => 1 | 2 | 32,
+            AircraftState.TaxiOut or AircraftState.TaxiIn or
+            AircraftState.HoldingShort or AircraftState.LineUp => 1 | 2 | 16 | 32,
+            AircraftState.TakingOff or AircraftState.Takeoff => 1 | 2 | 4 | 8 | 32,
+            AircraftState.Climb or AircraftState.Cruise or
+            AircraftState.Airborne => 1 | 2 | 4 | 32,
+            AircraftState.Downwind or AircraftState.Base or
+            AircraftState.Final or AircraftState.FinalApproach or
+            AircraftState.Landing or AircraftState.GoAround => 1 | 2 | 4 | 8 | 32,
+            AircraftState.Rollout => 1 | 2 | 16 | 32,
+            AircraftState.Complete => 1 | 32,
+            _ => 0
+        };
+        if (mask == _lastLightMask) return;
+        var changed = mask ^ _lastLightMask;
+        _lastLightMask = mask;
+        void Set(int bit, AircraftLight light)
+        {
+            if ((changed & bit) != 0) SetLight(light, (mask & bit) != 0 ? 1 : 0);
+        }
+        Set(1, AircraftLight.Nav);
+        Set(2, AircraftLight.Beacon);
+        Set(4, AircraftLight.Strobe);
+        Set(8, AircraftLight.Landing);
+        Set(16, AircraftLight.Taxi);
+        Set(32, AircraftLight.Logo);
+    }
+
     private void UpdateTaxiOut(double dt)
     {
         if (_taxiPath == null || _currentWaypointIndex >= _taxiPath.Count)
@@ -921,7 +968,14 @@ public class AircraftManager
             var lastNode = _taxiPath?[^1];
             _currentSpeedKts = 0;
             _yawRateDegSec = 0;
-            if (lastNode?.NodeType == "HSND" || !AutoTakeoffAfterTaxi)
+            if (FullPattern)
+            {
+                _state = AircraftState.LineUp;
+                _stateEntryTime = DateTime.UtcNow;
+                SetFlaps(1);
+                _logger.LogInformation("▶ State: LineUp");
+            }
+            else if (lastNode?.NodeType == "HSND" || !AutoTakeoffAfterTaxi)
             {
                 _state = AircraftState.HoldingShort;
                 _stateEntryTime = DateTime.UtcNow;
@@ -955,6 +1009,27 @@ public class AircraftManager
         // Move toward waypoint, slowing for turns
         var bearing = Bearing(_currentLat, _currentLon, waypoint.Latitude, waypoint.Longitude);
         MoveToward(waypoint.Latitude, waypoint.Longitude, bearing, TaxiSpeedForTurn(bearing), dt, onGround: true);
+    }
+
+    private void UpdateLineUp(double dt)
+    {
+        if (!_runwayThreshold.HasValue) { StartTakeoff(); return; }
+        var (tLat, tLon) = _runwayThreshold.Value;
+        var hdgRad = _runwayHeading * Math.PI / 180.0;
+        var targetLat = tLat + 60 / 111320.0 * Math.Cos(hdgRad);
+        var targetLon = tLon + 60 / (111320.0 * Math.Cos(tLat * Math.PI / 180.0)) * Math.Sin(hdgRad);
+        var dist = Distance(_currentLat, _currentLon, targetLat, targetLon);
+        if (dist < 25)
+        {
+            _currentSpeedKts = 0;
+            _currentHeading = NormalizeHeading(_currentHeading +
+                Math.Clamp(WrapAngle(_runwayHeading - _currentHeading), -8 * dt, 8 * dt));
+            if (Math.Abs(WrapAngle(_runwayHeading - _currentHeading)) < 2)
+                StartTakeoff();
+            return;
+        }
+        var bearing = Bearing(_currentLat, _currentLon, targetLat, targetLon);
+        MoveToward(targetLat, targetLon, bearing, 8.0, dt, onGround: true);
     }
 
     private void UpdateTakeoff(double dt)
@@ -1123,7 +1198,7 @@ public class AircraftManager
         // Fly straight for 30 seconds, then turn downwind
         var timeInState = (DateTime.UtcNow - _stateEntryTime).TotalSeconds;
         
-        if (timeInState > 30.0 && _downwindPoint.HasValue)
+        if (timeInState > 20.0 && _downwindPoint.HasValue)
         {
             _state = AircraftState.Downwind;
             _stateEntryTime = DateTime.UtcNow;
@@ -1159,7 +1234,9 @@ public class AircraftManager
         }
         
         var bearing = Bearing(_currentLat, _currentLon, _downwindPoint.Value.Lat, _downwindPoint.Value.Lon);
-        MoveToward(_downwindPoint.Value.Lat, _downwindPoint.Value.Lon, bearing, CRUISE_SPEED_KTS, dt, onGround: false);
+        _currentAlt = Approach(_currentAlt, _groundAltitudeFt + 1500, 8.0 * dt);
+        _currentPitch = Approach(_currentPitch, 0, 2.0 * dt);
+        MoveToward(_downwindPoint.Value.Lat, _downwindPoint.Value.Lon, bearing, 180.0, dt, onGround: false);
     }
     
     private void UpdateBase(double dt)
@@ -1168,21 +1245,22 @@ public class AircraftManager
         
         var dist = Distance(_currentLat, _currentLon, _basePoint.Value.Lat, _basePoint.Value.Lon);
         
-        if (dist < 300)
+        if (dist < 400)
         {
-            _state = AircraftState.Final;
+            _state = AircraftState.FinalApproach;
             _stateEntryTime = DateTime.UtcNow;
-            if (_finalPoint.HasValue)
-            {
-                _targetLat = _finalPoint.Value.Lat;
-                _targetLon = _finalPoint.Value.Lon;
-            }
-            _logger.LogInformation("▶ State: Final");
+            SetGear(true);
+            SetFlaps(4);
+            _logger.LogInformation("▶ State: FinalApproach (pattern intercept)");
             return;
         }
-        
+
         var bearing = Bearing(_currentLat, _currentLon, _basePoint.Value.Lat, _basePoint.Value.Lon);
-        MoveToward(_basePoint.Value.Lat, _basePoint.Value.Lon, bearing, APPROACH_SPEED_KTS, dt, onGround: false);
+        var interceptAlt = GroundPlaneAltitudeFt +
+            5000 * Math.Tan(3.0 * Math.PI / 180.0) * 3.28084;
+        _currentAlt = Approach(_currentAlt, interceptAlt, 10.0 * dt);
+        _currentPitch = Approach(_currentPitch, 0, 2.0 * dt);
+        MoveToward(_basePoint.Value.Lat, _basePoint.Value.Lon, bearing, 160.0, dt, onGround: false);
     }
     
     private void UpdateFinal(double dt)
@@ -1297,6 +1375,9 @@ public class AircraftManager
             _verticalSpeedFpm = 0;
             _state = AircraftState.Rollout;
             _stateEntryTime = DateTime.UtcNow;
+            _rolloutSystemsSent = false;
+            SetSpoilers(2);
+            if (!_reverseOn) ToggleReverseThrust();
             _logger.LogInformation("🛬 Touchdown {Dist:F0} m past threshold at {Speed:F0} kt",
                                    AlongTrackFromThreshold(), _currentSpeedKts);
         }
@@ -1356,6 +1437,13 @@ public class AircraftManager
         // Decelerate to taxi speed
         var timeInState = (DateTime.UtcNow - _stateEntryTime).TotalSeconds;
         
+        if (_currentSpeedKts < 60 && !_rolloutSystemsSent)
+        {
+            _rolloutSystemsSent = true;
+            SetSpoilers(0);
+            if (_reverseOn) ToggleReverseThrust();
+            SetFlaps(0);
+        }
         if (timeInState > 10.0 && _currentSpeedKts <= TAXI_SPEED_KTS + 1.0)
         {
             if (_taxiPath != null && _taxiPath.Count > 0)
@@ -1397,7 +1485,8 @@ public class AircraftManager
         if (_taxiPath == null || _currentWaypointIndex >= _taxiPath.Count)
         {
             _state = AircraftState.Complete;
-            _logger.LogInformation("✅ Flight cycle complete!");
+            ArrivalTime = DateTime.Now;
+            _logger.LogInformation("✅ Flight cycle complete! At stand {Stand}", OriginStand);
             return;
         }
         
@@ -1648,39 +1737,24 @@ public class AircraftManager
 
     private void CalculatePatternWaypoints()
     {
-        // Simple rectangular pattern
-        // Downwind: 2nm parallel to runway, opposite direction
-        // Base: 1nm perpendicular
-        // Final: aligned with runway
-        
-        var patternDistNm = 2.0;
-        var patternDistMeters = patternDistNm * 1852.0;
-        
-        // Downwind: fly perpendicular left, then parallel opposite
-        var perpHeading = (_currentHeading - 90 + 360) % 360;
-        var downwindLat = _currentLat + (patternDistMeters / 111320.0) * Math.Cos(perpHeading * Math.PI / 180.0);
-        var downwindLon = _currentLon + (patternDistMeters / (111320.0 * Math.Cos(_currentLat * Math.PI / 180.0))) * Math.Sin(perpHeading * Math.PI / 180.0);
-        
-        _downwindPoint = (downwindLat, downwindLon);
-        
-        // Base: turn back toward runway
-        var baseHeading = (_currentHeading + 180) % 360;
-        var baseLat = downwindLat + (patternDistMeters / 111320.0) * Math.Cos(baseHeading * Math.PI / 180.0);
-        var baseLon = downwindLon + (patternDistMeters / (111320.0 * Math.Cos(downwindLat * Math.PI / 180.0))) * Math.Sin(baseHeading * Math.PI / 180.0);
-        
-        _basePoint = (baseLat, baseLon);
-        
-        // Final: turn onto runway heading
-        var finalDist = 3000.0;  // 3km final
-        var finalLat = baseLat + (finalDist / 111320.0) * Math.Cos(perpHeading * Math.PI / 180.0);
-        var finalLon = baseLon + (finalDist / (111320.0 * Math.Cos(baseLat * Math.PI / 180.0))) * Math.Sin(perpHeading * Math.PI / 180.0);
-        
-        _finalPoint = (finalLat, finalLon);
-        
-        _logger.LogInformation("Pattern calculated: Downwind {DLat:F4},{DLon:F4} Base {BLat:F4},{BLon:F4} Final {FLat:F4},{FLon:F4}",
-            downwindLat, downwindLon, baseLat, baseLon, finalLat, finalLon);
+        if (!_runwayThreshold.HasValue) return;
+        var (tLat, tLon) = _runwayThreshold.Value;
+        (double Lat, double Lon) Offset(double alongM, double sideM)
+        {
+            var h = _runwayHeading * Math.PI / 180.0;
+            var east = alongM * Math.Sin(h) + sideM * Math.Cos(h);
+            var north = alongM * Math.Cos(h) - sideM * Math.Sin(h);
+            return (tLat + north / 111320.0,
+                    tLon + east / (111320.0 * Math.Cos(tLat * Math.PI / 180.0)));
+        }
+        _downwindPoint = Offset(-5000, -2500);
+        _basePoint = Offset(-5000, 0);
+        _finalPoint = (tLat, tLon);
+        _logger.LogInformation("Pattern: downwind end {DLat:F4},{DLon:F4} final intercept {FLat:F4},{FLon:F4}",
+            _downwindPoint.Value.Lat, _downwindPoint.Value.Lon,
+            _basePoint.Value.Lat, _basePoint.Value.Lon);
     }
-    
+
     private double Distance(double lat1, double lon1, double lat2, double lon2)
     {
         const double R = 6371000.0;

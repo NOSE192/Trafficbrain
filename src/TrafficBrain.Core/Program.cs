@@ -36,13 +36,13 @@ namespace TrafficBrain.Core;
 /// </summary>
 public class ProgramH4
 {
-    private enum Phase { None, Taxi, Takeoff, Landing }
+    private enum Phase { None, Taxi, Takeoff, Landing, Pattern }
 
     // Stage + test counter shown in the window title. TestNumber goes
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 15;
+    private const int TestNumber = 16;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -277,10 +277,11 @@ public class ProgramH4
                 Margin = new Thickness(0, 0, 6, 6)
             };
 
+            var patternButton = MakeButton("GATE→GATE");
             var taxiButton = MakeButton("TAXI Phase");
             var takeoffButton = MakeButton("TAKEOFF");
             var landingButton = MakeButton("LANDING");
-            taxiButton.IsEnabled = takeoffButton.IsEnabled = landingButton.IsEnabled = false;
+            patternButton.IsEnabled = taxiButton.IsEnabled = takeoffButton.IsEnabled = landingButton.IsEnabled = false;
 
             var stopButton = MakeButton("Pause");
             var resetButton = MakeButton("Reset");
@@ -298,6 +299,7 @@ public class ProgramH4
             };
 
             var phaseRow = new WrapPanel();
+            phaseRow.Children.Add(patternButton);
             phaseRow.Children.Add(taxiButton);
             phaseRow.Children.Add(takeoffButton);
             phaseRow.Children.Add(landingButton);
@@ -360,11 +362,36 @@ public class ProgramH4
             fleetList.SelectionChanged += (s2, e2) =>
             {
                 if (fleetList.SelectedIndex >= 0)
+                {
                     _selectedAircraft = fleetList.SelectedIndex;
+                    RefreshProfile();
+                }
             };
             leftPanel.Children.Add(fleetList);
             var deleteAircraftButton = MakeButton("Delete selected");
             leftPanel.Children.Add(deleteAircraftButton);
+
+            var profileText = new TextBlock
+            {
+                Text = "Profile: select an aircraft",
+                FontSize = 11, TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 8, 0, 6)
+            };
+            leftPanel.Children.Add(profileText);
+
+            void RefreshProfile()
+            {
+                var m = _aircraftManager;
+                if (m == null) { profileText.Text = "Profile: -"; return; }
+                var pos = m.GetCurrentPosition();
+                profileText.Text =
+                    $"✈ {m.Callsign}  {m.RouteFrom} → {m.RouteTo}\n" +
+                    $"Stand: {m.OriginStand}   State: {m.GetState()}\n" +
+                    $"Departure: {m.DepartureTime?.ToString("HH:mm") ?? "--:--"}   " +
+                    $"Arrival: {m.ArrivalTime?.ToString("HH:mm") ?? "--:--"}\n" +
+                    $"Speed: {m.GetSpeedKts():F0} kt   Alt: {m.GetAltitudeFt():F0} ft   " +
+                    $"Hdg: {m.GetHeading():F0}°";
+            }
 
             // Lights test panel, EXT LT style: click cycles the light.
             // Most are OFF/ON; NAV, LOGO, CABIN and PANEL also have a
@@ -570,6 +597,7 @@ public class ProgramH4
 
             void SetPhaseButtonsEnabled(bool enabled)
             {
+                patternButton.IsEnabled = enabled;
                 taxiButton.IsEnabled = enabled;
                 takeoffButton.IsEnabled = enabled;
                 landingButton.IsEnabled = enabled;
@@ -733,6 +761,40 @@ public class ProgramH4
                 var (lat, lon) = OffsetMeters(rwy.Lat, rwy.Lon, rwy.Heading, 60);
                 _aircraftManager?.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading);
                 SpawnStatic(lat, lon, rwy.Heading, $"runway {rwy.Name} start");
+            };
+
+            // --------------------------------------------- GATE TO GATE
+            patternButton.Click += (s, e) =>
+            {
+                if (_phaseRunning || _taxiGraph == null || _aircraftManager == null) return;
+                var route = FindTestTaxiRoute(_taxiGraph);
+                if (route == null || _runwayEnds.Count == 0)
+                {
+                    statusText.Text += "\n\nNo route/runway for GATE→GATE.";
+                    return;
+                }
+                var (path, startNode, endNode) = route.Value;
+                var rwy = _runwayEnds[Math.Clamp(runwayCombo.SelectedIndex, 0, _runwayEnds.Count - 1)];
+                var heading = Bearing(path[0].Latitude, path[0].Longitude,
+                                      path[Math.Min(2, path.Count - 1)].Latitude,
+                                      path[Math.Min(2, path.Count - 1)].Longitude);
+                var m = _aircraftManager;
+                m.Despawn();
+                m.FullPattern = true;
+                m.OriginStand = startNode.NodeId;
+                m.RouteFrom = _airport?.Ident ?? "LEBL";
+                m.RouteTo = m.RouteFrom;
+                m.DepartureTime = DateTime.Now;
+                m.ArrivalTime = DateTime.Now.AddMinutes(25);
+                m.SetTaxiPath(path);
+                m.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading);
+                DrawRoute(path);
+                CentreMapOn(path[0].Latitude, path[0].Longitude, pixelsPerMeter: 0.08);
+                m.SpawnAtParking(path[0].Latitude, path[0].Longitude, heading);
+                BeginPhase(Phase.Pattern,
+                    $"GATE→GATE: stand {startNode.NodeId} → taxi → {rwy.Name} → circuit → land → stand");
+                ScheduleStart(() => m.StartTaxiOut());
+                RefreshProfile();
             };
 
             // ------------------------------------------------------ TAXI
