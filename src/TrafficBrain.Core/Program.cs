@@ -38,6 +38,12 @@ public class ProgramH4
 {
     private enum Phase { None, Taxi, Takeoff, Landing }
 
+    // Stage + test counter shown in the window title. TestNumber goes
+    // up by one on every delivered change, so Jon can report exactly
+    // which build he compiled and tested.
+    private const string Stage = "H4";
+    private const int TestNumber = 1;
+
     private static SimConnectClient? _simConnect;
     private static AircraftManager? _aircraftManager;
     private static Airport? _airport;
@@ -203,7 +209,7 @@ public class ProgramH4
             _simConnect.Start();
 
             var app = new Application();
-            var window = new Window { Title = "TrafficBrain H4 - Phase Testing", Width = 1000, Height = 700 };
+            var window = new Window { Title = $"TrafficBrain {Stage} - Test {TestNumber}", Width = 1000, Height = 700 };
 
             var mainGrid = new Grid();
             mainGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(400) });

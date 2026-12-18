@@ -38,7 +38,9 @@ public class AircraftManager
     private bool _liftoffSent;
     private bool _pendingLiftoffInit;
     private bool _pendingTouchdownInit;
-    private const double TouchdownAimMeters = 150.0;
+    // A320: 3 deg glidepath crossing the threshold at ~50 ft aims at
+    // ~300 m; the flare then touches down around 450-550 m, in the zone.
+    private const double TouchdownAimMeters = 300.0;
     // PLANE ALTITUDE is the aircraft reference point, roughly 12 ft above
     // the pavement on an A320-class model with the gear down. Internal
     // altitude must include it: writing airport elevation as plane
@@ -683,16 +685,18 @@ public class AircraftManager
             _liftoffSent = true;
             // Phase A: frozen object, altitude writes just work; no INITPOSITION.
             _currentAlt = GroundPlaneAltitudeFt;
-            _verticalSpeedFpm = 300.0;
+            _verticalSpeedFpm = 0.0;
             _logger.LogInformation("✈ Liftoff at {Speed:F0} kt, pitch {Pitch:F1}°",
                                    _currentSpeedKts, _currentPitch);
         }
 
         if (_liftoffSent)
         {
-            _verticalSpeedFpm = Math.Min(1700.0, _verticalSpeedFpm + 900.0 * dt);
+            // Smooth climb build-up: VS eases in over several seconds
+            // instead of jumping, pitch follows slowly.
+            _verticalSpeedFpm = Approach(_verticalSpeedFpm, 1700.0, 280.0 * dt);
             _currentAlt += _verticalSpeedFpm / 60.0 * dt;
-            _currentPitch = Approach(_currentPitch, 12.0, 1.5 * dt);
+            _currentPitch = Approach(_currentPitch, 13.0, 0.8 * dt);
         }
         else
         {
@@ -898,7 +902,8 @@ public class AircraftManager
             feedForwardFpm + (glideAglFt - heightAglFt) * 6.0, -1100.0, 300.0);
         _verticalSpeedFpm = Approach(_verticalSpeedFpm, targetVsFpm, 600.0 * dt);
         _currentAlt += _verticalSpeedFpm / 60.0 * dt;
-        _currentPitch = Approach(_currentPitch, -1.0, 2.0 * dt);
+        // A320 on final flies about 2.5 deg nose up, not nose down.
+        _currentPitch = Approach(_currentPitch, 2.5, 1.0 * dt);
 
         if (heightAglFt <= 50.0)
         {
@@ -923,7 +928,7 @@ public class AircraftManager
         MoveAlongHeading(dt);
         _currentSpeedKts = Approach(_currentSpeedKts, 130.0, 2.0 * dt);
 
-        var targetPitch = Math.Clamp(4.5 - heightAglFt * 0.07, 1.0, 4.5);
+        var targetPitch = Math.Clamp(5.0 - heightAglFt * 0.05, 2.5, 5.0);
         _currentPitch = Approach(_currentPitch, targetPitch, 1.5 * dt);
 
         var flareSinkFpm = -Math.Max(130.0, 130.0 + heightAglFt * 11.0);
