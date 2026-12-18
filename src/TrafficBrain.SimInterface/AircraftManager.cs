@@ -690,8 +690,10 @@ public class AircraftManager
             // aircraft visually already has (reference point above the
             // pavement), so there is no downward teleport.
             _liftoffSent = true;
-            // Phase A: frozen object, altitude writes just work; no INITPOSITION.
-            _currentAlt = GroundPlaneAltitudeFt;
+            // Phase A: frozen object, altitude writes just work; no
+            // INITPOSITION. Keep the altitude the rotation already
+            // gained about the main gear: resetting it here dropped
+            // the aircraft ~2 ft in one frame.
             _verticalSpeedFpm = 0.0;
             _logger.LogInformation("✈ Liftoff at {Speed:F0} kt, pitch {Pitch:F1}°",
                                    _currentSpeedKts, _currentPitch);
