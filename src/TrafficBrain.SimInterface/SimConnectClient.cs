@@ -1,4 +1,4 @@
-﻿using System.Collections.Concurrent;
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using Microsoft.Extensions.Logging;
 using Microsoft.FlightSimulator.SimConnect;
@@ -73,7 +73,9 @@ public class SimConnectClient : IDisposable
     /// Raised on the SimConnect pump thread once per visual frame while
     /// connected. Handlers must be fast and must not block.
     /// </summary>
-    public event Action? VisualFrame;
+    // Carries the simulator clock (seconds) so kinematics integrate
+    // on sim time, not jittery wall-clock dt.
+    public event Action<double>? VisualFrame;
 
     public bool IsConnected => _connected;
 
@@ -303,7 +305,8 @@ public class SimConnectClient : IDisposable
     {
         if (data.dwRequestID == (uint)DataRequest.FrameTick)
         {
-            VisualFrame?.Invoke();
+            var tick = (FrameTickData)data.dwData[0];
+            VisualFrame?.Invoke(tick.SimulationTime);
             return;
         }
 

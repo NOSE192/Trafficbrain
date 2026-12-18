@@ -707,7 +707,11 @@ public class AircraftManager
         }
         else
         {
-            _currentAlt = GroundPlaneAltitudeFt;
+            // Rotating about the main gear: the reference point rises
+            // with pitch (about 12 ft lever), so the aircraft eases
+            // off the ground instead of jumping at liftoff.
+            _currentAlt = GroundPlaneAltitudeFt +
+                          Math.Sin(Math.Max(0.0, _currentPitch) * Math.PI / 180.0) * 12.0;
             _verticalSpeedFpm = 0;
         }
 

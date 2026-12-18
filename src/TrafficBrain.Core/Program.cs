@@ -42,7 +42,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 2;
+    private const int TestNumber = 3;
 
     private static SimConnectClient? _simConnect;
     private static AircraftManager? _aircraftManager;
@@ -182,10 +182,10 @@ public class ProgramH4
             // Kinematics run on the SimConnect pump thread, synchronised to
             // the simulator's visual frame. The UI timer below only refreshes
             // text/marker and checks phase completion.
-            _simConnect.VisualFrame += () =>
+            _simConnect.VisualFrame += simTime =>
             {
                 if (_phaseRunning && !_paused)
-                    _aircraftManager?.UpdateKinematics();
+                    _aircraftManager?.UpdateKinematics(simTime);
                 else
                     // Bridge mode: keep the JSON snapshot fresh while
                     // paused / parked, or LiveTraffic drops it as stale.
