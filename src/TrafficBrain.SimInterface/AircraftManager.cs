@@ -52,7 +52,10 @@ public class AircraftManager
     public double CurrentWindKt { get; private set; }
     public double HeadwindKt { get; private set; }
     public double CrosswindKt { get; private set; }
-    private double _gustBurst;        // occasional strong burst, decays
+    private double _gustBurst;
+    private double _flapTarget;   // 0..1
+    private double _flapCurrent;  // ramped
+    private bool _reverseOn;        // occasional strong burst, decays
     private double _lateralDriftM;    // sideways displacement from track
 
     private void UpdateWind(double dt)
@@ -173,7 +176,9 @@ public class AircraftManager
         GroundPosition = 10,
         AircraftVelocity = 11,
         AirPosition = 12,
-        InitPosition = 13
+        InitPosition = 13,
+        FlapSurfaces = 14,
+        ThrottleLevers = 15
     }
     
     // One request ID per AI-object operation, like the fork's nextReq++:
@@ -248,6 +253,22 @@ public class AircraftManager
         public double Pitch;
         public double Bank;
         public double Heading;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
+    private struct FlapSurfacesData
+    {
+        public double TrailingLeft;   // percent over 100
+        public double TrailingRight;
+        public double LeadingLeft;
+        public double LeadingRight;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
+    private struct ThrottleLeversData
+    {
+        public double Lever1; // percent, negative = reverse
+        public double Lever2;
     }
     
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
@@ -428,6 +449,18 @@ public class AircraftManager
             sc.AddToDataDefinition(DataDefinition.AircraftVelocity, "VELOCITY BODY Y", "meters per second", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
             sc.AddToDataDefinition(DataDefinition.AircraftVelocity, "VELOCITY BODY Z", "meters per second", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
             sc.RegisterDataDefineStruct<AircraftVelocityData>(DataDefinition.AircraftVelocity);
+
+            // Flap surfaces written directly: AI objects ignore the
+            // flaps handle and FLAPS_* events.
+            sc.AddToDataDefinition(DataDefinition.FlapSurfaces, "TRAILING EDGE FLAPS LEFT PERCENT", "percent over 100", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+            sc.AddToDataDefinition(DataDefinition.FlapSurfaces, "TRAILING EDGE FLAPS RIGHT PERCENT", "percent over 100", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+            sc.AddToDataDefinition(DataDefinition.FlapSurfaces, "LEADING EDGE FLAPS LEFT PERCENT", "percent over 100", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+            sc.AddToDataDefinition(DataDefinition.FlapSurfaces, "LEADING EDGE FLAPS RIGHT PERCENT", "percent over 100", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+            sc.RegisterDataDefineStruct<FlapSurfacesData>(DataDefinition.FlapSurfaces);
+
+            sc.AddToDataDefinition(DataDefinition.ThrottleLevers, "GENERAL ENG THROTTLE LEVER POSITION:1", "percent", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+            sc.AddToDataDefinition(DataDefinition.ThrottleLevers, "GENERAL ENG THROTTLE LEVER POSITION:2", "percent", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+            sc.RegisterDataDefineStruct<ThrottleLeversData>(DataDefinition.ThrottleLevers);
 
             // INITPOSITION is how an AI object is switched between ground
             // and airborne: PLANE ALTITUDE writes do not break the ground
@@ -640,18 +673,36 @@ public class AircraftManager
         SendSystemEvent(ClientEvent.GearSet, down ? 1u : 0u, "GEAR_SET");
     }
 
-    /// <summary>Flaps 0=up, 1, 2, 3, 4=full (A320 detents).</summary>
-    public void SetFlaps(int detent) =>
-        SendSystemEvent(ClientEvent.FlapsSet,
-            (uint)(Math.Clamp(detent, 0, 4) * 16383 / 4), $"FLAPS {detent}");
+    /// <summary>Flaps 0=up, 1, 2, 3, 4=full (A320 detents). Written
+    /// as surface positions, ramped in the kinematics loop.</summary>
+    public void SetFlaps(int detent)
+    {
+        lock (_sync) _flapTarget = Math.Clamp(detent, 0, 4) / 4.0;
+        _logger.LogInformation("⚙ FLAPS {Detent}", detent);
+    }
 
     /// <summary>Spoilers 0=retracted, 1=half, 2=full.</summary>
     public void SetSpoilers(int level) =>
         SendSystemEvent(ClientEvent.SpoilersSet,
             (uint)(Math.Clamp(level, 0, 2) * 16383 / 2), $"SPOILERS {level}");
 
-    public void ToggleReverseThrust() =>
-        SendSystemEvent(ClientEvent.ReverseThrustToggle, 0, "REVERSE THRUST");
+    public void ToggleReverseThrust()
+    {
+        // Reverser nozzle simvar is not settable on AI aircraft and
+        // reverse events are ignored; negative throttle lever is the
+        // remaining route some models animate from.
+        lock (_sync) _reverseOn = !_reverseOn;
+        uint? objectId;
+        lock (_sync) objectId = _aircraftObjectId;
+        if (!objectId.HasValue) return;
+        var lever = _reverseOn ? -25.0 : 0.0;
+        _simConnect.Enqueue(sc => sc.SetDataOnSimObject(
+            DataDefinition.ThrottleLevers, objectId.Value,
+            SIMCONNECT_DATA_SET_FLAG.DEFAULT,
+            new ThrottleLeversData { Lever1 = lever, Lever2 = lever }));
+        SendSystemEvent(ClientEvent.ReverseThrustToggle, 0,
+            _reverseOn ? "REVERSE ON" : "REVERSE OFF");
+    }
 
     public void SetTaxiPath(List<TaxiNode> path)
     {
@@ -1477,6 +1528,17 @@ public class AircraftManager
         // a big change, zero on the ground. Writing it every frame can
         // wake the sim physics between position writes and snap the
         // frozen object back to the ground after liftoff.
+        // Ramp flap surfaces towards target and write them.
+        _flapCurrent = Approach(_flapCurrent, _flapTarget, 0.25 * 0.016);
+        sc.SetDataOnSimObject(DataDefinition.FlapSurfaces, objectId,
+            SIMCONNECT_DATA_SET_FLAG.DEFAULT, new FlapSurfacesData
+            {
+                TrailingLeft = _flapCurrent,
+                TrailingRight = _flapCurrent,
+                LeadingLeft = Math.Min(1, _flapCurrent * 1.5),
+                LeadingRight = Math.Min(1, _flapCurrent * 1.5)
+            });
+
         // Test 7 isolation: no velocity writes at all. The ~1 s
         // teleport pattern matched the velocity-write cadence.
         if (false)
