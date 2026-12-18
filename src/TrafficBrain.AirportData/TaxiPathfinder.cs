@@ -1,4 +1,4 @@
-﻿using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging;
 
 namespace TrafficBrain.AirportData;
 
@@ -62,7 +62,7 @@ public sealed class PreparedTaxiGraph
 {
     private readonly Dictionary<string, TaxiNode> _nodes;
     private readonly Dictionary<string, string> _canonicalOf;
-    private readonly Dictionary<string, List<(string To, double Cost)>> _adjacency;
+    private readonly Dictionary<string, List<(string To, double Cost, string? Name)>> _adjacency;
     private readonly ILogger? _logger;
 
     public int NodeCount => _nodes.Count;
@@ -77,7 +77,7 @@ public sealed class PreparedTaxiGraph
     private PreparedTaxiGraph(
         Dictionary<string, TaxiNode> nodes,
         Dictionary<string, string> canonicalOf,
-        Dictionary<string, List<(string To, double Cost)>> adjacency,
+        Dictionary<string, List<(string To, double Cost, string? Name)>> adjacency,
         ILogger? logger,
         int mergedNodeCount,
         int componentCount,
@@ -107,7 +107,7 @@ public sealed class PreparedTaxiGraph
             return new PreparedTaxiGraph(
                 new Dictionary<string, TaxiNode>(),
                 new Dictionary<string, string>(),
-                new Dictionary<string, List<(string, double)>>(),
+                new Dictionary<string, List<(string, double, string?)>>(),
                 logger, 0, 0, 0, 0);
         }
 
@@ -184,12 +184,12 @@ public sealed class PreparedTaxiGraph
         var mergedCount = nodeList.Count - canonicalNodes.Count;
 
         // ---- 2. Adjacency (undirected taxi geometry, no runway edges) ----
-        var adjacency = new Dictionary<string, List<(string To, double Cost)>>();
-        void AddArc(string from, string to, double cost)
+        var adjacency = new Dictionary<string, List<(string To, double Cost, string? Name)>>();
+        void AddArc(string from, string to, double cost, string? name = null)
         {
             if (!adjacency.TryGetValue(from, out var list))
-                adjacency[from] = list = new List<(string, double)>();
-            list.Add((to, cost));
+                adjacency[from] = list = new List<(string, double, string?)>();
+            list.Add((to, cost, name));
         }
 
         var runwayEdgesSkipped = 0;
@@ -217,10 +217,19 @@ public sealed class PreparedTaxiGraph
                 ? edge.Distance
                 : DistanceMeters(canonicalNodes[from], canonicalNodes[to]);
             if (cost < 0.1) cost = 0.1;
+            // Coherent taxi routing like real ATC: prefer named
+            // taxiways (taxi_path.name from Little Navmap), penalise
+            // unnamed apron/path segments so the route follows the
+            // streets it should instead of cutting across aprons.
+            var name = string.IsNullOrWhiteSpace(edge.Name) ? null : edge.Name.Trim();
+            if (name == null) cost *= 2.5;
+            if (edge.PathType != null &&
+                edge.PathType.Contains("PATH", StringComparison.OrdinalIgnoreCase))
+                cost *= 1.5;
 
-            AddArc(from, to, cost);
+            AddArc(from, to, cost, name);
             if (!respectEdgeDirection)
-                AddArc(to, from, cost);
+                AddArc(to, from, cost, name);
         }
 
         // ---- 3. Components + shortest-gap bridging ----
@@ -231,7 +240,7 @@ public sealed class PreparedTaxiGraph
 
         var componentOf = new UnionFind(canonicalIds.Count);
         foreach (var (from, arcs) in adjacency)
-            foreach (var (to, _) in arcs)
+            foreach (var (to, _, _) in arcs)
                 componentOf.Union(canonicalIndex[from], canonicalIndex[to]);
 
         int CountComponents() =>
@@ -370,43 +379,53 @@ public sealed class PreparedTaxiGraph
         if (start == end)
             return new List<string> { start };
 
-        var openSet = new PriorityQueue<string, double>();
-        var closedSet = new HashSet<string>();
-        var cameFrom = new Dictionary<string, string>();
-        var gScore = new Dictionary<string, double> { [start] = 0 };
+        // State = (node, taxiway we arrived on): changing taxiway
+        // costs extra, so routes stay on named streets like a real
+        // ATC taxi clearance instead of zig-zagging.
+        var openSet = new PriorityQueue<(string Node, string? Via), double>();
+        var closedSet = new HashSet<(string, string?)>();
+        var cameFrom = new Dictionary<(string, string?), (string, string?)>();
+        var gScore = new Dictionary<(string, string?), double> { [(start, null)] = 0 };
 
-        openSet.Enqueue(start, DistanceMeters(_nodes[start], _nodes[end]));
+        openSet.Enqueue((start, null), DistanceMeters(_nodes[start], _nodes[end]));
 
         while (openSet.Count > 0)
         {
             var current = openSet.Dequeue();
             if (!closedSet.Add(current)) continue;
 
-            if (current == end)
+            if (current.Node == end)
             {
-                var path = new List<string> { current };
-                while (cameFrom.TryGetValue(current, out var previous))
+                var path = new List<string> { current.Node };
+                var state = current;
+                while (cameFrom.TryGetValue(state, out var previous))
                 {
-                    current = previous;
-                    path.Add(current);
+                    state = previous;
+                    path.Add(state.Item1);
                 }
                 path.Reverse();
                 return path;
             }
 
-            if (!_adjacency.TryGetValue(current, out var arcs)) continue;
+            if (!_adjacency.TryGetValue(current.Node, out var arcs)) continue;
 
-            foreach (var (neighbor, cost) in arcs)
+            foreach (var (neighbor, cost, name) in arcs)
             {
-                if (closedSet.Contains(neighbor)) continue;
                 if (!_nodes.ContainsKey(neighbor)) continue;
+                var next = (neighbor, name);
+                if (closedSet.Contains(next)) continue;
 
-                var tentative = gScore[current] + cost;
-                if (!gScore.TryGetValue(neighbor, out var known) || tentative < known)
+                var step = cost;
+                if (current.Via != null && name != null &&
+                    !string.Equals(current.Via, name, StringComparison.OrdinalIgnoreCase))
+                    step += 30.0; // taxiway change penalty (metres equiv.)
+
+                var tentative = gScore[current] + step;
+                if (!gScore.TryGetValue(next, out var known) || tentative < known)
                 {
-                    cameFrom[neighbor] = current;
-                    gScore[neighbor] = tentative;
-                    openSet.Enqueue(neighbor,
+                    cameFrom[next] = current;
+                    gScore[next] = tentative;
+                    openSet.Enqueue(next,
                         tentative + DistanceMeters(_nodes[neighbor], _nodes[end]));
                 }
             }
@@ -421,6 +440,21 @@ public sealed class PreparedTaxiGraph
     {
         var ids = FindPath(startNodeId, endNodeId);
         return ids?.Select(id => _nodes[id]).ToList();
+    }
+
+    /// Taxiway names along a path, in order, like an ATC clearance.
+    public List<string> RouteTaxiwayNames(List<TaxiNode> path)
+    {
+        var names = new List<string>();
+        for (var i = 1; i < path.Count; i++)
+        {
+            if (!_adjacency.TryGetValue(path[i - 1].NodeId, out var arcs)) continue;
+            var arc = arcs.FirstOrDefault(a => a.To == path[i].NodeId);
+            if (arc.Name != null &&
+                (names.Count == 0 || names[^1] != arc.Name))
+                names.Add(arc.Name);
+        }
+        return names;
     }
 
     public static double DistanceMeters(TaxiNode from, TaxiNode to)

@@ -1019,7 +1019,18 @@ public class AircraftManager
         var targetLat = tLat + 60 / 111320.0 * Math.Cos(hdgRad);
         var targetLon = tLon + 60 / (111320.0 * Math.Cos(tLat * Math.PI / 180.0)) * Math.Sin(hdgRad);
         var dist = Distance(_currentLat, _currentLon, targetLat, targetLon);
-        if (dist < 45)
+        // Cross-track from the runway centreline, same convention as
+        // SteerToRunwayCentreline. Stopping on radial distance alone
+        // (Test 19) halted the aircraft 32-45 m off the centreline in
+        // simulation - outside the 22.5 m runway half-width - and it
+        // lined up and took off from the grass. Only stop and align
+        // once actually on the centreline; otherwise keep driving to
+        // the line-up point, which converges to a few metres of it.
+        var east = (_currentLon - tLon) * 111320.0 *
+                   Math.Cos(tLat * Math.PI / 180.0);
+        var north = (_currentLat - tLat) * 111320.0;
+        var crossTrack = east * Math.Cos(hdgRad) - north * Math.Sin(hdgRad);
+        if (dist < 45 && Math.Abs(crossTrack) < 8)
         {
             _currentSpeedKts = 0;
             _currentHeading = NormalizeHeading(_currentHeading +
@@ -1434,9 +1445,23 @@ public class AircraftManager
         }
         if (_currentAlt > _groundAltitudeFt + 2000)
         {
-            _state = AircraftState.Complete;
-            _stateEntryTime = DateTime.UtcNow;
-            _logger.LogInformation("▶ Go-around complete at 2000 ft AGL");
+            if (FullPattern)
+            {
+                // GATE->GATE: a go-around rejoins the circuit and tries
+                // again instead of ending the pattern hovering at
+                // 2000 ft. It keeps going around while the runway stays
+                // occupied, until it is free (or Jon resets).
+                CalculatePatternWaypoints();
+                _state = AircraftState.Cruise;
+                _stateEntryTime = DateTime.UtcNow;
+                _logger.LogInformation("▶ Go-around: rejoining circuit for another approach");
+            }
+            else
+            {
+                _state = AircraftState.Complete;
+                _stateEntryTime = DateTime.UtcNow;
+                _logger.LogInformation("▶ Go-around complete at 2000 ft AGL");
+            }
         }
     }
 

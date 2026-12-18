@@ -42,7 +42,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 19;
+    private const int TestNumber = 21;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -73,6 +73,8 @@ public class ProgramH4
     private static Ellipse? _aircraftMarker;
     private static Polyline? _routeLine;
     private static readonly List<Line> _mapLines = new();
+    private static readonly List<Line> _runwayCentrelines = new();
+    private static readonly List<Ellipse> _parkingMarkers = new();
     private static double _originLat;
     private static double _originLon;
     private static double _centerX;          // world metres
@@ -794,7 +796,7 @@ public class ProgramH4
                 CentreMapOn(path[0].Latitude, path[0].Longitude, pixelsPerMeter: 0.08);
                 m.SpawnAtParking(path[0].Latitude, path[0].Longitude, heading);
                 BeginPhase(Phase.Pattern,
-                    $"GATE→GATE: stand {startNode.NodeId} → taxi → {rwy.Name} → circuit → land → stand");
+                    $"GATE→GATE: stand {startNode.NodeId} → taxi via {string.Join(", ", _taxiGraph.RouteTaxiwayNames(path))} → {rwy.Name} → circuit → land → stand");
                 ScheduleStart(() => m.StartTaxiOut());
                 RefreshProfile();
             };
@@ -1180,6 +1182,8 @@ public class ProgramH4
         _mapBuilt = true;
         _worldLayer.Children.Clear();
         _mapLines.Clear();
+        _runwayCentrelines.Clear();
+        _parkingMarkers.Clear();
 
         // Runways: primary/secondary end pairs, 45 m wide with centreline.
         for (var i = 0; i + 1 < _runwayEnds.Count; i += 2)
@@ -1194,13 +1198,16 @@ public class ProgramH4
                 StrokeStartLineCap = PenLineCap.Square,
                 StrokeEndLineCap = PenLineCap.Square
             });
-            _worldLayer.Children.Add(new Line
+            // Centreline thickness/dashes are refreshed on zoom (see
+            // RefreshStrokeThicknesses): fixed at build time they came
+            // out as a 30 m white band with 240 m dashes.
+            var centreline = new Line
             {
                 X1 = rx1, Y1 = ry1, X2 = rx2, Y2 = ry2,
-                Stroke = Brushes.White,
-                StrokeThickness = 1.5 / _pixelsPerMeter,
-                StrokeDashArray = new DoubleCollection { 8, 8 }
-            });
+                Stroke = Brushes.White
+            };
+            _runwayCentrelines.Add(centreline);
+            _worldLayer.Children.Add(centreline);
         }
 
         if (_taxiEdges != null && _taxiNodes != null)
@@ -1231,17 +1238,17 @@ public class ProgramH4
             foreach (var parking in _parkings)
             {
                 var (x, y) = ToWorldMeters(parking.Latitude, parking.Longitude);
-                var size = 2.0 / _pixelsPerMeter;
+                // Constant screen size, refreshed on zoom; a fixed world
+                // size made these 40 m discs. Centre kept in Tag so the
+                // refresh can re-centre them at the new size.
                 var marker = new Ellipse
                 {
-                    Width = size,
-                    Height = size,
                     Fill = parking.Type != null && parking.Type.StartsWith("G")
                         ? Brushes.Yellow
-                        : Brushes.Gray
+                        : Brushes.Gray,
+                    Tag = (x, y)
                 };
-                Canvas.SetLeft(marker, x - size / 2);
-                Canvas.SetTop(marker, y - size / 2);
+                _parkingMarkers.Add(marker);
                 _worldLayer.Children.Add(marker);
             }
         }
@@ -1313,6 +1320,23 @@ public class ProgramH4
     {
         foreach (var line in _mapLines)
             line.StrokeThickness = 1.2 / _pixelsPerMeter;
+        foreach (var centreline in _runwayCentrelines)
+        {
+            centreline.StrokeThickness = 1.5 / _pixelsPerMeter;
+            // Dash units are multiples of the thickness: scale them so
+            // dashes stay ~30 m with ~20 m gaps at any zoom.
+            centreline.StrokeDashArray = new DoubleCollection
+                { 20.0 * _pixelsPerMeter, 13.3 * _pixelsPerMeter };
+        }
+        foreach (var marker in _parkingMarkers)
+        {
+            if (marker.Tag is not (double x, double y)) continue;
+            var size = 5.0 / _pixelsPerMeter;
+            marker.Width = size;
+            marker.Height = size;
+            Canvas.SetLeft(marker, x - size / 2);
+            Canvas.SetTop(marker, y - size / 2);
+        }
         if (_routeLine != null)
             _routeLine.StrokeThickness = 2.5 / _pixelsPerMeter;
         UpdateMarkerSize();
