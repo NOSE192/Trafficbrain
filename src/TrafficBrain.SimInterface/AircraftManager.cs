@@ -31,6 +31,9 @@ public class AircraftManager
     private double _currentSpeedKts = 0;
     private double _verticalSpeedFpm = 0;
     private double _pitchRateDegPerSec = 0;
+    private double _lastVelocityWrittenKts = -1;
+    private DateTime _lastVelocityWriteUtc = DateTime.MinValue;
+    private double _liftoffAltFt = 0;
     private double _yawRateDegSec = 0;
     private double? _lastSimulationTimeSeconds;
     private bool _spawnOnGround = true;
@@ -690,6 +693,7 @@ public class AircraftManager
             // aircraft visually already has (reference point above the
             // pavement), so there is no downward teleport.
             _liftoffSent = true;
+            _liftoffAltFt = _currentAlt;
             // Phase A: frozen object, altitude writes just work; no
             // INITPOSITION. Keep the altitude the rotation already
             // gained about the main gear: resetting it here dropped
@@ -705,6 +709,8 @@ public class AircraftManager
             // instead of jumping, pitch follows slowly.
             _verticalSpeedFpm = Approach(_verticalSpeedFpm, 1700.0, 280.0 * dt);
             _currentAlt += _verticalSpeedFpm / 60.0 * dt;
+            // Never sink back below liftoff altitude in this state.
+            if (_currentAlt < _liftoffAltFt) _currentAlt = _liftoffAltFt;
             _currentPitch = Approach(_currentPitch, 13.0, 0.8 * dt);
         }
         else
@@ -1176,19 +1182,29 @@ public class AircraftManager
         sc.SetDataOnSimObject(DataDefinition.AirPosition, objectId,
                               SIMCONNECT_DATA_SET_FLAG.DEFAULT, pos);
 
-        // Body velocity: zero on the ground (a ground speed makes the
-        // sim work wheels/suspension against the frozen object and the
-        // nose dips), forward speed in the air so the sim's own speed
-        // (gear logic, sound) follows ours. Z = longitudinal.
+        // Body velocity, fork-style: written about once a second or on
+        // a big change, zero on the ground. Writing it every frame can
+        // wake the sim physics between position writes and snap the
+        // frozen object back to the ground after liftoff.
         var onGround = IsOnGroundState();
-        var velData = new AircraftVelocityData
+        var velKts = onGround ? 0.0 : _currentSpeedKts;
+        var now = DateTime.UtcNow;
+        if (velKts != _lastVelocityWrittenKts &&
+            ((now - _lastVelocityWriteUtc).TotalSeconds >= 1.0 ||
+             Math.Abs(velKts - _lastVelocityWrittenKts) >= 15.0 ||
+             velKts == 0.0))
         {
-            VelocityBodyX = 0,
-            VelocityBodyY = onGround ? 0 : _verticalSpeedFpm / 60.0 * 0.3048,
-            VelocityBodyZ = onGround ? 0 : _currentSpeedKts * 0.514444
-        };
-        sc.SetDataOnSimObject(DataDefinition.AircraftVelocity, objectId,
-                              SIMCONNECT_DATA_SET_FLAG.DEFAULT, velData);
+            _lastVelocityWrittenKts = velKts;
+            _lastVelocityWriteUtc = now;
+            var velData = new AircraftVelocityData
+            {
+                VelocityBodyX = 0,
+                VelocityBodyY = 0,
+                VelocityBodyZ = velKts * 0.514444
+            };
+            sc.SetDataOnSimObject(DataDefinition.AircraftVelocity, objectId,
+                                  SIMCONNECT_DATA_SET_FLAG.DEFAULT, velData);
+        }
     }
 
     private void CalculatePatternWaypoints()
