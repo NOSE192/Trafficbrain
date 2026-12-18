@@ -42,7 +42,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 7;
+    private const int TestNumber = 8;
 
     private static SimConnectClient? _simConnect;
     private static AircraftManager? _aircraftManager;
@@ -298,6 +298,47 @@ public class ProgramH4
             leftPanel.Children.Add(controlRow);
             leftPanel.Children.Add(followCheckBox);
             leftPanel.Children.Add(zoomRow);
+
+            // Lights test panel: one toggle per light, tested
+            // individually day and night before wiring the A320
+            // sequence to the state machine.
+            var lightsTitle = new TextBlock
+            {
+                Text = "LIGHTS TEST (spawn an aircraft first)",
+                FontSize = 12,
+                FontWeight = FontWeights.Bold,
+                Margin = new Thickness(0, 14, 0, 6)
+            };
+            leftPanel.Children.Add(lightsTitle);
+
+            var lightsPanel = new WrapPanel();
+            foreach (var (label, light) in new (string, AircraftManager.AircraftLight)[]
+            {
+                ("NAV", AircraftManager.AircraftLight.Nav),
+                ("BEACON", AircraftManager.AircraftLight.Beacon),
+                ("STROBE", AircraftManager.AircraftLight.Strobe),
+                ("LANDING", AircraftManager.AircraftLight.Landing),
+                ("TAXI/NOSE", AircraftManager.AircraftLight.Taxi),
+                ("WING", AircraftManager.AircraftLight.Wing),
+                ("LOGO", AircraftManager.AircraftLight.Logo),
+                ("CABIN", AircraftManager.AircraftLight.Cabin),
+                ("RECOG", AircraftManager.AircraftLight.Recognition),
+                ("PANEL", AircraftManager.AircraftLight.Panel),
+            })
+            {
+                var toggle = new System.Windows.Controls.Primitives.ToggleButton
+                {
+                    Content = label,
+                    Width = 82,
+                    Height = 30,
+                    Margin = new Thickness(0, 0, 6, 6)
+                };
+                var captured = light;
+                toggle.Checked += (s2, e2) => _aircraftManager?.SetLight(captured, true);
+                toggle.Unchecked += (s2, e2) => _aircraftManager?.SetLight(captured, false);
+                lightsPanel.Children.Add(toggle);
+            }
+            leftPanel.Children.Add(lightsPanel);
 
             Grid.SetColumn(leftPanel, 0);
             mainGrid.Children.Add(leftPanel);

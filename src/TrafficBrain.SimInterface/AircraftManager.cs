@@ -150,6 +150,22 @@ public class AircraftManager
         FreezeAlt = 11,
         FreezeAtt = 12,
         EngineAutoStart = 13,
+        LandingLights = 22,
+        StrobeLights = 23,
+        BeaconLights = 24,
+        NavLights = 25,
+        TaxiLights = 26,
+        LogoLights = 27,
+        WingLights = 28,
+        CabinLights = 29,
+        RecognitionLights = 30,
+        PanelLights = 31,
+    }
+
+    public enum AircraftLight
+    {
+        Nav, Beacon, Strobe, Landing, Taxi, Wing, Logo, Cabin,
+        Recognition, Panel
     }
 
     private enum EventGroup
@@ -310,6 +326,21 @@ public class AircraftManager
             sc.MapClientEventToSimEvent(ClientEvent.FreezeAlt, "FREEZE_ALTITUDE_SET");
             sc.MapClientEventToSimEvent(ClientEvent.FreezeAtt, "FREEZE_ATTITUDE_SET");
             sc.MapClientEventToSimEvent(ClientEvent.EngineAutoStart, "ENGINE_AUTO_START");
+            sc.MapClientEventToSimEvent(ClientEvent.LandingLights, "LANDING_LIGHTS_SET");
+            sc.MapClientEventToSimEvent(ClientEvent.StrobeLights, "STROBES_SET");
+            sc.MapClientEventToSimEvent(ClientEvent.BeaconLights, "BEACON_LIGHTS_SET");
+            sc.MapClientEventToSimEvent(ClientEvent.NavLights, "NAV_LIGHTS_SET");
+            sc.MapClientEventToSimEvent(ClientEvent.TaxiLights, "TAXI_LIGHTS_SET");
+            sc.MapClientEventToSimEvent(ClientEvent.LogoLights, "LOGO_LIGHTS_SET");
+            sc.MapClientEventToSimEvent(ClientEvent.WingLights, "WING_LIGHTS_SET");
+            sc.MapClientEventToSimEvent(ClientEvent.CabinLights, "CABIN_LIGHTS_SET");
+            sc.MapClientEventToSimEvent(ClientEvent.RecognitionLights, "RECOGNITION_LIGHTS_SET");
+            sc.MapClientEventToSimEvent(ClientEvent.PanelLights, "PANEL_LIGHTS_SET");
+            foreach (var ev in new[] { ClientEvent.LandingLights, ClientEvent.StrobeLights,
+                ClientEvent.BeaconLights, ClientEvent.NavLights, ClientEvent.TaxiLights,
+                ClientEvent.LogoLights, ClientEvent.WingLights, ClientEvent.CabinLights,
+                ClientEvent.RecognitionLights, ClientEvent.PanelLights })
+                sc.AddClientEventToNotificationGroup(EventGroup.Highest, ev, false);
             sc.AddClientEventToNotificationGroup(EventGroup.Highest, ClientEvent.FreezeLatLon, false);
             sc.AddClientEventToNotificationGroup(EventGroup.Highest, ClientEvent.FreezeAlt, false);
             sc.AddClientEventToNotificationGroup(EventGroup.Highest, ClientEvent.FreezeAtt, false);
@@ -493,6 +524,35 @@ public class AircraftManager
         }
     }
     
+    /// <summary>Toggle one light on the spawned aircraft (event-based,
+    /// like the fork's setSystems; simvars do not stick on AI objects).</summary>
+    public void SetLight(AircraftLight light, bool on)
+    {
+        uint? objectId;
+        lock (_sync) objectId = _aircraftObjectId;
+        if (!objectId.HasValue)
+        {
+            _logger.LogWarning("SetLight {Light} ignored: no aircraft spawned", light);
+            return;
+        }
+        var ev = light switch
+        {
+            AircraftLight.Nav => ClientEvent.NavLights,
+            AircraftLight.Beacon => ClientEvent.BeaconLights,
+            AircraftLight.Strobe => ClientEvent.StrobeLights,
+            AircraftLight.Landing => ClientEvent.LandingLights,
+            AircraftLight.Taxi => ClientEvent.TaxiLights,
+            AircraftLight.Wing => ClientEvent.WingLights,
+            AircraftLight.Logo => ClientEvent.LogoLights,
+            AircraftLight.Cabin => ClientEvent.CabinLights,
+            AircraftLight.Recognition => ClientEvent.RecognitionLights,
+            _ => ClientEvent.PanelLights,
+        };
+        _simConnect.Enqueue(sc => sc.TransmitClientEvent(objectId.Value, ev,
+            on ? 1u : 0u, EventGroup.Highest, SIMCONNECT_EVENT_FLAG.GROUPID_IS_PRIORITY));
+        _logger.LogInformation("💡 {Light} -> {On}", light, on ? "ON" : "OFF");
+    }
+
     public void SetTaxiPath(List<TaxiNode> path)
     {
         _taxiPath = path;
