@@ -526,7 +526,10 @@ public class AircraftManager
     
     /// <summary>Toggle one light on the spawned aircraft (event-based,
     /// like the fork's setSystems; simvars do not stick on AI objects).</summary>
-    public void SetLight(AircraftLight light, bool on)
+    public void SetLight(AircraftLight light, bool on) => SetLight(light, on ? 1 : 0);
+
+    /// <summary>Level 0=off, 1=on, 2=bright/max where the light has it.</summary>
+    public void SetLight(AircraftLight light, int level)
     {
         uint? objectId;
         lock (_sync) objectId = _aircraftObjectId;
@@ -549,8 +552,8 @@ public class AircraftManager
             _ => ClientEvent.PanelLights,
         };
         _simConnect.Enqueue(sc => sc.TransmitClientEvent(objectId.Value, ev,
-            on ? 1u : 0u, EventGroup.Highest, SIMCONNECT_EVENT_FLAG.GROUPID_IS_PRIORITY));
-        _logger.LogInformation("💡 {Light} -> {On}", light, on ? "ON" : "OFF");
+            (uint)Math.Clamp(level, 0, 2), EventGroup.Highest, SIMCONNECT_EVENT_FLAG.GROUPID_IS_PRIORITY));
+        _logger.LogInformation("💡 {Light} -> level {Level}", light, level);
     }
 
     public void SetTaxiPath(List<TaxiNode> path)

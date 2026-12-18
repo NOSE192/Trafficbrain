@@ -42,7 +42,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 8;
+    private const int TestNumber = 9;
 
     private static SimConnectClient? _simConnect;
     private static AircraftManager? _aircraftManager;
@@ -299,44 +299,81 @@ public class ProgramH4
             leftPanel.Children.Add(followCheckBox);
             leftPanel.Children.Add(zoomRow);
 
-            // Lights test panel: one toggle per light, tested
-            // individually day and night before wiring the A320
-            // sequence to the state machine.
+            // Static spawn test: parked aircraft that stays put, for
+            // lights/systems testing. Stand, taxiway or runway start
+            // (runway chosen in the dropdown).
+            var spawnTitle = new TextBlock
+            {
+                Text = "STATIC SPAWN TEST",
+                FontSize = 12, FontWeight = FontWeights.Bold,
+                Margin = new Thickness(0, 14, 0, 6)
+            };
+            leftPanel.Children.Add(spawnTitle);
+
+            var runwayCombo = new ComboBox { Width = 220, Margin = new Thickness(0, 0, 0, 6) };
+            foreach (var r in _runwayEnds)
+                runwayCombo.Items.Add($"{r.Name}  hdg {r.Heading:F0}");
+            if (runwayCombo.Items.Count > 0) runwayCombo.SelectedIndex = 0;
+            leftPanel.Children.Add(runwayCombo);
+
+            var spawnRow = new WrapPanel();
+            var spawnStandButton = MakeButton("Stand");
+            var spawnTaxiwayButton = MakeButton("Taxiway");
+            var spawnRunwayButton = MakeButton("Runway");
+            spawnStandButton.IsEnabled = spawnTaxiwayButton.IsEnabled =
+                spawnRunwayButton.IsEnabled = false;
+            spawnRow.Children.Add(spawnStandButton);
+            spawnRow.Children.Add(spawnTaxiwayButton);
+            spawnRow.Children.Add(spawnRunwayButton);
+            leftPanel.Children.Add(spawnRow);
+
+            // Lights test panel, EXT LT style: click cycles the light.
+            // Most are OFF/ON; NAV, LOGO, CABIN and PANEL also have a
+            // bright/max level, LANDING and TAXI/NOSE a third position.
             var lightsTitle = new TextBlock
             {
-                Text = "LIGHTS TEST (spawn an aircraft first)",
-                FontSize = 12,
-                FontWeight = FontWeights.Bold,
+                Text = "LIGHTS TEST (click cycles)",
+                FontSize = 12, FontWeight = FontWeights.Bold,
                 Margin = new Thickness(0, 14, 0, 6)
             };
             leftPanel.Children.Add(lightsTitle);
 
             var lightsPanel = new WrapPanel();
-            foreach (var (label, light) in new (string, AircraftManager.AircraftLight)[]
+            foreach (var (label, light, levels) in new (string, AircraftManager.AircraftLight, string[])[]
             {
-                ("NAV", AircraftManager.AircraftLight.Nav),
-                ("BEACON", AircraftManager.AircraftLight.Beacon),
-                ("STROBE", AircraftManager.AircraftLight.Strobe),
-                ("LANDING", AircraftManager.AircraftLight.Landing),
-                ("TAXI/NOSE", AircraftManager.AircraftLight.Taxi),
-                ("WING", AircraftManager.AircraftLight.Wing),
-                ("LOGO", AircraftManager.AircraftLight.Logo),
-                ("CABIN", AircraftManager.AircraftLight.Cabin),
-                ("RECOG", AircraftManager.AircraftLight.Recognition),
-                ("PANEL", AircraftManager.AircraftLight.Panel),
+                ("NAV", AircraftManager.AircraftLight.Nav, new[] { "OFF", "1", "2" }),
+                ("LOGO", AircraftManager.AircraftLight.Logo, new[] { "OFF", "1", "2" }),
+                ("BEACON", AircraftManager.AircraftLight.Beacon, new[] { "OFF", "ON" }),
+                ("STROBE", AircraftManager.AircraftLight.Strobe, new[] { "OFF", "AUTO", "ON" }),
+                ("WING", AircraftManager.AircraftLight.Wing, new[] { "OFF", "ON" }),
+                ("LANDING", AircraftManager.AircraftLight.Landing, new[] { "RETRACT", "OFF", "ON" }),
+                ("TAXI/NOSE", AircraftManager.AircraftLight.Taxi, new[] { "OFF", "TAXI", "T.O." }),
+                ("CABIN", AircraftManager.AircraftLight.Cabin, new[] { "OFF", "DIM", "BRIGHT" }),
+                ("PANEL", AircraftManager.AircraftLight.Panel, new[] { "OFF", "DIM", "BRIGHT" }),
+                ("RECOG", AircraftManager.AircraftLight.Recognition, new[] { "OFF", "ON" }),
             })
             {
-                var toggle = new System.Windows.Controls.Primitives.ToggleButton
+                var level = 0;
+                var button = new Button
                 {
-                    Content = label,
-                    Width = 82,
-                    Height = 30,
+                    Content = $"{label}: {levels[0]}",
+                    Width = 118, Height = 32,
                     Margin = new Thickness(0, 0, 6, 6)
                 };
                 var captured = light;
-                toggle.Checked += (s2, e2) => _aircraftManager?.SetLight(captured, true);
-                toggle.Unchecked += (s2, e2) => _aircraftManager?.SetLight(captured, false);
-                lightsPanel.Children.Add(toggle);
+                var capturedLevels = levels;
+                button.Click += (s2, e2) =>
+                {
+                    level = (level + 1) % capturedLevels.Length;
+                    button.Content = $"{label}: {capturedLevels[level]}";
+                    // 3-position switches: middle position is level 1
+                    // except LANDING where RETRACT/OFF both mean off.
+                    var value = captured == AircraftManager.AircraftLight.Landing
+                        ? (level == 2 ? 1 : 0)
+                        : level;
+                    _aircraftManager?.SetLight(captured, value);
+                };
+                lightsPanel.Children.Add(button);
             }
             leftPanel.Children.Add(lightsPanel);
 
@@ -370,6 +407,9 @@ public class ProgramH4
                 taxiButton.IsEnabled = enabled;
                 takeoffButton.IsEnabled = enabled;
                 landingButton.IsEnabled = enabled;
+                spawnStandButton.IsEnabled = enabled;
+                spawnTaxiwayButton.IsEnabled = enabled;
+                spawnRunwayButton.IsEnabled = enabled;
             }
 
             void EnsureDefinitionsRegistered()
@@ -456,6 +496,45 @@ public class ProgramH4
                 _pendingStart = start;
                 _pendingStartAt = DateTime.UtcNow.AddSeconds(delaySeconds);
             }
+
+            // ------------------------------------------- STATIC SPAWN
+            void SpawnStatic(double lat, double lon, double heading, string where)
+            {
+                if (_aircraftManager == null) return;
+                _aircraftManager.Despawn();
+                ClearRoute();
+                CentreMapOn(lat, lon, pixelsPerMeter: 0.15);
+                _aircraftManager.SpawnAtParking(lat, lon, heading);
+                statusText.Text += $"\n\nStatic aircraft spawned: {where}. " +
+                                   "It stays parked; test lights/systems.";
+                resetButton.IsEnabled = true;
+            }
+
+            spawnStandButton.Click += (s, e) =>
+            {
+                var node = _taxiGraph?.Nodes.FirstOrDefault(n => n.ParkingId.HasValue)
+                           ?? _taxiGraph?.Nodes.FirstOrDefault();
+                if (node != null)
+                    SpawnStatic(node.Latitude, node.Longitude, 90, $"stand {node.NodeId}");
+            };
+
+            spawnTaxiwayButton.Click += (s, e) =>
+            {
+                var node = _taxiGraph?.Nodes.FirstOrDefault(n => n.NodeType == "N")
+                           ?? _taxiGraph?.Nodes.FirstOrDefault();
+                if (node != null)
+                    SpawnStatic(node.Latitude, node.Longitude, 90, $"taxiway {node.NodeId}");
+            };
+
+            spawnRunwayButton.Click += (s, e) =>
+            {
+                var idx = Math.Max(0, runwayCombo.SelectedIndex);
+                if (idx >= _runwayEnds.Count) return;
+                var rwy = _runwayEnds[idx];
+                var (lat, lon) = OffsetMeters(rwy.Lat, rwy.Lon, rwy.Heading, 60);
+                _aircraftManager?.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading);
+                SpawnStatic(lat, lon, rwy.Heading, $"runway {rwy.Name} start");
+            };
 
             // ------------------------------------------------------ TAXI
             taxiButton.Click += (s, e) =>
