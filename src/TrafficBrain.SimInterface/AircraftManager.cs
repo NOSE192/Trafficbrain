@@ -35,6 +35,45 @@ public class AircraftManager
     private DateTime _lastVelocityWriteUtc = DateTime.MinValue;
     private double _liftoffAltFt = 0;
     private DateTime _lastTakeoffLogUtc = DateTime.MinValue;
+
+    // ---- Wind physics (all altitudes for now; later synced with sim)
+    // Preset intervals set these; gusts are a stochastic process, so
+    // every takeoff/landing comes out different, like real life.
+    public double WindDirectionDeg { get; set; } = 270; // from
+    public double WindSpeedKt { get; set; } = 0;
+    public double WindGustKt { get; set; } = 0;         // gust increment
+    private readonly Random _windRandom = new();
+    private double _gustState;        // OU process, -1..1ish
+    private double _gustDirState;     // direction wobble, degrees
+    private double _crabDeg;          // heading offset into wind
+    private double _windBankDeg;      // bank into wind / gust roll
+    private double _windPitchDeg;     // gust pitch wobble
+    public double CurrentWindKt { get; private set; }
+    public double HeadwindKt { get; private set; }
+    public double CrosswindKt { get; private set; }
+
+    private void UpdateWind(double dt)
+    {
+        // Ornstein-Uhlenbeck gust process: smooth, random, mean-reverting.
+        var tau = 2.5;
+        _gustState += -_gustState * dt / tau +
+                      Math.Sqrt(2 * dt / tau) * (_windRandom.NextDouble() * 2 - 1);
+        _gustState = Math.Clamp(_gustState, -1.5, 1.5);
+        _gustDirState += -_gustDirState * dt / 4.0 +
+                         Math.Sqrt(2 * dt / 4.0) * (_windRandom.NextDouble() * 2 - 1) * 8;
+        _gustDirState = Math.Clamp(_gustDirState, -25, 25);
+
+        CurrentWindKt = Math.Max(0, WindSpeedKt + _gustState * WindGustKt);
+        var rel = (WindDirectionDeg + _gustDirState - _runwayHeading) * Math.PI / 180.0;
+        HeadwindKt = CurrentWindKt * Math.Cos(rel);
+        CrosswindKt = CurrentWindKt * Math.Sin(rel); // + = from the right
+    }
+
+    // Airbus VAPP wind correction: 1/3 headwind, max 15 kt.
+    private double ApproachSpeedWithWind() =>
+        APPROACH_SPEED_KTS + Math.Clamp(
+            Math.Max(0, WindSpeedKt * Math.Cos(
+                (WindDirectionDeg - _runwayHeading) * Math.PI / 180.0)) / 3.0, 0, 15);
     private double _yawRateDegSec = 0;
     private double? _lastSimulationTimeSeconds;
     private bool _spawnOnGround = true;
@@ -686,6 +725,7 @@ public class AircraftManager
                 _lastSimulationTimeSeconds = simulationTimeSeconds;
             }
             if (dt > 0.1) dt = 0.1;
+            UpdateWind(dt);
 
             switch (_state)
             {
@@ -799,6 +839,11 @@ public class AircraftManager
         _currentSpeedKts += accelMs2 / 0.514444 * dt;
 
         SteerToRunwayCentreline(dt, maxYawRate: _liftoffSent ? 3.0 : 1.5);
+        // Weathervane: crosswind pushes the nose into wind on the roll,
+        // stronger as speed builds; pilot corrects via centreline steer.
+        if (!_liftoffSent)
+            _currentHeading = NormalizeHeading(_currentHeading +
+                CrosswindKt * 0.004 * (_currentSpeedKts / 100.0) * dt * 10);
         MoveAlongHeading(dt);
 
         // Progressive rotation: pitch rate itself ramps up from 0 to
@@ -829,7 +874,9 @@ public class AircraftManager
         {
             // Smooth climb build-up: VS eases in over several seconds
             // instead of jumping, pitch follows slowly.
-            _verticalSpeedFpm = Approach(_verticalSpeedFpm, 1700.0, 280.0 * dt);
+            // Gusts balloon/sink the climb: VS follows gust state.
+            _verticalSpeedFpm = Approach(_verticalSpeedFpm,
+                1700.0 + _gustState * WindGustKt * 45.0, 280.0 * dt);
             _currentAlt += _verticalSpeedFpm / 60.0 * dt;
             // Never sink back below liftoff altitude in this state.
             if (_currentAlt < _liftoffAltFt) _currentAlt = _liftoffAltFt;
@@ -897,7 +944,8 @@ public class AircraftManager
 
     private void MoveAlongHeading(double dt)
     {
-        var distMeters = _currentSpeedKts * 0.514444 * dt;
+        var groundKts = Math.Max(0, _currentSpeedKts - HeadwindKt);
+        var distMeters = groundKts * 0.514444 * dt;
         var hdgRad = _currentHeading * Math.PI / 180.0;
         _currentLat += distMeters / 111320.0 * Math.Cos(hdgRad);
         _currentLon += distMeters / (111320.0 * Math.Cos(_currentLat * Math.PI / 180.0)) * Math.Sin(hdgRad);
@@ -1040,7 +1088,7 @@ public class AircraftManager
         var remainingToAimM = TouchdownAimMeters - AlongTrackFromThreshold();
         var heightAglFt = _currentAlt - GroundPlaneAltitudeFt;
 
-        _currentSpeedKts = Approach(_currentSpeedKts, APPROACH_SPEED_KTS, 4.0 * dt);
+        _currentSpeedKts = Approach(_currentSpeedKts, ApproachSpeedWithWind(), 4.0 * dt);
         SteerToRunwayCentreline(dt, maxYawRate: 3.0);
         MoveAlongHeading(dt);
 
@@ -1049,7 +1097,8 @@ public class AircraftManager
         var feedForwardFpm = -_currentSpeedKts * 0.514444 *
                              Math.Tan(3.0 * Math.PI / 180.0) * 196.85;
         var targetVsFpm = Math.Clamp(
-            feedForwardFpm + (glideAglFt - heightAglFt) * 6.0, -1100.0, 300.0);
+            feedForwardFpm + (glideAglFt - heightAglFt) * 6.0 +
+            _gustState * WindGustKt * 35.0, -1200.0, 400.0);
         _verticalSpeedFpm = Approach(_verticalSpeedFpm, targetVsFpm, 600.0 * dt);
         _currentAlt += _verticalSpeedFpm / 60.0 * dt;
         // A320 on final flies about 2.5 deg nose up, not nose down.
@@ -1301,14 +1350,32 @@ public class AircraftManager
         // single full position write per frame is authoritative in
         // every state, ground included. No ground/air split, no
         // INITPOSITION, no ground snap fighting us.
+        // Crab into wind when airborne (decrab in the flare), bank
+        // into wind on the ground roll and in crosswind, gust wobble.
+        var airborne = !IsOnGroundState();
+        var crabTarget = 0.0;
+        if (airborne && _currentSpeedKts > 60)
+        {
+            crabTarget = Math.Asin(Math.Clamp(
+                CrosswindKt / Math.Max(60, _currentSpeedKts), -0.4, 0.4)) * 180 / Math.PI;
+            if (_state == AircraftState.Landing)
+                crabTarget *= Math.Clamp((_currentAlt - GroundPlaneAltitudeFt) / 50.0, 0, 1);
+        }
+        _crabDeg = Approach(_crabDeg, crabTarget, 1.5 * 0.016);
+        var bankTarget = Math.Clamp(-CrosswindKt * 0.12, -5, 5) +
+                         _gustState * WindGustKt * 0.25;
+        _windBankDeg = Approach(_windBankDeg, airborne ? bankTarget * 0.5 : bankTarget, 0.05);
+        _windPitchDeg = Approach(_windPitchDeg,
+            airborne ? _gustState * WindGustKt * 0.12 : 0, 0.05);
+
         var pos = new AirPositionData
         {
             Latitude = _currentLat,
             Longitude = _currentLon,
             Altitude = _currentAlt,
-            Pitch = -_currentPitch,
-            Bank = -_currentBank,
-            Heading = _currentHeading
+            Pitch = -(_currentPitch + _windPitchDeg),
+            Bank = -(_currentBank + _windBankDeg),
+            Heading = NormalizeHeading(_currentHeading + _crabDeg)
         };
         sc.SetDataOnSimObject(DataDefinition.AirPosition, objectId,
                               SIMCONNECT_DATA_SET_FLAG.DEFAULT, pos);

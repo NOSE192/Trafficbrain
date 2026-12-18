@@ -42,7 +42,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 9;
+    private const int TestNumber = 10;
 
     private static SimConnectClient? _simConnect;
     private static AircraftManager? _aircraftManager;
@@ -377,8 +377,85 @@ public class ProgramH4
             }
             leftPanel.Children.Add(lightsPanel);
 
-            Grid.SetColumn(leftPanel, 0);
-            mainGrid.Children.Add(leftPanel);
+            // Wind menu: preset intervals (not fully custom), direction
+            // slider like the sim weather panel. Applies at all
+            // altitudes for now; later synced with the sim.
+            var windTitle = new TextBlock
+            {
+                Text = "VIENTO / WIND",
+                FontSize = 12, FontWeight = FontWeights.Bold,
+                Margin = new Thickness(0, 14, 0, 6)
+            };
+            leftPanel.Children.Add(windTitle);
+
+            var windReadout = new TextBlock
+            {
+                Text = "Calma · 270° · 0 kt",
+                FontSize = 11, Margin = new Thickness(0, 0, 0, 6)
+            };
+            leftPanel.Children.Add(windReadout);
+
+            var windPresets = new (string Name, double Speed, double Gust)[]
+            {
+                ("Calma", 0, 0),
+                ("Brisa 5G8", 5, 3),
+                ("Moderado 12G18", 12, 6),
+                ("Fuerte 20G30", 20, 10),
+                ("Muy fuerte 28G42", 28, 14),
+                ("Extremo 35G53", 35, 18),
+            };
+            var windPanel = new WrapPanel();
+            foreach (var preset in windPresets)
+            {
+                var b = new Button
+                {
+                    Content = preset.Name, Width = 118, Height = 30,
+                    Margin = new Thickness(0, 0, 6, 6)
+                };
+                var captured = preset;
+                b.Click += (s2, e2) =>
+                {
+                    if (_aircraftManager == null) return;
+                    _aircraftManager.WindSpeedKt = captured.Speed;
+                    _aircraftManager.WindGustKt = captured.Gust;
+                    windReadout.Text =
+                        $"{captured.Name} · {_aircraftManager.WindDirectionDeg:F0}° · " +
+                        $"{captured.Speed:F0} kt rachas +{captured.Gust:F0}";
+                    Log.Information("Wind preset {Name}: {Speed} kt gust +{Gust}",
+                        captured.Name, captured.Speed, captured.Gust);
+                };
+                windPanel.Children.Add(b);
+            }
+            leftPanel.Children.Add(windPanel);
+
+            var windDirLabel = new TextBlock
+            {
+                Text = "Dirección (desde): 270°",
+                FontSize = 11, Margin = new Thickness(0, 4, 0, 2)
+            };
+            leftPanel.Children.Add(windDirLabel);
+            var windDirSlider = new Slider
+            {
+                Minimum = 0, Maximum = 360, Value = 270,
+                TickFrequency = 10, IsSnapToTickEnabled = true,
+                Width = 340, Margin = new Thickness(0, 0, 0, 10)
+            };
+            windDirSlider.ValueChanged += (s2, e2) =>
+            {
+                windDirLabel.Text = $"Dirección (desde): {e2.NewValue:F0}°";
+                if (_aircraftManager != null)
+                    _aircraftManager.WindDirectionDeg = e2.NewValue;
+            };
+            leftPanel.Children.Add(windDirSlider);
+
+            var leftScroll = new ScrollViewer
+            {
+                Content = leftPanel,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+            };
+            Grid.SetColumn(leftScroll, 0);
+            mainGrid.Children.Add(leftScroll);
 
             var mapBorder = new Border
             {
@@ -681,6 +758,35 @@ public class ProgramH4
             };
 
             _mapCanvas.SizeChanged += (s, e) => ApplyMapTransform();
+            _mapCanvas.MouseWheel += (s, e) =>
+            {
+                Zoom(e.Delta > 0 ? 1.2 : 1.0 / 1.2);
+                e.Handled = true;
+            };
+            var dragging = false;
+            var dragStart = new System.Windows.Point();
+            _mapCanvas.MouseLeftButtonDown += (s, e) =>
+            {
+                dragging = true;
+                dragStart = e.GetPosition(_mapCanvas);
+                _followAircraft = false;
+                followCheckBox.IsChecked = false;
+                _mapCanvas.CaptureMouse();
+            };
+            _mapCanvas.MouseMove += (s, e) =>
+            {
+                if (!dragging) return;
+                var pos = e.GetPosition(_mapCanvas);
+                _centerX -= (pos.X - dragStart.X) / _pixelsPerMeter;
+                _centerY -= (pos.Y - dragStart.Y) / _pixelsPerMeter;
+                dragStart = pos;
+                ApplyMapTransform();
+            };
+            _mapCanvas.MouseLeftButtonUp += (s, e) =>
+            {
+                dragging = false;
+                _mapCanvas.ReleaseMouseCapture();
+            };
 
             // UI refresh timer only (33 ms). Kinematics are driven by the
             // SimConnect VisualFrame event on the pump thread.
