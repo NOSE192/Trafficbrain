@@ -1019,7 +1019,7 @@ public class AircraftManager
         var targetLat = tLat + 60 / 111320.0 * Math.Cos(hdgRad);
         var targetLon = tLon + 60 / (111320.0 * Math.Cos(tLat * Math.PI / 180.0)) * Math.Sin(hdgRad);
         var dist = Distance(_currentLat, _currentLon, targetLat, targetLon);
-        if (dist < 25)
+        if (dist < 45)
         {
             _currentSpeedKts = 0;
             _currentHeading = NormalizeHeading(_currentHeading +
@@ -1029,7 +1029,15 @@ public class AircraftManager
             return;
         }
         var bearing = Bearing(_currentLat, _currentLon, targetLat, targetLon);
-        MoveToward(targetLat, targetLon, bearing, 8.0, dt, onGround: true);
+        if (Math.Abs(WrapAngle(bearing - _currentHeading)) > 60)
+        {
+            // Turn in place first instead of arcing away from the runway.
+            _currentSpeedKts = Approach(_currentSpeedKts, 0, 5.0 * dt);
+            _currentHeading = NormalizeHeading(_currentHeading +
+                Math.Clamp(WrapAngle(bearing - _currentHeading), -8 * dt, 8 * dt));
+            return;
+        }
+        MoveToward(targetLat, targetLon, bearing, dist < 150 ? 5.0 : 8.0, dt, onGround: true);
     }
 
     private void UpdateTakeoff(double dt)

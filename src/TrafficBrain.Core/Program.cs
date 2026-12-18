@@ -42,7 +42,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 18;
+    private const int TestNumber = 19;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -767,14 +767,16 @@ public class ProgramH4
             patternButton.Click += (s, e) =>
             {
                 if (_phaseRunning || _taxiGraph == null || _aircraftManager == null) return;
-                var route = FindTestTaxiRoute(_taxiGraph);
-                if (route == null || _runwayEnds.Count == 0)
+                if (_runwayEnds.Count == 0) return;
+                var rwySel = _runwayEnds[Math.Clamp(runwayCombo.SelectedIndex, 0, _runwayEnds.Count - 1)];
+                var route = FindTestTaxiRoute(_taxiGraph, rwySel.Lat, rwySel.Lon);
+                if (route == null)
                 {
                     statusText.Text += "\n\nNo route/runway for GATE→GATE.";
                     return;
                 }
                 var (path, startNode, endNode) = route.Value;
-                var rwy = _runwayEnds[Math.Clamp(runwayCombo.SelectedIndex, 0, _runwayEnds.Count - 1)];
+                var rwy = rwySel;
                 var heading = Bearing(path[0].Latitude, path[0].Longitude,
                                       path[Math.Min(2, path.Count - 1)].Latitude,
                                       path[Math.Min(2, path.Count - 1)].Longitude);
@@ -1089,7 +1091,7 @@ public class ProgramH4
     // ------------------------------------------------------------ taxi route
 
     private static (List<TaxiNode> Path, TaxiNode Start, TaxiNode End)? FindTestTaxiRoute(
-        PreparedTaxiGraph graph)
+        PreparedTaxiGraph graph, double? nearLat = null, double? nearLon = null)
     {
         var random = new Random();
         var starts = graph.Nodes
@@ -1099,6 +1101,16 @@ public class ProgramH4
         var holdShorts = graph.Nodes
             .Where(n => n.NodeType == "HSND")
             .ToList();
+        if (nearLat.HasValue && nearLon.HasValue)
+        {
+            // Holding point of the selected runway: nearest HSND nodes
+            // to its threshold, so line-up is a short straight entry.
+            holdShorts = holdShorts
+                .OrderBy(n => Math.Pow(n.Latitude - nearLat.Value, 2) +
+                              Math.Pow(n.Longitude - nearLon.Value, 2))
+                .Take(6)
+                .ToList();
+        }
 
         if (starts.Count == 0 || holdShorts.Count == 0)
         {
@@ -1169,6 +1181,28 @@ public class ProgramH4
         _worldLayer.Children.Clear();
         _mapLines.Clear();
 
+        // Runways: primary/secondary end pairs, 45 m wide with centreline.
+        for (var i = 0; i + 1 < _runwayEnds.Count; i += 2)
+        {
+            var (rx1, ry1) = ToWorldMeters(_runwayEnds[i].Lat, _runwayEnds[i].Lon);
+            var (rx2, ry2) = ToWorldMeters(_runwayEnds[i + 1].Lat, _runwayEnds[i + 1].Lon);
+            _worldLayer.Children.Add(new Line
+            {
+                X1 = rx1, Y1 = ry1, X2 = rx2, Y2 = ry2,
+                Stroke = new SolidColorBrush(Color.FromRgb(55, 55, 60)),
+                StrokeThickness = 45,
+                StrokeStartLineCap = PenLineCap.Square,
+                StrokeEndLineCap = PenLineCap.Square
+            });
+            _worldLayer.Children.Add(new Line
+            {
+                X1 = rx1, Y1 = ry1, X2 = rx2, Y2 = ry2,
+                Stroke = Brushes.White,
+                StrokeThickness = 1.5 / _pixelsPerMeter,
+                StrokeDashArray = new DoubleCollection { 8, 8 }
+            });
+        }
+
         if (_taxiEdges != null && _taxiNodes != null)
         {
             var stroke = new SolidColorBrush(Color.FromRgb(90, 90, 90));
@@ -1197,7 +1231,7 @@ public class ProgramH4
             foreach (var parking in _parkings)
             {
                 var (x, y) = ToWorldMeters(parking.Latitude, parking.Longitude);
-                var size = 5.0 / _pixelsPerMeter;
+                var size = 2.0 / _pixelsPerMeter;
                 var marker = new Ellipse
                 {
                     Width = size,
