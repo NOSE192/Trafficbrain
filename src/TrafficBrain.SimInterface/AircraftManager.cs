@@ -114,9 +114,16 @@ public class AircraftManager
         InitPosition = 13
     }
     
+    // One request ID per AI-object operation, like the fork's nextReq++:
+    // create, release and remove must not share an ID, or an
+    // AssignedObjectId reply to release/remove would be mistaken for a
+    // fresh spawn (state reset to Parked, takeover re-sent in a loop,
+    // or a removed object resurrected after Despawn).
     private enum DataRequest
     {
-        SetPosition = 100
+        CreateAircraft = 100,
+        ReleaseControl = 101,
+        RemoveObject = 102
     }
 
     // Phase A (ported from LiveTraffic sim.js takeOver): release the
@@ -300,7 +307,13 @@ public class AircraftManager
             _spawnOnGround = onGround;
             _currentLat = lat;
             _currentLon = lon;
-            _currentAlt = altitudeFt;
+            // Phase A writes PLANE ALTITUDE every frame in every state,
+            // Parked included, and that datum is the reference point
+            // above the pavement. A ground spawn must therefore start
+            // at ground + gear height: starting at ground altitude
+            // sank the aircraft 12 ft into the pavement while Parked
+            // and popped it back up when taxi/takeoff set the altitude.
+            _currentAlt = onGround ? GroundPlaneAltitudeFt : altitudeFt;
             _currentHeading = NormalizeHeading(heading);
             _currentPitch = 0;
             _currentBank = 0;
@@ -349,7 +362,7 @@ public class AircraftManager
                     Airspeed = (uint)Math.Clamp(speedKts, 0, 200)
                 };
 
-                sc.AICreateNonATCAircraft(title, "TBRN01", initPos, DataRequest.SetPosition);
+                sc.AICreateNonATCAircraft(title, "TBRN01", initPos, DataRequest.CreateAircraft);
                 _logger.LogInformation("Spawning {Title}: {Lat:F6}, {Lon:F6}, {Alt:F0} ft, hdg {Hdg:F0}, {Ground}, {Speed} kt",
                     title, lat, lon, altitudeFt, heading, onGround ? "on ground" : "airborne", speedKts);
             }
@@ -362,7 +375,7 @@ public class AircraftManager
 
     public void OnAircraftSpawned(uint objectId, uint requestId)
     {
-        if (requestId == (uint)DataRequest.SetPosition)
+        if (requestId == (uint)DataRequest.CreateAircraft)
         {
             lock (_sync)
             {
@@ -380,7 +393,7 @@ public class AircraftManager
             {
                 try
                 {
-                    sc.AIReleaseControl(objectId, DataRequest.SetPosition);
+                    sc.AIReleaseControl(objectId, DataRequest.ReleaseControl);
                     foreach (var ev in new[] { ClientEvent.FreezeLatLon, ClientEvent.FreezeAlt, ClientEvent.FreezeAtt })
                         sc.TransmitClientEvent(objectId, ev, 1, EventGroup.Highest,
                             SIMCONNECT_EVENT_FLAG.GROUPID_IS_PRIORITY);
@@ -1228,7 +1241,7 @@ public class AircraftManager
             {
                 try
                 {
-                    sc.AIRemoveObject(objectId, DataRequest.SetPosition);
+                    sc.AIRemoveObject(objectId, DataRequest.RemoveObject);
                     _logger.LogInformation("Aircraft despawned");
                 }
                 catch (Exception ex)

@@ -10,7 +10,7 @@
     }
   },
   "static": {
-    "destination": "Lemd"
+    "enabled": false
   },
   "modelPriority": [
     "fsltl",
