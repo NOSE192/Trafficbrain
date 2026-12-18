@@ -42,7 +42,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 17;
+    private const int TestNumber = 18;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -1056,7 +1056,7 @@ public class ProgramH4
                             CompletePhase("TAKEOFF Phase complete!", despawn: true);
                         break;
 
-                    case Phase.Landing when state == AircraftState.Complete:
+                    case Phase.Landing when state == AircraftManager.AircraftState.Complete:
                         CompletePhase("LANDING Phase complete!", despawn: true);
                         break;
 
