@@ -42,7 +42,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 12;
+    private const int TestNumber = 13;
 
     private static SimConnectClient? _simConnect;
     private static AircraftManager? _aircraftManager;
@@ -184,7 +184,10 @@ public class ProgramH4
             // text/marker and checks phase completion.
             _simConnect.VisualFrame += simTime =>
             {
-                if (_phaseRunning && !_paused)
+                // Always run kinematics (parked/static included) so
+                // flap surfaces ramp and position holds; only Pause
+                // stops it.
+                if (!_paused)
                     _aircraftManager?.UpdateKinematics(simTime);
                 else
                     // Bridge mode: keep the JSON snapshot fresh while
