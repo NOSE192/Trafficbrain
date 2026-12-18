@@ -34,6 +34,7 @@ public class AircraftManager
     private double _lastVelocityWrittenKts = -1;
     private DateTime _lastVelocityWriteUtc = DateTime.MinValue;
     private double _liftoffAltFt = 0;
+    private DateTime _lastTakeoffLogUtc = DateTime.MinValue;
     private double _yawRateDegSec = 0;
     private double? _lastSimulationTimeSeconds;
     private bool _spawnOnGround = true;
@@ -781,6 +782,15 @@ public class AircraftManager
             _verticalSpeedFpm = 0;
         }
 
+        if ((DateTime.UtcNow - _lastTakeoffLogUtc).TotalSeconds >= 0.5)
+        {
+            _lastTakeoffLogUtc = DateTime.UtcNow;
+            _logger.LogInformation(
+                "🛫 {Speed:F0} kt pitch {Pitch:F1} alt {Alt:F1} ft (ground {Ground:F1} gear {Gear:F2}) liftoff {Liftoff}",
+                _currentSpeedKts, _currentPitch, _currentAlt,
+                _groundAltitudeFt, _gearHeightFt, _liftoffSent);
+        }
+
         var timeInState = (DateTime.UtcNow - _stateEntryTime).TotalSeconds;
         if (_currentAlt > _groundAltitudeFt + 200 || timeInState > 50)
         {
@@ -1244,6 +1254,10 @@ public class AircraftManager
         // a big change, zero on the ground. Writing it every frame can
         // wake the sim physics between position writes and snap the
         // frozen object back to the ground after liftoff.
+        // Test 7 isolation: no velocity writes at all. The ~1 s
+        // teleport pattern matched the velocity-write cadence.
+        if (false)
+        {
         var onGround = IsOnGroundState();
         var velKts = onGround ? 0.0 : _currentSpeedKts;
         var now = DateTime.UtcNow;
@@ -1262,6 +1276,7 @@ public class AircraftManager
             };
             sc.SetDataOnSimObject(DataDefinition.AircraftVelocity, objectId,
                                   SIMCONNECT_DATA_SET_FLAG.DEFAULT, velData);
+        }
         }
     }
 
