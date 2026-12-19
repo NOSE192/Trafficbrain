@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 53;
+    private const int TestNumber = 54;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -847,6 +847,7 @@ public class ProgramH4
                     var crossings = CountRunwayCrossings(
                         candidateRoute.Value.Path);
                     var jointScore = crossings * 4000.0 +
+                        RouteTurnPenaltyMeters(candidateRoute.Value.Path) +
                         PathLengthMeters(candidateRoute.Value.Path) +
                         Math.Max(0.0, -head) * 150.0 + cross * 20.0;
                     Log.Information(
@@ -1493,6 +1494,30 @@ public class ProgramH4
     // crosses. Taxiway edges that cross a runway exist in the
     // graph (real crossing taxiways), so edge type alone does not
     // catch them; segment intersection does.
+    // Sharp turns in a route, in equivalent metres: a route that
+    // loops around an apron or U-turns onto the runway is not a
+    // coherent clearance even if it is short.
+    private static double RouteTurnPenaltyMeters(List<TaxiNode> path)
+    {
+        var penalty = 0.0;
+        for (var i = 1; i + 1 < path.Count; i++)
+        {
+            var inBearing = Math.Atan2(
+                path[i].Longitude - path[i - 1].Longitude,
+                path[i].Latitude - path[i - 1].Latitude);
+            var outBearing = Math.Atan2(
+                path[i + 1].Longitude - path[i].Longitude,
+                path[i + 1].Latitude - path[i].Latitude);
+            var turn = Math.Abs(
+                (outBearing - inBearing) * 180.0 / Math.PI);
+            if (turn > 180) turn = 360 - turn;
+            if (turn > 120) penalty += 250.0;
+            else if (turn > 75) penalty += 80.0;
+            else if (turn > 45) penalty += 25.0;
+        }
+        return penalty;
+    }
+
     private static int CountRunwayCrossings(List<TaxiNode> path)
     {
         var crossings = 0;
