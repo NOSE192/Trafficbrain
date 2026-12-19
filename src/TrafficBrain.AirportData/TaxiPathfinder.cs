@@ -228,11 +228,11 @@ public sealed class PreparedTaxiGraph
             // unnamed apron/path segments so the route follows the
             // streets it should instead of cutting across aprons.
             var name = string.IsNullOrWhiteSpace(edge.Name) ? null : edge.Name.Trim();
-            if (name == null) cost *= 2.5;
+            if (name == null) cost *= 1.35;
             if (isRunway) cost *= 3.0; // runway only for entry/exit segment
             if (edge.PathType != null &&
                 edge.PathType.Contains("PATH", StringComparison.OrdinalIgnoreCase))
-                cost *= 1.5;
+                cost *= 1.2;
 
             AddArc(from, to, cost, name, edge.Width);
             if (!respectEdgeDirection)
@@ -438,7 +438,29 @@ public sealed class PreparedTaxiGraph
                 // (apron connectors), not a narrow taxiway.
                 if (minimumTaxiwayWidthMeters > 0 && width > 0 &&
                     width < minimumTaxiwayWidthMeters)
-                    step *= 8.0;
+                    step *= 3.5;
+
+                // Sharp-turn penalty from the incoming direction:
+                // routes should flow along taxiways, not take odd
+                // bifurcations or near-U-turns to save a few metres.
+                if (cameFrom.TryGetValue(current, out var previousState))
+                {
+                    var prev = _nodes[previousState.Item1];
+                    var here = _nodes[current.Node];
+                    var nextNode = _nodes[neighbor];
+                    var inBearing = Math.Atan2(
+                        here.Longitude - prev.Longitude,
+                        here.Latitude - prev.Latitude);
+                    var outBearing = Math.Atan2(
+                        nextNode.Longitude - here.Longitude,
+                        nextNode.Latitude - here.Latitude);
+                    var turnDeg = Math.Abs(
+                        (outBearing - inBearing) * 180.0 / Math.PI);
+                    if (turnDeg > 180) turnDeg = 360 - turnDeg;
+                    if (turnDeg > 120) step += 180.0;
+                    else if (turnDeg > 75) step += 60.0;
+                    else if (turnDeg > 45) step += 20.0;
+                }
 
                 var tentative = gScore[current] + step;
                 if (!gScore.TryGetValue(next, out var known) || tentative < known)

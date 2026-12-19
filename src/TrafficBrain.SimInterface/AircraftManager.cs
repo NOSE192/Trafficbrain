@@ -63,6 +63,19 @@ public class AircraftManager
     /// the origin taxi-out path on the wrong airport.
     public List<TaxiNode>? ArrivalTaxiPath { get; set; }
 
+    /// Dynamic arrival routing supplied by the caller (it owns the
+    /// airport graphs): given the rollout position/heading, return a
+    /// runway-exit path to a holding/await point; then, once stopped
+    /// there, return a taxi-in path to a suitable free stand plus its
+    /// name. Null keeps the legacy reverse-path behaviour.
+    public Func<double, double, double, List<TaxiNode>?>? RunwayExitProvider
+    { get; set; }
+    public Func<double, double,
+        (List<TaxiNode> Path, string StandName)?>? StandRouteProvider
+    { get; set; }
+    private DateTime _awaitingStandSince;
+    private bool _exitRouteRequested;
+
     public void SetFlightPlan(FlightPlan? plan)
     {
         lock (_sync)
@@ -180,6 +193,9 @@ public class AircraftManager
             Math.Max(0, WindSpeedKt * Math.Cos(
                 (WindDirectionDeg - _runwayHeading) * Math.PI / 180.0)) / 3.0, 0, 15);
     private double _yawRateDegSec = 0;
+    private double _steeringInputDeg = 0;   // nose-wheel / rudder demand
+    private double _pitchRateApprox = 0;
+    private double _previousPitch = 0;
     private double? _lastSimulationTimeSeconds;
     private bool _spawnOnGround = true;
     private (double Lat, double Lon, double Heading, double AltFt, bool OnGround, int SpeedKts)? _lastSpawn;
@@ -272,7 +288,8 @@ public class AircraftManager
         AirPosition = 12,
         InitPosition = 13,
         FlapSurfaces = 14,
-        ThrottleLevers = 15
+        ThrottleLevers = 15,
+        ControlSurfaces = 16
     }
     
     // One request ID per AI-object operation, like the fork's nextReq++:
@@ -359,6 +376,20 @@ public class AircraftManager
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
+    // AI-aircraft control surface deflections (radians, settable):
+    // AILERON LEFT/RIGHT DEFLECTION, ELEVATOR DEFLECTION and RUDDER
+    // DEFLECTION are the AI variants; the POSITION vars are user-only.
+    // GEAR CENTER STEER ANGLE animates the nose wheel.
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
+    private struct ControlSurfacesData
+    {
+        public double AileronLeft;
+        public double AileronRight;
+        public double Elevator;
+        public double Rudder;
+        public double NoseWheelSteer;
+    }
+
     private struct ThrottleLeversData
     {
         public double Lever1; // percent, negative = reverse
@@ -390,6 +421,8 @@ public class AircraftManager
         FinalApproach,
         Landing,
         Rollout,
+        RunwayExit,
+        AwaitingStand,
         TaxiIn,
         GoAround,
         LineUp,
@@ -563,6 +596,13 @@ public class AircraftManager
             sc.AddToDataDefinition(DataDefinition.ThrottleLevers, "GENERAL ENG THROTTLE LEVER POSITION:1", "percent", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
             sc.AddToDataDefinition(DataDefinition.ThrottleLevers, "GENERAL ENG THROTTLE LEVER POSITION:2", "percent", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
             sc.RegisterDataDefineStruct<ThrottleLeversData>(DataDefinition.ThrottleLevers);
+
+            sc.AddToDataDefinition(DataDefinition.ControlSurfaces, "AILERON LEFT DEFLECTION", "radians", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+            sc.AddToDataDefinition(DataDefinition.ControlSurfaces, "AILERON RIGHT DEFLECTION", "radians", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+            sc.AddToDataDefinition(DataDefinition.ControlSurfaces, "ELEVATOR DEFLECTION", "radians", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+            sc.AddToDataDefinition(DataDefinition.ControlSurfaces, "RUDDER DEFLECTION", "radians", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+            sc.AddToDataDefinition(DataDefinition.ControlSurfaces, "GEAR CENTER STEER ANGLE", "radians", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+            sc.RegisterDataDefineStruct<ControlSurfacesData>(DataDefinition.ControlSurfaces);
 
             // INITPOSITION is how an AI object is switched between ground
             // and airborne: PLANE ALTITUDE writes do not break the ground
@@ -952,6 +992,12 @@ public class AircraftManager
                 case AircraftState.TaxiIn:
                     UpdateTaxiIn(dt);
                     break;
+                case AircraftState.RunwayExit:
+                    UpdateRunwayExit(dt);
+                    break;
+                case AircraftState.AwaitingStand:
+                    UpdateAwaitingStand(dt);
+                    break;
                 case AircraftState.Takeoff:
                 case AircraftState.TakingOff:
                     UpdateTakeoff(dt);
@@ -1016,6 +1062,7 @@ public class AircraftManager
         {
             AircraftState.Parked => 1 | 2 | 32,
             AircraftState.TaxiOut or AircraftState.TaxiIn or
+            AircraftState.RunwayExit or AircraftState.AwaitingStand or
             AircraftState.HoldingShort or AircraftState.LineUp => 1 | 2 | 16 | 32,
             AircraftState.TakingOff or AircraftState.Takeoff => 1 | 2 | 4 | 8 | 32,
             AircraftState.Climb or AircraftState.Cruise or
@@ -1536,6 +1583,10 @@ public class AircraftManager
         var heightAglFt = _currentAlt - GroundPlaneAltitudeFt;
 
         _currentSpeedKts = Approach(_currentSpeedKts, ApproachSpeedWithWind(), 4.0 * dt);
+        // Wings-level stabilization: the bank from the base turn must
+        // be actively flown out on final, not carried to touchdown.
+        _currentBank = Approach(_currentBank, 0, 6.0 * dt);
+        _yawRateDegSec = Approach(_yawRateDegSec, 0, 3.0 * dt);
         SteerToRunwayCentreline(dt, maxYawRate: 3.0);
         MoveAlongHeading(dt, applyWind: true);
 
@@ -1607,9 +1658,13 @@ public class AircraftManager
         // definition writes take over and the sim settles it.
         var heightAglFt = Math.Max(0.0, _currentAlt - GroundPlaneAltitudeFt);
 
+        // Flare wings-level: de-crab with rudder, wings stay flat.
+        _currentBank = Approach(_currentBank, 0, 8.0 * dt);
+        _yawRateDegSec = Approach(_yawRateDegSec, 0, 4.0 * dt);
         SteerToRunwayCentreline(dt, maxYawRate: 2.0);
         MoveAlongHeading(dt, applyWind: true);
-        _currentSpeedKts = Approach(_currentSpeedKts, 130.0, 2.0 * dt);
+        _currentSpeedKts = Approach(_currentSpeedKts,
+            Profile.ApproachSpeedKts - 8.0, 2.0 * dt);
 
         var targetPitch = Math.Clamp(5.0 - heightAglFt * 0.05, 2.5, 5.0);
         _currentPitch = Approach(_currentPitch, targetPitch, 1.5 * dt);
@@ -1627,8 +1682,11 @@ public class AircraftManager
             _rolloutSystemsSent = false;
             SetSpoilers(2);
             if (!_reverseOn) ToggleReverseThrust();
-            _logger.LogInformation("🛬 Touchdown {Dist:F0} m past threshold at {Speed:F0} kt",
-                                   AlongTrackFromThreshold(), _currentSpeedKts);
+            _exitRouteRequested = false;
+            _logger.LogInformation(
+                "🛬 Touchdown {Dist:F0} m past threshold at {Speed:F0} kt, " +
+                "bank {Bank:F1}°", AlongTrackFromThreshold(),
+                _currentSpeedKts, _currentBank + _windBankDeg);
         }
     }
 
@@ -1718,8 +1776,33 @@ public class AircraftManager
 
     private void UpdateRollout(double dt)
     {
+        _currentBank = Approach(_currentBank, 0, 8.0 * dt);
         // Decelerate to taxi speed
         var timeInState = (DateTime.UtcNow - _stateEntryTime).TotalSeconds;
+
+        // Vacate the runway as soon as speed allows: ask the caller
+        // for an exit path to a holding/await point ahead, instead
+        // of stopping on the runway and leaving wherever.
+        if (!_exitRouteRequested && _currentSpeedKts <= 55.0 &&
+            RunwayExitProvider != null)
+        {
+            _exitRouteRequested = true;
+            var exitPath = RunwayExitProvider(
+                _currentLat, _currentLon, _runwayHeading);
+            if (exitPath is { Count: >= 2 })
+            {
+                _taxiPath = exitPath;
+                _currentWaypointIndex = 0;
+                _state = AircraftState.RunwayExit;
+                _stateEntryTime = DateTime.UtcNow;
+                _logger.LogInformation(
+                    "▶ State: RunwayExit ({Count} nodes to await point)",
+                    exitPath.Count);
+                return;
+            }
+            _logger.LogWarning(
+                "No runway exit route found; continuing rollout");
+        }
         
         if (_currentSpeedKts < 60 && !_rolloutSystemsSent)
         {
@@ -1778,6 +1861,72 @@ public class AircraftManager
         _currentLon += dLon;
     }
     
+    private void UpdateRunwayExit(double dt)
+    {
+        _currentBank = Approach(_currentBank, 0, 8.0 * dt);
+        if (!_rolloutSystemsSent && _currentSpeedKts < 60)
+        {
+            _rolloutSystemsSent = true;
+            SetSpoilers(0);
+            if (_reverseOn) ToggleReverseThrust();
+            SetFlaps(0);
+        }
+        if (_taxiPath == null || _currentWaypointIndex >= _taxiPath.Count)
+        {
+            _state = AircraftState.AwaitingStand;
+            _stateEntryTime = DateTime.UtcNow;
+            _awaitingStandSince = DateTime.UtcNow;
+            _logger.LogInformation(
+                "⏸ Holding at await point, requesting stand assignment");
+            return;
+        }
+        var waypoint = _taxiPath[_currentWaypointIndex];
+        var dist = Distance(_currentLat, _currentLon,
+                            waypoint.Latitude, waypoint.Longitude);
+        if (dist < WAYPOINT_REACHED_METERS)
+        {
+            _currentWaypointIndex++;
+            if (_currentWaypointIndex >= _taxiPath.Count) return;
+            waypoint = _taxiPath[_currentWaypointIndex];
+        }
+        var bearing = Bearing(_currentLat, _currentLon,
+                              waypoint.Latitude, waypoint.Longitude);
+        // Exit at speed, slowing to taxi speed for the turn off.
+        var targetSpeed = Math.Min(
+            Math.Max(TaxiSpeedForTurn(bearing), 12.0), 35.0);
+        MoveToward(waypoint.Latitude, waypoint.Longitude, bearing,
+                   targetSpeed, dt, onGround: true);
+    }
+
+    private void UpdateAwaitingStand(double dt)
+    {
+        // Stopped clear of the runway at the await point until a
+        // suitable free stand is assigned, like a real arrival
+        // waiting for its gate. Retry while none is free.
+        _currentSpeedKts = Approach(_currentSpeedKts, 0, 5.0 * dt);
+        _currentBank = 0;
+        var waited = (DateTime.UtcNow - _awaitingStandSince).TotalSeconds;
+        if (waited < 3.0) return;
+        var assignment = StandRouteProvider?.Invoke(_currentLat, _currentLon);
+        if (assignment is { } route && route.Path.Count >= 2)
+        {
+            _taxiPath = route.Path;
+            _currentWaypointIndex = 0;
+            OriginStand = route.StandName;
+            _state = AircraftState.TaxiIn;
+            _stateEntryTime = DateTime.UtcNow;
+            _logger.LogInformation(
+                "🅿 Stand assigned: {Stand} ({Count} taxi nodes)",
+                route.StandName, route.Path.Count);
+        }
+        else
+        {
+            _awaitingStandSince = DateTime.UtcNow;
+            _logger.LogWarning(
+                "⏸ No suitable free stand yet; holding at await point");
+        }
+    }
+
     private void UpdateTaxiIn(double dt)
     {
         if (_taxiPath == null || _currentWaypointIndex >= _taxiPath.Count)
@@ -1835,6 +1984,7 @@ public class AircraftManager
         _currentSpeedKts = Approach(_currentSpeedKts, speedKts,
                                     (_currentSpeedKts < speedKts ? 2.0 : 3.5) * dt);
         var headingError = WrapAngle(desiredHeading - _currentHeading);
+        _steeringInputDeg = Math.Clamp(headingError * 1.6, -65, 65);
         var speedMs = _currentSpeedKts * 0.514444;
         var maxYawRate = onGround
             ? Math.Clamp(Math.Max(speedMs, 1.0) / 25.0 * 180.0 / Math.PI, 2.5, 8.0)
@@ -1888,6 +2038,7 @@ public class AircraftManager
 
     private bool IsOnGroundState() =>
         (_state is AircraftState.Parked or AircraftState.TaxiOut or AircraftState.TaxiIn
+            or AircraftState.RunwayExit or AircraftState.AwaitingStand
             or AircraftState.HoldingShort or AircraftState.Rollout or AircraftState.Complete) ||
         ((_state == AircraftState.TakingOff || _state == AircraftState.Takeoff) &&
             !_liftoffSent) ||
@@ -1912,7 +2063,8 @@ public class AircraftManager
             Phase: _state switch
             {
                 AircraftState.Parked => "parked",
-                AircraftState.TaxiOut or AircraftState.TaxiIn => "taxi",
+                AircraftState.TaxiOut or AircraftState.TaxiIn or
+            AircraftState.RunwayExit or AircraftState.AwaitingStand => "taxi",
                 AircraftState.HoldingShort => "holding_short",
                 AircraftState.Takeoff or AircraftState.TakingOff => "takeoff",
                 AircraftState.Climb => "climb",
@@ -1972,9 +2124,11 @@ public class AircraftManager
         _crabDeg = Approach(_crabDeg, crabTarget, 1.5 * _lastDt);
         // No visual bank on the ground: aileron into wind is a control
         // surface, not a wing dip. Parked/taxi/static stay level.
+        var heightAgl = Math.Max(0.0, _currentAlt - GroundPlaneAltitudeFt);
         var bankTarget = airborne
             ? Math.Clamp(-CrosswindKt * 0.06 +
                 _gustState * WindGustKt * 0.25 * Profile.GustResponseFactor, -6, 6)
+              * Math.Clamp(heightAgl / 200.0, 0.15, 1.0)
             : 0.0;
         _windBankDeg = Approach(_windBankDeg, bankTarget, 3.0 * _lastDt);
         _windPitchDeg = Approach(_windPitchDeg,
@@ -2023,6 +2177,35 @@ public class AircraftManager
                 TrailingRight = _flapCurrent,
                 LeadingLeft = Math.Min(1, _flapCurrent * 1.5),
                 LeadingRight = Math.Min(1, _flapCurrent * 1.5)
+            });
+
+        // Control surfaces follow the movement: ailerons against
+        // bank/yaw, elevator with pitch rate, rudder with steering
+        // and de-crab, nose wheel with ground steering demand.
+        _pitchRateApprox = Approach(_pitchRateApprox,
+            (_currentPitch - _previousPitch) / Math.Max(0.004, _lastDt),
+            0.5);
+        _previousPitch = _currentPitch;
+        var aileronDeg = Math.Clamp(
+            -_currentBank * 1.2 + _yawRateDegSec * 4.0, -25, 25);
+        var elevatorDeg = Math.Clamp(_pitchRateApprox * 6.0, -20, 25);
+        var rudderDeg = airborne
+            ? Math.Clamp(_yawRateDegSec * 5.0 - _crabDeg * 1.5, -25, 25)
+            : Math.Clamp(_steeringInputDeg * 0.45, -25, 25);
+        var noseWheelDeg = airborne
+            ? 0.0
+            : Math.Clamp(_steeringInputDeg *
+                Math.Clamp(30.0 / Math.Max(10.0, _currentSpeedKts), 0.15, 1.0),
+                -65, 65);
+        const double degToRad = Math.PI / 180.0;
+        sc.SetDataOnSimObject(DataDefinition.ControlSurfaces, objectId,
+            SIMCONNECT_DATA_SET_FLAG.DEFAULT, new ControlSurfacesData
+            {
+                AileronLeft = aileronDeg * degToRad,
+                AileronRight = -aileronDeg * degToRad,
+                Elevator = elevatorDeg * degToRad,
+                Rudder = rudderDeg * degToRad,
+                NoseWheelSteer = noseWheelDeg * degToRad
             });
 
         // Test 7 isolation: no velocity writes at all. The ~1 s
