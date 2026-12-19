@@ -74,6 +74,7 @@ public class AircraftManager
         (List<TaxiNode> Path, string StandName)?>? StandRouteProvider
     { get; set; }
     private DateTime _awaitingStandSince;
+    private (List<TaxiNode> Path, string StandName)? _precomputedStand;
     private bool _exitRouteRequested;
     private DateTime _exitRouteRetryAt = DateTime.MinValue;
 
@@ -1804,6 +1805,12 @@ public class AircraftManager
             {
                 _taxiPath = exitPath;
                 _currentWaypointIndex = 0;
+                // Think while vacating: assign the stand now, from
+                // the await point at the end of the exit route, so
+                // the grey arrival route exists before touchdown
+                // rollout even finishes.
+                _precomputedStand = StandRouteProvider?.Invoke(
+                    exitPath[^1].Latitude, exitPath[^1].Longitude);
                 _state = AircraftState.RunwayExit;
                 _stateEntryTime = DateTime.UtcNow;
                 _logger.LogInformation(
@@ -1945,8 +1952,10 @@ public class AircraftManager
         _currentSpeedKts = Approach(_currentSpeedKts, 0, 5.0 * dt);
         _currentBank = 0;
         var waited = (DateTime.UtcNow - _awaitingStandSince).TotalSeconds;
-        if (waited < 3.0) return;
-        var assignment = StandRouteProvider?.Invoke(_currentLat, _currentLon);
+        if (waited < 1.0) return;
+        var assignment = _precomputedStand ??
+            StandRouteProvider?.Invoke(_currentLat, _currentLon);
+        _precomputedStand = null;
         if (assignment is { } route && route.Path.Count >= 2)
         {
             _taxiPath = route.Path;
