@@ -62,6 +62,10 @@ public class SimConnectClient : IDisposable
         public double Latitude;
         public double Longitude;
         public int RunwayCount;
+        public int TaxiPointCount;
+        public int TaxiParkingCount;
+        public int TaxiPathCount;
+        public int TaxiNameCount;
     }
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
@@ -74,6 +78,47 @@ public class SimConnectClient : IDisposable
         public int PrimaryDesignator;
         public int SecondaryNumber;
         public int SecondaryDesignator;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct FacilityTaxiPointData
+    {
+        public int Type;
+        public int Orientation;
+        public float BiasX;
+        public float BiasZ;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct FacilityTaxiPathData
+    {
+        public int Type;
+        public float Width;
+        public int RunwayNumber;
+        public int RunwayDesignator;
+        public int Start;
+        public int End;
+        public uint NameIndex;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct FacilityTaxiParkingData
+    {
+        public int Type;
+        public int Name;
+        public int Suffix;
+        public uint Number;
+        public float Heading;
+        public float Radius;
+        public float BiasX;
+        public float BiasZ;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
+    private struct FacilityTaxiNameData
+    {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string Name;
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
@@ -116,6 +161,32 @@ public class SimConnectClient : IDisposable
     // on sim time, not jittery wall-clock dt.
     public event Action<double>? VisualFrame;
     public event EventHandler<ObjectInfoEventArgs>? ObjectInfoReceived;
+
+    /// Complete ground layout of an airport as MSFS itself reports it
+    /// (Facility Data): taxi points, paths, parkings and taxiway
+    /// names. This is the routable graph the sim uses, add-on
+    /// scenery included; no external database involved.
+    public sealed record FacilityTaxiPoint(
+        int Index, int Type, double Latitude, double Longitude);
+    public sealed record FacilityTaxiPath(
+        int Type, double WidthMeters, int Start, int End,
+        int NameIndex, int RunwayNumber, int RunwayDesignator);
+    public sealed record FacilityParking(
+        int Index, int Type, int Name, int Suffix, int Number,
+        double Heading, double RadiusMeters,
+        double Latitude, double Longitude);
+    public sealed record FacilityAirportLayout(
+        string Name, double Latitude, double Longitude,
+        List<FacilityTaxiPoint> Points, List<FacilityTaxiPath> Paths,
+        List<FacilityParking> Parkings, List<string> TaxiNames);
+    public event Action<FacilityAirportLayout>? FacilityLayoutReceived;
+
+    private string _facilityName = "";
+    private double _facilityLat, _facilityLon;
+    private readonly List<FacilityTaxiPoint> _facilityPoints = new();
+    private readonly List<FacilityTaxiPath> _facilityPaths = new();
+    private readonly List<FacilityParking> _facilityParkings = new();
+    private readonly List<string> _facilityNames = new();
 
     /// <summary>Ask the sim for an object's resting height data (1 Hz).</summary>
     public void RequestObjectInfo(uint objectId)
@@ -339,11 +410,22 @@ public class SimConnectClient : IDisposable
         foreach (var field in new[]
                  {
                      "OPEN AIRPORT", "NAME64", "LATITUDE", "LONGITUDE",
-                     "N_RUNWAYS",
+                     "N_RUNWAYS", "N_TAXI_POINTS", "N_TAXI_PARKINGS",
+                     "N_TAXI_PATHS", "N_TAXI_NAMES",
                      "OPEN RUNWAY", "HEADING", "LENGTH", "WIDTH",
                      "PRIMARY_NUMBER", "PRIMARY_DESIGNATOR",
                      "SECONDARY_NUMBER", "SECONDARY_DESIGNATOR",
-                     "CLOSE RUNWAY", "CLOSE AIRPORT"
+                     "CLOSE RUNWAY",
+                     "OPEN TAXI_POINT", "TYPE", "ORIENTATION",
+                     "BIAS_X", "BIAS_Z", "CLOSE TAXI_POINT",
+                     "OPEN TAXI_PATH", "TYPE", "WIDTH", "RUNWAY_NUMBER",
+                     "RUNWAY_DESIGNATOR", "START", "END", "NAME_INDEX",
+                     "CLOSE TAXI_PATH",
+                     "OPEN TAXI_PARKING", "TYPE", "NAME", "SUFFIX",
+                     "NUMBER", "HEADING", "RADIUS", "BIAS_X", "BIAS_Z",
+                     "CLOSE TAXI_PARKING",
+                     "OPEN TAXI_NAME", "NAME", "CLOSE TAXI_NAME",
+                     "CLOSE AIRPORT"
                  })
             _simConnect.AddToFacilityDefinition(
                 DataDefinition.FacilityAirport, field);
@@ -351,6 +433,14 @@ public class SimConnectClient : IDisposable
             SIMCONNECT_FACILITY_DATA_TYPE.AIRPORT);
         _simConnect.RegisterFacilityDataDefineStruct<FacilityRunwayData>(
             SIMCONNECT_FACILITY_DATA_TYPE.RUNWAY);
+        _simConnect.RegisterFacilityDataDefineStruct<FacilityTaxiPointData>(
+            SIMCONNECT_FACILITY_DATA_TYPE.TAXI_POINT);
+        _simConnect.RegisterFacilityDataDefineStruct<FacilityTaxiPathData>(
+            SIMCONNECT_FACILITY_DATA_TYPE.TAXI_PATH);
+        _simConnect.RegisterFacilityDataDefineStruct<FacilityTaxiParkingData>(
+            SIMCONNECT_FACILITY_DATA_TYPE.TAXI_PARKING);
+        _simConnect.RegisterFacilityDataDefineStruct<FacilityTaxiNameData>(
+            SIMCONNECT_FACILITY_DATA_TYPE.TAXI_NAME);
 
         _logger.LogInformation("Data definitions registered + user position and visual-frame tick requested");
     }
@@ -400,11 +490,48 @@ public class SimConnectClient : IDisposable
             {
                 case SIMCONNECT_FACILITY_DATA_TYPE.AIRPORT:
                     var airport = (FacilityAirportData)data.Data[0];
+                    _facilityName = airport.Name;
+                    _facilityLat = airport.Latitude;
+                    _facilityLon = airport.Longitude;
+                    _facilityPoints.Clear();
+                    _facilityPaths.Clear();
+                    _facilityParkings.Clear();
+                    _facilityNames.Clear();
                     _logger.LogInformation(
                         "🏢 Facility API airport: {Name} " +
-                        "({Lat:F4}, {Lon:F4}), {Runways} runways",
+                        "({Lat:F4}, {Lon:F4}), {Runways} runways, " +
+                        "{Points} taxi points, {Paths} paths, " +
+                        "{Parkings} parkings, {Names} taxi names",
                         airport.Name, airport.Latitude,
-                        airport.Longitude, airport.RunwayCount);
+                        airport.Longitude, airport.RunwayCount,
+                        airport.TaxiPointCount, airport.TaxiPathCount,
+                        airport.TaxiParkingCount, airport.TaxiNameCount);
+                    break;
+                case SIMCONNECT_FACILITY_DATA_TYPE.TAXI_POINT:
+                    var point = (FacilityTaxiPointData)data.Data[0];
+                    var (pLat, pLon) = BiasToLatLon(point.BiasX, point.BiasZ);
+                    _facilityPoints.Add(new FacilityTaxiPoint(
+                        _facilityPoints.Count, point.Type, pLat, pLon));
+                    break;
+                case SIMCONNECT_FACILITY_DATA_TYPE.TAXI_PATH:
+                    var path = (FacilityTaxiPathData)data.Data[0];
+                    _facilityPaths.Add(new FacilityTaxiPath(
+                        path.Type, path.Width, path.Start, path.End,
+                        (int)path.NameIndex, path.RunwayNumber,
+                        path.RunwayDesignator));
+                    break;
+                case SIMCONNECT_FACILITY_DATA_TYPE.TAXI_PARKING:
+                    var parking = (FacilityTaxiParkingData)data.Data[0];
+                    var (kLat, kLon) = BiasToLatLon(
+                        parking.BiasX, parking.BiasZ);
+                    _facilityParkings.Add(new FacilityParking(
+                        _facilityParkings.Count, parking.Type,
+                        parking.Name, parking.Suffix, (int)parking.Number,
+                        parking.Heading, parking.Radius, kLat, kLon));
+                    break;
+                case SIMCONNECT_FACILITY_DATA_TYPE.TAXI_NAME:
+                    var taxiName = (FacilityTaxiNameData)data.Data[0];
+                    _facilityNames.Add(taxiName.Name ?? "");
                     break;
                 case SIMCONNECT_FACILITY_DATA_TYPE.RUNWAY:
                     var runway = (FacilityRunwayData)data.Data[0];
@@ -429,7 +556,28 @@ public class SimConnectClient : IDisposable
     private void OnRecvFacilityDataEnd(
         SimConnect sender, SIMCONNECT_RECV_FACILITY_DATA_END data)
     {
-        _logger.LogInformation("🏢 Facility API: airport data complete");
+        _logger.LogInformation(
+            "🏢 Facility API: layout complete, {Points} points, " +
+            "{Paths} paths, {Parkings} parkings, {Names} names",
+            _facilityPoints.Count, _facilityPaths.Count,
+            _facilityParkings.Count, _facilityNames.Count);
+        if (_facilityPoints.Count > 0 && _facilityPaths.Count > 0)
+            FacilityLayoutReceived?.Invoke(new FacilityAirportLayout(
+                _facilityName, _facilityLat, _facilityLon,
+                new List<FacilityTaxiPoint>(_facilityPoints),
+                new List<FacilityTaxiPath>(_facilityPaths),
+                new List<FacilityParking>(_facilityParkings),
+                new List<string>(_facilityNames)));
+    }
+
+    // Bias offsets from the airport reference point: X east,
+    // Z south (sim model axes), in metres.
+    private (double Lat, double Lon) BiasToLatLon(float biasX, float biasZ)
+    {
+        var lat = _facilityLat - biasZ / 111320.0;
+        var lon = _facilityLon + biasX /
+            (111320.0 * Math.Cos(_facilityLat * Math.PI / 180.0));
+        return (lat, lon);
     }
 
     private static string RunwayEndName(int number, int designator) =>

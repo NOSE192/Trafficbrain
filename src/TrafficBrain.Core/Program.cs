@@ -42,7 +42,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 34;
+    private const int TestNumber = 35;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -679,10 +679,22 @@ public class ProgramH4
                 });
             }
 
+            // Ground layout straight from MSFS (Facility Data):
+            // replaces the Little Navmap taxi graph with the sim's
+            // own taxi points/paths/parkings/names, the graph real
+            // taxi routing runs on, add-on scenery included.
+            _simConnect.FacilityLayoutReceived += layout =>
+            {
+                try { ApplyFacilityLayout(layout); }
+                catch (Exception ex)
+                {
+                    Log.Error(ex, "Failed to apply facility layout");
+                }
+            };
+
             _simConnect.Connected += (s, e) =>
             {
-                // Facility Data probe: airport/runways straight from
-                // MSFS, logged for comparison with the local DB.
+                // Facility Data: airport layout straight from MSFS.
                 _simConnect.RequestAirportFacilityData(
                     _airport?.Ident ?? "LEBL");
                 try { OnConnected(); }
@@ -1239,6 +1251,116 @@ public class ProgramH4
     }
 
     // ------------------------------------------------------------ taxi route
+
+    private static void ApplyFacilityLayout(
+        SimConnectClient.FacilityAirportLayout layout)
+    {
+        var nodes = new Dictionary<string, TaxiNode>();
+        foreach (var point in layout.Points)
+        {
+            var id = $"FP{point.Index}";
+            nodes[id] = new TaxiNode
+            {
+                NodeId = id,
+                Latitude = point.Latitude,
+                Longitude = point.Longitude,
+                // Hold-short points are taxi points of type
+                // HOLD_SHORT / ILS_HOLD_SHORT (and no-draw variants).
+                NodeType = point.Type is 2 or 4 or 5 or 6
+                    ? "HSND" : "TAXI"
+            };
+        }
+        var parkings = new List<Parking>();
+        foreach (var spot in layout.Parkings)
+        {
+            var id = $"FK{spot.Index}";
+            nodes[id] = new TaxiNode
+            {
+                NodeId = id,
+                Latitude = spot.Latitude,
+                Longitude = spot.Longitude,
+                NodeType = "P",
+                ParkingId = spot.Index
+            };
+            parkings.Add(new Parking
+            {
+                ParkingId = spot.Index,
+                Type = spot.Type switch
+                {
+                    1 => "RAMP_GA", 2 => "RAMP_GA_SMALL",
+                    3 => "RAMP_GA_MEDIUM", 4 => "RAMP_GA_LARGE",
+                    5 => "RAMP_CARGO", 6 => "RAMP_MIL_CARGO",
+                    7 => "RAMP_MIL_COMBAT", 8 => "GATE_SMALL",
+                    9 => "GATE_MEDIUM", 10 => "GATE_HEAVY",
+                    11 => "DOCK_GA", 12 => "FUEL", 13 => "VEHICLE",
+                    14 => "RAMP_GA_EXTRA", 15 => "GATE_EXTRA",
+                    _ => "UNKNOWN"
+                },
+                Name = ParkingNameText(spot.Name),
+                Number = spot.Number,
+                Suffix = ParkingNameText(spot.Suffix),
+                Radius = spot.RadiusMeters,
+                Heading = spot.Heading,
+                Latitude = spot.Latitude,
+                Longitude = spot.Longitude
+            });
+        }
+        var edges = new List<TaxiEdge>();
+        foreach (var path in layout.Paths)
+        {
+            // Path types: 1 TAXI, 2 RUNWAY, 3 PARKING, 4 PATH.
+            // Closed/vehicle/road/painted lines are not taxi routes.
+            if (path.Type is not (1 or 2 or 3 or 4)) continue;
+            var fromId = $"FP{path.Start}";
+            // PARKING paths end at a parking spot, not a taxi point.
+            var toId = path.Type == 3 ? $"FK{path.End}" : $"FP{path.End}";
+            if (!nodes.TryGetValue(fromId, out var from) ||
+                !nodes.TryGetValue(toId, out var to))
+                continue;
+            edges.Add(new TaxiEdge
+            {
+                FromNodeId = fromId,
+                ToNodeId = toId,
+                Distance = PreparedTaxiGraph.DistanceMeters(from, to),
+                PathType = path.Type switch
+                {
+                    2 => "RUNWAY", 3 => "PARKING", 4 => "PATH",
+                    _ => "TAXI"
+                },
+                Width = path.WidthMeters,
+                Name = path.NameIndex >= 0 &&
+                       path.NameIndex < layout.TaxiNames.Count
+                    ? layout.TaxiNames[path.NameIndex]
+                    : null
+            });
+        }
+        var pathfinder = new TaxiPathfinder(
+            Log.Logger.ForContext<TaxiPathfinder>());
+        _taxiNodes = nodes;
+        _taxiEdges = edges;
+        _parkings = parkings;
+        _taxiGraph = pathfinder.Prepare(nodes, edges,
+            snapMeters: 0.5, maxBridgeMeters: 0);
+        _runwayGraph = pathfinder.Prepare(nodes, edges,
+            snapMeters: 0.5, maxBridgeMeters: 0,
+            includeRunwayEdges: true);
+        Log.Information(
+            "🏢 Facility taxi graph active: {Nodes} nodes, {Edges} " +
+            "edges, {Parkings} parkings, {HoldShorts} hold-shorts, " +
+            "names: {Names}",
+            nodes.Count, edges.Count, parkings.Count,
+            layout.Points.Count(pt => pt.Type is 2 or 4 or 5 or 6),
+            string.Join(", ", layout.TaxiNames.Take(20)));
+    }
+
+    private static string? ParkingNameText(int name) => name switch
+    {
+        0 => null, 1 => "PARKING", 2 => "N", 3 => "NE", 4 => "E",
+        5 => "SE", 6 => "S", 7 => "SW", 8 => "W", 9 => "NW",
+        10 => "GATE", 11 => "DOCK",
+        >= 12 and <= 37 => ((char)('A' + name - 12)).ToString(),
+        _ => null
+    };
 
     private static (List<TaxiNode> Path, TaxiNode Start, TaxiNode End,
         Parking? Stand)? FindTestTaxiRoute(
