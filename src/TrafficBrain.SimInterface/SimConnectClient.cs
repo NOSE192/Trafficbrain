@@ -627,10 +627,11 @@ public class SimConnectClient : IDisposable
     }
 
     // Bias offsets from the airport reference point: X east,
-    // Z south (sim model axes), in metres.
+    // Z north, in metres (verified against the satellite map:
+    // the opposite sign mirrors the whole graph north-south).
     private (double Lat, double Lon) BiasToLatLon(float biasX, float biasZ)
     {
-        var lat = _facilityLat - biasZ / 111320.0;
+        var lat = _facilityLat + biasZ / 111320.0;
         var lon = _facilityLon + biasX /
             (111320.0 * Math.Cos(_facilityLat * Math.PI / 180.0));
         return (lat, lon);
