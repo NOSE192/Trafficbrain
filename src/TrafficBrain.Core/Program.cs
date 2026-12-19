@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 61;
+    private const int TestNumber = 62;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -1893,7 +1893,7 @@ public class ProgramH4
                           Cross: Math.Abs(RunwaySideMeters(
                               n.Latitude, n.Longitude, lat, lon,
                               runwayHeadingDeg))))
-            .Where(c => c.Along is > 450 and < 3500 && c.Cross < 300)
+            .Where(c => c.Along is > 150 and < 3500 && c.Cross < 300)
             .OrderBy(c => c.Along + c.Cross * 2.0)
             .Take(8)
             .ToList();
@@ -2226,8 +2226,8 @@ public class ProgramH4
         // would), driven after runway exit and the await point.
         _arrivalLine = new Polyline
         {
-            Stroke = Brushes.LightGray,
-            StrokeThickness = 2.5 / _pixelsPerMeter,
+            Stroke = Brushes.Gray,
+            StrokeThickness = 1.2 / _pixelsPerMeter,
             StrokeLineJoin = PenLineJoin.Round
         };
         _worldLayer.Children.Add(_arrivalLine);
