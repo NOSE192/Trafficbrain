@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net.Http;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -42,7 +43,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 24;
+    private const int TestNumber = 25;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -58,6 +59,9 @@ public class ProgramH4
     private static List<TaxiEdge>? _taxiEdges;
     private static PreparedTaxiGraph? _taxiGraph;
     private static PreparedTaxiGraph? _runwayGraph;
+    private static NavDataRepository? _navData;
+    private static string? _simBriefUsername;
+    private static readonly HttpClient _http = new();
 
     private static Phase _phase = Phase.None;
     private static volatile bool _phaseRunning;
@@ -115,6 +119,12 @@ public class ProgramH4
                          @"C:\Users\User\AppData\Roaming\ABarthel\little_navmap_db\little_navmap_msfs24.sqlite";
 
             var airportRepo = new AirportDataRepository(dbPath, loggerFactory.CreateLogger<AirportDataRepository>());
+            // Real navdata (waypoints, airways, SID/STAR) from the
+            // Little Navmap databases; Navigraph DB preferred.
+            _navData = new NavDataRepository(
+                dbPath, loggerFactory.CreateLogger<NavDataRepository>());
+            _navData.GetStats();
+            _simBriefUsername = configuration["SimBrief:Username"];
             var testAirport = configuration["AirportData:TestAirport"] ?? "LEBL";
 
             _airport = airportRepo.GetAirport(testAirport);
@@ -177,6 +187,19 @@ public class ProgramH4
             }
             Log.Information("Loaded {Count} runway ends, ground altitude {Alt:F0} ft",
                             _runwayEnds.Count, _groundAltitudeFt);
+            if (_navData != null)
+            {
+                var procedures = _navData.GetProcedures(_airport.Ident);
+                Log.Information(
+                    "Procedures {Ident}: SID [{Sids}] STAR [{Stars}]",
+                    _airport.Ident,
+                    string.Join(", ", procedures
+                        .Where(pr => pr.Kind == "SID")
+                        .Select(pr => pr.Name).Distinct().Take(12)),
+                    string.Join(", ", procedures
+                        .Where(pr => pr.Kind == "STAR")
+                        .Select(pr => pr.Name).Distinct().Take(12)));
+            }
 
             _simConnect = new SimConnectClient(loggerFactory.CreateLogger<SimConnectClient>(), "TrafficBrain-H4");
             var firstManager = new AircraftManager(
@@ -288,6 +311,7 @@ public class ProgramH4
             };
 
             var patternButton = MakeButton("GATE→GATE");
+            var simBriefButton = MakeButton("SIMBRIEF OFP");
             var taxiButton = MakeButton("TAXI Phase");
             var takeoffButton = MakeButton("TAKEOFF");
             var landingButton = MakeButton("LANDING");
@@ -313,6 +337,7 @@ public class ProgramH4
             phaseRow.Children.Add(taxiButton);
             phaseRow.Children.Add(takeoffButton);
             phaseRow.Children.Add(landingButton);
+            phaseRow.Children.Add(simBriefButton);
 
             var controlRow = new WrapPanel();
             controlRow.Children.Add(stopButton);
@@ -400,8 +425,13 @@ public class ProgramH4
                         ? ""
                         : $"Plan: {m.CurrentFlightPlan.Route}\n" +
                           $"Leg: {m.ActiveFlightPlanLeg}   " +
-                          $"FL{m.CurrentFlightPlan.CruiseAltitudeFt / 100:F0}   " +
-                          $"EET {m.CurrentFlightPlan.EstimatedEnrouteTime:hh\\:mm}\n") +
+                          (m.CurrentFlightPlan.Kind == FlightPlanKind.LocalCircuit
+                              ? $"Circuito {m.CurrentFlightPlan.CruiseAltitudeFt:F0} ft   "
+                              : $"FL{m.CurrentFlightPlan.CruiseAltitudeFt / 100:F0}   ") +
+                          $"EET {m.CurrentFlightPlan.EstimatedEnrouteTime:hh\\:mm}\n" +
+                          (m.CurrentFlightPlan.Ofp == null
+                              ? ""
+                              : $"OFP: {m.CurrentFlightPlan.Ofp.Summary()}\n")) +
                     $"Stand: {m.OriginStand}   State: {m.GetState()}\n" +
                     $"Departure: {m.DepartureTime?.ToString("HH:mm") ?? "--:--"}   " +
                     $"Arrival: {m.ArrivalTime?.ToString("HH:mm") ?? "--:--"}\n" +
@@ -837,9 +867,11 @@ public class ProgramH4
                     _airport?.Latitude ?? rwy.Lat,
                     _airport?.Longitude ?? rwy.Lon,
                     _groundAltitudeFt);
+                var runwayDesignator = _navData?.FindRunwayEndName(
+                    planAirport.Ident, rwy.Lat, rwy.Lon);
                 var planRunway = new FlightPlanRunway(
-                    rwy.Name.Split(' ')[0], rwy.Lat, rwy.Lon,
-                    rwy.Heading, rwy.Length);
+                    runwayDesignator ?? rwy.Name.Split(' ')[0],
+                    rwy.Lat, rwy.Lon, rwy.Heading, rwy.Length);
                 var flightPlan = FlightPlanEngine.Create(
                     new FlightPlanRequest(
                         planAirport, planAirport, planRunway, planRunway));
@@ -856,9 +888,48 @@ public class ProgramH4
                 m.SpawnAtParking(path[0].Latitude, path[0].Longitude, heading);
                 BeginPhase(Phase.Pattern,
                     $"GATE→GATE: stand {startNode.NodeId} → taxi via {string.Join(", ", _taxiGraph.RouteTaxiwayNames(path))} → {rwy.Name} → circuit → land → stand\n" +
-                    $"Flight plan: {flightPlan.Summary()}");
+                    $"Flight plan: {flightPlan.Summary()}\n" +
+                    $"OFP navlog: {string.Join(" | ", flightPlan.Ofp!.NavLog.Select(n => $"{n.Fix} {n.Stage} {n.AltitudeFt:F0}ft {n.TrueAirspeedKts:F0}kt"))}");
                 ScheduleStart(() => m.StartTaxiOut());
                 RefreshProfile();
+            };
+
+
+            // --------------------------------------------- SIMBRIEF OFP
+            // Fetches the latest OFP generated on the configured
+            // SimBrief account (appsettings SimBrief:Username) and
+            // shows/logs it. Only on click, per SimBrief API rules.
+            simBriefButton.Click += async (s, e) =>
+            {
+                if (string.IsNullOrWhiteSpace(_simBriefUsername))
+                {
+                    statusText.Text +=
+                        "\n\nSimBrief: pon tu usuario en appsettings.json " +
+                        "(SimBrief:Username), genera un plan en simbrief.com " +
+                        "y pulsa otra vez.";
+                    return;
+                }
+                try
+                {
+                    simBriefButton.IsEnabled = false;
+                    var url = "https://www.simbrief.com/api/xml.fetcher.php" +
+                        $"?username={Uri.EscapeDataString(_simBriefUsername)}" +
+                        "&client=TrafficBrain&json=v2";
+                    var json = await _http.GetStringAsync(url);
+                    var summary = SimBriefOfp.ParseSummary(json);
+                    Log.Information("SimBrief OFP: {Summary}", summary);
+                    statusText.Text += $"\n\nSimBrief OFP: {summary}";
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning(ex, "SimBrief OFP fetch failed");
+                    statusText.Text +=
+                        $"\n\nSimBrief OFP error: {ex.Message}";
+                }
+                finally
+                {
+                    simBriefButton.IsEnabled = true;
+                }
             };
 
             // ------------------------------------------------------ TAXI

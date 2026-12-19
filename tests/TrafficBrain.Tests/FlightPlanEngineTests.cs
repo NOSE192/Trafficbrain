@@ -148,4 +148,122 @@ public class FlightPlanEngineTests
             41.0, 2.0, 42.0, 2.0, 41.5, 2.1);
         Assert.True(along > 50000 && along < 65000);
     }
+
+    [Fact]
+    public void AirportToAirport_OfpHasTocTodFuelWeightsAndNavLog()
+    {
+        var plan = FlightPlanEngine.Create(new FlightPlanRequest(
+            Origin, Destination, DepartureRunway, ArrivalRunway));
+
+        Assert.NotNull(plan.Ofp);
+        var ofp = plan.Ofp!;
+        Assert.True(ofp.TopOfClimbDistanceNm > 10);
+        Assert.True(ofp.TopOfDescentDistanceNm >
+                    ofp.TopOfClimbDistanceNm);
+        Assert.Contains(ofp.NavLog, n => n.Fix == "TOC");
+        Assert.Contains(ofp.NavLog, n => n.Fix == "TOD");
+        Assert.True(ofp.BlockFuelKg > ofp.TripFuelKg);
+        Assert.True(ofp.TripFuelKg > 1000);
+        Assert.True(ofp.TakeoffWeightKg > ofp.LandingWeightKg);
+        Assert.True(ofp.Passengers > 100);
+        // En-route fix altitudes follow the profile instead of all
+        // sitting at cruise level from the first fix.
+        var sid = plan.Legs.First(l => l.Name == "SID01");
+        Assert.True(sid.TargetAltitudeFt < plan.CruiseAltitudeFt);
+        var arr = plan.Legs.First(l => l.Name == "ARR01");
+        Assert.True(arr.TargetAltitudeFt <
+                    Destination.ElevationFt + 6000);
+    }
+
+    [Fact]
+    public void AirportToAirport_NavRouteFixesAndAirwaysAreUsed()
+    {
+        var navRoute = new[]
+        {
+            new NavRouteFix("FIXAA", 41.0, 1.0, "UL110", 24000, 46000),
+            new NavRouteFix("FIXBB", 40.8, -1.0, "UL110", 24000, 46000),
+            new NavRouteFix("FIXCC", 40.6, -2.5, "UN733", 24000, 46000)
+        };
+        var plan = FlightPlanEngine.Create(new FlightPlanRequest(
+            Origin, Destination, DepartureRunway, ArrivalRunway,
+            NavRoute: navRoute));
+
+        Assert.Contains(plan.Legs, l => l.Name == "FIXAA" &&
+                                        l.ViaAirway == "UL110");
+        Assert.Contains("UL110 FIXAA", plan.Route);
+        Assert.Contains("UN733 FIXCC", plan.Route);
+        Assert.DoesNotContain(plan.Warnings,
+            w => w.Contains("Synthetic en-route"));
+        // Airway altitude band is respected.
+        Assert.All(plan.Legs.Where(l => l.ViaAirway != null),
+            l => Assert.True(l.TargetAltitudeFt >= 24000));
+    }
+
+    [Fact]
+    public void AirportToAirport_ProcedureLegsAndConstraintsAreUsed()
+    {
+        var sid = new ProcedurePlan("TEST1A", new[]
+        {
+            new ProcedureLeg("SIDAA", 41.35, 2.15, 5000, 3000, 220),
+            new ProcedureLeg("SIDBB", 41.45, 2.35, 9000, 6000, 250)
+        });
+        var plan = FlightPlanEngine.Create(new FlightPlanRequest(
+            Origin, Destination, DepartureRunway, ArrivalRunway,
+            DepartureProcedure: sid));
+
+        Assert.Equal("SIDAA", plan.Legs[0].Name);
+        Assert.Equal(5000, plan.Legs[0].TargetAltitudeFt);
+        Assert.Contains("TEST1A", plan.Route);
+    }
+
+    [Fact]
+    public void Dispatch_SpeedScheduleMatchesA320Profile()
+    {
+        var perf = AircraftPerformanceProfile.Default;
+        // 250 IAS below FL100, Mach 0.78 TAS at FL350.
+        var low = DispatchPlanner.ScheduledTasKts(perf, "CLB", 5000);
+        Assert.InRange(low, 260, 285);
+        var cruise = DispatchPlanner.ScheduledTasKts(perf, "CRZ", 35000);
+        Assert.InRange(cruise, 440, 470);
+        var (ias, mach) = DispatchPlanner.ScheduledIasMach(
+            perf, "CRZ", 35000);
+        Assert.Null(ias);
+        Assert.Equal(0.78, mach!.Value, 2);
+    }
+
+    [Fact]
+    public void SimBriefOfp_ParsesSummaryAndBuildsPlan()
+    {
+        const string json = """
+        {
+          "general": {"route": "SIDAA UL110 FIXAA STAR1",
+                      "costindex": "20", "initial_altitude": "35000",
+                      "sid_ident": "TEST1A", "star_ident": "TEST2B"},
+          "origin": {"icao_code": "AAAA", "plan_rwy": "06R"},
+          "destination": {"icao_code": "BBBB", "plan_rwy": "32L"},
+          "fuel": {"plan_ramp": "8500", "enroute_burn": "4200"},
+          "weights": {"est_tow": "68000", "est_ldw": "63800"},
+          "navlog": [
+            {"ident": "SIDAA", "type": "wpt", "stage": "CLB",
+             "via_airway": "DCT", "pos_lat": "41.35", "pos_long": "2.15",
+             "altitude_feet": "5000", "true_airspeed": "250"},
+            {"ident": "TOC", "type": "ltlg", "stage": "CLB",
+             "pos_lat": "41.0", "pos_long": "1.0",
+             "altitude_feet": "35000"},
+            {"ident": "FIXAA", "type": "wpt", "stage": "CRZ",
+             "via_airway": "UL110", "pos_lat": "40.8", "pos_long": "-1.0",
+             "altitude_feet": "35000", "true_airspeed": "455"}
+          ]
+        }
+        """;
+        var summary = SimBriefOfp.ParseSummary(json);
+        Assert.Equal("AAAA", summary.OriginIdent);
+        Assert.Equal(8500, summary.BlockFuelKg);
+        var plan = SimBriefOfp.ToFlightPlan(
+            json, Origin, Destination, DepartureRunway, ArrivalRunway);
+        Assert.Contains(plan.Legs, l => l.Name == "FIXAA" &&
+                                        l.ViaAirway == "UL110");
+        Assert.DoesNotContain(plan.Legs, l => l.Name == "TOC");
+        Assert.Equal("FINAL", plan.Legs[plan.Legs.Count - 1].Name);
+    }
 }

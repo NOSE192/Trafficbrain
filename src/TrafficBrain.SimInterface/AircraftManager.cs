@@ -46,6 +46,11 @@ public class AircraftManager
     public string ActiveFlightPlanLeg { get; private set; } = "-";
     private FlightPlanGuidance? _flightPlanGuidance;
 
+    // True while rejoining the circuit after a go-around on a flight
+    // plan: the missed approach must never descend, even though the
+    // DEP01 constraint (1,500 ft) is below pattern altitude.
+    private bool _missedApproachRejoin;
+
     /// Taxi-in route at the destination airport, when the caller has
     /// loaded that airport's taxi graph. Without it, an
     /// airport-to-airport flight ends at rollout instead of reversing
@@ -61,6 +66,7 @@ public class AircraftManager
                 ? null
                 : new FlightPlanGuidance(plan);
             ActiveFlightPlanLeg = plan?.Legs[0].Name ?? "-";
+            _missedApproachRejoin = false;
             if (plan != null)
             {
                 RouteFrom = plan.Origin.Ident;
@@ -85,6 +91,22 @@ public class AircraftManager
                 "🧭   {Leg} ({Type}) {Lat:F4},{Lon:F4} {Alt:F0} ft {Speed:F0} kt",
                 leg.Name, leg.Type, leg.Latitude, leg.Longitude,
                 leg.TargetAltitudeFt, leg.TargetSpeedKts);
+        if (plan.Ofp is { } ofp)
+        {
+            _logger.LogInformation("🧭 OFP: {Summary}", ofp.Summary());
+            foreach (var row in ofp.NavLog)
+                _logger.LogInformation(
+                    "🧭   {Fix,-6} {Via,-6} {Stage} {Alt:F0} ft " +
+                    "{Speed} TAS {Tas:F0} GS {Gs:F0} " +
+                    "{Dist:F0} NM EET {Eet:hh\\:mm} FOB {Fuel:F0} kg",
+                    row.Fix, row.ViaAirway, row.Stage, row.AltitudeFt,
+                    row.Mach is { } mach
+                        ? $"M{mach:F2}"
+                        : $"{row.IndicatedAirspeedKts:F0} IAS",
+                    row.TrueAirspeedKts, row.GroundSpeedKts,
+                    row.CumulativeDistanceNm, row.CumulativeTime,
+                    row.FuelRemainingKg);
+        }
         foreach (var warning in plan.Warnings)
             _logger.LogWarning("🧭 Flight plan warning: {Warning}", warning);
     }
@@ -1281,6 +1303,8 @@ public class AircraftManager
 
         _verticalSpeedFpm = Approach(
             _verticalSpeedFpm, snapshot.TargetVerticalSpeedFpm, 500.0 * dt);
+        if (_missedApproachRejoin && _verticalSpeedFpm < 0)
+            _verticalSpeedFpm = 0;
         _currentAlt += _verticalSpeedFpm / 60.0 * dt;
         if (_currentAlt < GroundPlaneAltitudeFt)
             _currentAlt = GroundPlaneAltitudeFt;
@@ -1312,6 +1336,7 @@ public class AircraftManager
                 CurrentFlightPlan.ArrivalRunway.HeadingDeg);
         }
         CalculatePatternWaypoints();
+        _missedApproachRejoin = false;
         _state = AircraftState.Downwind;
         _stateEntryTime = DateTime.UtcNow;
         ActiveFlightPlanLeg = "DWIND";
@@ -1418,7 +1443,8 @@ public class AircraftManager
         _currentAlt = Approach(_currentAlt,
             _groundAltitudeFt + ApproachProcedure.PatternAltitudeAglFt,
             Math.Clamp(Math.Abs(downwindAltError) * 0.04, 8.0, 22.0) * dt);
-        _currentPitch = Approach(_currentPitch, 0, 2.0 * dt);
+        _currentPitch = Approach(_currentPitch,
+            Math.Clamp(downwindAltError * 0.01, -3.0, 8.0), 2.0 * dt);
         MoveWithDesiredHeading(desired, 180.0, dt, onGround: false);
     }
 
@@ -1454,7 +1480,8 @@ public class AircraftManager
         _currentAlt = Approach(_currentAlt,
             _groundAltitudeFt + ApproachProcedure.BaseAltitudeAglFt,
             Math.Clamp(Math.Abs(baseAltError) * 0.04, 10.0, 22.0) * dt);
-        _currentPitch = Approach(_currentPitch, 0, 2.0 * dt);
+        _currentPitch = Approach(_currentPitch,
+            Math.Clamp(baseAltError * 0.01, -3.0, 5.0), 2.0 * dt);
         MoveWithDesiredHeading(desired, 160.0, dt, onGround: false);
     }
 
@@ -1643,12 +1670,23 @@ public class AircraftManager
                 // again instead of ending the pattern hovering at
                 // 2000 ft. It keeps going around while the runway stays
                 // occupied, until it is free (or Jon resets). With a
-                // flight plan it rejoins at the missed-approach
-                // crosswind leg (local) or directly at DWIND.
+                // local flight plan it flies the missed approach
+                // properly: DEP01 is the MAP01 point (6 km past the
+                // threshold on runway heading), so it climbs straight
+                // ahead first, then XWIND, then DWIND. Jumping straight
+                // to XWIND cut diagonally across the circuit. An
+                // airport-to-airport plan has no XWIND at the arrival
+                // airport, so it rejoins at DWIND.
                 CalculatePatternWaypoints();
-                if (_flightPlanGuidance != null &&
-                    !_flightPlanGuidance.SetActiveLegByName("XWIND"))
-                    _flightPlanGuidance.SetActiveLegByName("DWIND");
+                if (_flightPlanGuidance != null)
+                {
+                    _missedApproachRejoin =
+                        CurrentFlightPlan?.Kind ==
+                            FlightPlanKind.LocalCircuit &&
+                        _flightPlanGuidance.SetActiveLegByName("DEP01");
+                    if (!_missedApproachRejoin)
+                        _flightPlanGuidance.SetActiveLegByName("DWIND");
+                }
                 if (_flightPlanGuidance != null)
                     ActiveFlightPlanLeg =
                         _flightPlanGuidance.ActiveLeg.Name;
@@ -2067,6 +2105,7 @@ public class AircraftManager
             FullPattern = false;
             CurrentFlightPlan = null;
             _flightPlanGuidance = null;
+            _missedApproachRejoin = false;
             ActiveFlightPlanLeg = "-";
             ArrivalTaxiPath = null;
             _approach = null;

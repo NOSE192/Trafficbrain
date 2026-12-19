@@ -13,13 +13,19 @@ namespace TrafficBrain.SimInterface;
 ///   destination/runway, at a semicircular-rule cruise level, with an
 ///   estimated en-route time and a missed-approach segment.
 ///
-/// What this is not: real navdata. TrafficBrain has no SID/STAR/airway
-/// database yet, so DEP/SID/ENR/ARR fixes are synthetic points generated
-/// from runway geometry and the great-circle route, and terrain/obstacle
-/// clearance is not checked. The plan says so in its warnings instead of
-/// pretending the fixes are published procedures. When a navdata source
-/// arrives, only the fix generation changes: legs, guidance and the
-/// state machine already speak this language.
+/// Navdata: when the caller supplies an airway route and/or SID/STAR
+/// procedure legs (read from the Little Navmap databases by
+/// NavDataRepository, Navigraph DB preferred for navaids/airways/
+/// procedures), those real fixes and constraints are used. Without
+/// them DEP/SID/ENR/ARR fixes are synthetic points generated from
+/// runway geometry and the great-circle route, and the plan says so in
+/// its warnings instead of pretending they are published procedures.
+/// Terrain/obstacle clearance (MORA) is not checked yet either way.
+///
+/// Every plan also carries a dispatch OFP (DispatchPlanner): cost
+/// index, cruise levels with step climbs, TOC/TOD, fuel, weights and a
+/// navlog, modelled on a SimBrief OFP. Guidance flies the same
+/// altitude/speed profile the OFP prints.
 ///
 /// Guidance is leg-based with fly-by sequencing, like ApproachEngine:
 /// the aircraft intercepts and follows each leg line and the turn to the
@@ -56,7 +62,9 @@ public sealed record FlightPlanRunway(
     double HeadingDeg, double LengthMeters = 0);
 
 /// Speeds are true airspeeds, matching how AircraftManager integrates
-/// position (wind is applied on top). Defaults are A320-class.
+/// position (wind is applied on top). Defaults are A320neo-class with
+/// the standard 250/300/M0.78 climb and M0.78/280/250 descent speed
+/// schedule and dispatch weights for the OFP.
 public sealed record AircraftPerformanceProfile(
     string Name = "A320",
     double InitialClimbSpeedKts = 170,
@@ -66,10 +74,39 @@ public sealed record AircraftPerformanceProfile(
     double ApproachSpeedKts = 180,
     double FinalApproachSpeedKts = 138,
     double MaxCruiseAltitudeFt = 39000,
-    double MinRunwayLengthMeters = 1800)
+    double MinRunwayLengthMeters = 1800,
+    int CostIndex = 20,
+    double CruiseMach = 0.78,
+    double ClimbIasKts = 300,
+    double DescentIasKts = 280,
+    double OperatingEmptyWeightKg = 42600,
+    double MaxZeroFuelWeightKg = 62500,
+    double MaxTakeoffWeightKg = 79000,
+    double MaxLandingWeightKg = 67400,
+    double PayloadKg = 14000)
 {
     public static AircraftPerformanceProfile Default => new();
 }
+
+/// A real en-route fix from navdata, with the airway used to reach it
+/// and that airway segment's published altitude band when known.
+public sealed record NavRouteFix(
+    string Name, double Latitude, double Longitude,
+    string? ViaAirway = null,
+    double? MinimumAltitudeFt = null,
+    double? MaximumAltitudeFt = null);
+
+/// One leg of a published SID/STAR from navdata, with its altitude
+/// constraints and speed limit when published.
+public sealed record ProcedureLeg(
+    string Name, double Latitude, double Longitude,
+    double? AltitudeConstraintFt = null,
+    double? MinimumAltitudeFt = null,
+    double? SpeedLimitKts = null,
+    bool FlyBy = true);
+
+public sealed record ProcedurePlan(
+    string Name, IReadOnlyList<ProcedureLeg> Legs);
 
 public sealed record FlightPlanLeg(
     string Name,
@@ -78,7 +115,11 @@ public sealed record FlightPlanLeg(
     double Longitude,
     double TargetAltitudeFt,
     double TargetSpeedKts,
-    bool FlyBy = true);
+    bool FlyBy = true,
+    string? ViaAirway = null,
+    double? MinimumAltitudeFt = null,
+    double? MaximumAltitudeFt = null,
+    double? SpeedLimitKts = null);
 
 public sealed record FlightPlanRequest(
     FlightPlanAirport Origin,
@@ -87,7 +128,15 @@ public sealed record FlightPlanRequest(
     FlightPlanRunway ArrivalRunway,
     AircraftPerformanceProfile? Performance = null,
     double? CruiseAltitudeFt = null,
-    int Seed = 0);
+    int Seed = 0,
+    IReadOnlyList<NavRouteFix>? NavRoute = null,
+    ProcedurePlan? DepartureProcedure = null,
+    ProcedurePlan? ArrivalProcedure = null,
+    FlightPlanAirport? Alternate = null,
+    double AverageWindComponentKts = 0,
+    double IsaDeviationC = 0,
+    double? PayloadKg = null,
+    int? CostIndex = null);
 
 public sealed class FlightPlan
 {
@@ -102,7 +151,10 @@ public sealed class FlightPlan
         double cruiseAltitudeFt,
         double totalDistanceMeters,
         TimeSpan estimatedEnrouteTime,
-        IReadOnlyList<string> warnings)
+        IReadOnlyList<string> warnings,
+        OperationalFlightPlan? ofp = null,
+        string? departureProcedureName = null,
+        string? arrivalProcedureName = null)
     {
         Kind = kind;
         Origin = origin;
@@ -115,6 +167,9 @@ public sealed class FlightPlan
         TotalDistanceMeters = totalDistanceMeters;
         EstimatedEnrouteTime = estimatedEnrouteTime;
         Warnings = warnings;
+        Ofp = ofp;
+        DepartureProcedureName = departureProcedureName;
+        ArrivalProcedureName = arrivalProcedureName;
     }
 
     public FlightPlanKind Kind { get; }
@@ -128,21 +183,55 @@ public sealed class FlightPlan
     public double TotalDistanceMeters { get; }
     public TimeSpan EstimatedEnrouteTime { get; }
     public IReadOnlyList<string> Warnings { get; }
+    public OperationalFlightPlan? Ofp { get; }
+    public string? DepartureProcedureName { get; }
+    public string? ArrivalProcedureName { get; }
 
     /// ICAO-style route string, e.g.
-    /// "LEBL/RWY3 DEP01 XWIND DWIND BASE LEBL/RWY3".
-    public string Route =>
-        $"{Origin.Ident}/{DepartureRunway.Name} " +
-        string.Join(" ", Legs
-            .Where(l => l.Type != FlightPlanLegType.Approach ||
-                        l.Name is "DWIND" or "BASE")
-            .Select(l => l.Name)) +
-        $" {Destination.Ident}/{ArrivalRunway.Name}";
+    /// "LEBL/06R SIDNAME FIX1 UL110 FIX2 STARNAME LEMD/32L", with the
+    /// airway named once when the route joins it.
+    public string Route
+    {
+        get
+        {
+            var tokens = new List<string>
+            {
+                $"{Origin.Ident}/{DepartureRunway.Name}"
+            };
+            if (DepartureProcedureName != null)
+                tokens.Add(DepartureProcedureName);
+            string? currentAirway = null;
+            foreach (var leg in Legs.Where(
+                         l => l.Type != FlightPlanLegType.Approach ||
+                              l.Name is "DWIND" or "BASE"))
+            {
+                if (leg.ViaAirway != null &&
+                    leg.ViaAirway != currentAirway)
+                {
+                    tokens.Add(leg.ViaAirway);
+                    currentAirway = leg.ViaAirway;
+                }
+                else if (leg.ViaAirway == null)
+                {
+                    currentAirway = null;
+                }
+                tokens.Add(leg.Name);
+            }
+            if (ArrivalProcedureName != null)
+                tokens.Add(ArrivalProcedureName);
+            tokens.Add($"{Destination.Ident}/{ArrivalRunway.Name}");
+            return string.Join(" ", tokens);
+        }
+    }
 
     public string Summary() =>
-        $"{Route}  FL{CruiseAltitudeFt / 100:F0}  " +
+        $"{Route}  " +
+        (Kind == FlightPlanKind.LocalCircuit
+            ? $"Circuito {CruiseAltitudeFt:F0} ft  "
+            : $"FL{CruiseAltitudeFt / 100:F0}  ") +
         $"{TotalDistanceMeters / 1000:F0} km  " +
-        $"EET {EstimatedEnrouteTime:hh\\:mm}";
+        $"EET {EstimatedEnrouteTime:hh\\:mm}" +
+        (Ofp == null ? "" : $"  OFP {Ofp.Summary()}");
 }
 
 public static class FlightPlanEngine
@@ -161,9 +250,15 @@ public static class FlightPlanEngine
         var destination = request.Destination;
         var warnings = new List<string>
         {
-            "Synthetic DEP/SID/ENR/ARR fixes: no SID/STAR/airway navdata loaded yet.",
-            "Terrain and obstacle clearance not checked."
+            "Terrain and obstacle clearance (MORA) not checked."
         };
+        if (request.NavRoute is not { Count: > 0 })
+            warnings.Add(
+                "Synthetic en-route fixes: no airway navdata route supplied.");
+        if (request.DepartureProcedure == null)
+            warnings.Add("Synthetic departure: no SID from navdata.");
+        if (request.ArrivalProcedure == null)
+            warnings.Add("Synthetic arrival: no STAR from navdata.");
         WarnRunway(request.DepartureRunway, perf, "departure", warnings);
         WarnRunway(request.ArrivalRunway, perf, "arrival", warnings);
 
@@ -215,67 +310,122 @@ public static class FlightPlanEngine
         {
             cruiseAltitudeFt = request.CruiseAltitudeFt ??
                 SelectCruiseAltitudeFt(request, airportDistance, perf);
-            var departureFrame = new ApproachProcedure(
-                request.DepartureRunway.ThresholdLatitude,
-                request.DepartureRunway.ThresholdLongitude,
-                request.DepartureRunway.HeadingDeg);
 
-            // Noise-abatement style straight climb, then a SID exit fix
-            // on the great circle towards the destination.
-            var dep = departureFrame.Offset(DepartureFixAlongMeters, 0);
-            legs.Add(new FlightPlanLeg(
-                "DEP01", FlightPlanLegType.Departure, dep.Lat, dep.Lon,
-                origin.ElevationFt + 3000, perf.InitialClimbSpeedKts));
+            if (request.DepartureProcedure is { Legs.Count: > 0 } sid)
+            {
+                // Real SID legs and constraints from navdata.
+                foreach (var leg in sid.Legs)
+                    legs.Add(new FlightPlanLeg(
+                        leg.Name, FlightPlanLegType.Departure,
+                        leg.Latitude, leg.Longitude,
+                        leg.AltitudeConstraintFt ??
+                            origin.ElevationFt + 3000,
+                        perf.InitialClimbSpeedKts,
+                        FlyBy: leg.FlyBy,
+                        MinimumAltitudeFt: leg.MinimumAltitudeFt,
+                        SpeedLimitKts: leg.SpeedLimitKts));
+            }
+            else
+            {
+                var departureFrame = new ApproachProcedure(
+                    request.DepartureRunway.ThresholdLatitude,
+                    request.DepartureRunway.ThresholdLongitude,
+                    request.DepartureRunway.HeadingDeg);
 
-            var course = FlightPlanGeo.InitialBearingDeg(
-                origin.Latitude, origin.Longitude,
-                destination.Latitude, destination.Longitude);
-            var sidDistance = Math.Min(30000, airportDistance * 0.15);
-            var sid = FlightPlanGeo.DestinationPoint(
-                origin.Latitude, origin.Longitude, course, sidDistance);
-            legs.Add(new FlightPlanLeg(
-                "SID01", FlightPlanLegType.Departure, sid.Lat, sid.Lon,
-                Math.Min(cruiseAltitudeFt, origin.ElevationFt + 10000),
-                perf.ClimbSpeedKts));
+                // Noise-abatement style straight climb, then a SID
+                // exit fix on the great circle towards destination.
+                var dep = departureFrame.Offset(DepartureFixAlongMeters, 0);
+                legs.Add(new FlightPlanLeg(
+                    "DEP01", FlightPlanLegType.Departure, dep.Lat, dep.Lon,
+                    origin.ElevationFt + 3000, perf.InitialClimbSpeedKts));
 
-            // Arrival gate on the extended downwind line, 10 km before
-            // the downwind entry, so the arrival joins the circuit in
-            // the downwind direction instead of pointing at the runway.
+                var course = FlightPlanGeo.InitialBearingDeg(
+                    origin.Latitude, origin.Longitude,
+                    destination.Latitude, destination.Longitude);
+                var sidDistance = Math.Min(30000, airportDistance * 0.15);
+                var sidPoint = FlightPlanGeo.DestinationPoint(
+                    origin.Latitude, origin.Longitude, course, sidDistance);
+                legs.Add(new FlightPlanLeg(
+                    "SID01", FlightPlanLegType.Departure,
+                    sidPoint.Lat, sidPoint.Lon,
+                    Math.Min(cruiseAltitudeFt, origin.ElevationFt + 10000),
+                    perf.ClimbSpeedKts));
+            }
+
+            // Arrival gate on the extended downwind line, so the
+            // arrival joins the circuit in the downwind direction
+            // instead of pointing at the runway.
             var arr = approach.Offset(
                 ArrivalGateAlongMeters,
                 -ApproachProcedure.DownwindOffsetMeters);
 
-            var enrouteDistance = FlightPlanGeo.DistanceMeters(
-                sid.Lat, sid.Lon, arr.Lat, arr.Lon);
-            var fixCount = (int)Math.Floor(
-                enrouteDistance / EnrouteFixSpacingMeters);
-            var random = request.Seed == 0 ? null : new Random(request.Seed);
-            for (var i = 1; i <= fixCount; i++)
+            if (request.NavRoute is { Count: > 0 } navRoute)
             {
-                var fraction = (double)i / (fixCount + 1);
-                var point = FlightPlanGeo.IntermediatePoint(
-                    sid.Lat, sid.Lon, arr.Lat, arr.Lon, fraction);
-                if (random != null)
+                // Real airway fixes from navdata. Altitude/speed are
+                // filled from the dispatch profile below, clamped to
+                // each airway segment's published altitude band.
+                foreach (var fix in navRoute)
+                    legs.Add(new FlightPlanLeg(
+                        fix.Name, FlightPlanLegType.Enroute,
+                        fix.Latitude, fix.Longitude,
+                        cruiseAltitudeFt, perf.CruiseSpeedKts,
+                        ViaAirway: fix.ViaAirway,
+                        MinimumAltitudeFt: fix.MinimumAltitudeFt,
+                        MaximumAltitudeFt: fix.MaximumAltitudeFt));
+            }
+            else
+            {
+                var start = legs[legs.Count - 1];
+                var enrouteDistance = FlightPlanGeo.DistanceMeters(
+                    start.Latitude, start.Longitude, arr.Lat, arr.Lon);
+                var fixCount = (int)Math.Floor(
+                    enrouteDistance / EnrouteFixSpacingMeters);
+                var random = request.Seed == 0
+                    ? null : new Random(request.Seed);
+                for (var i = 1; i <= fixCount; i++)
                 {
-                    // Deterministic lateral offset per seed, so a fleet
-                    // of simulated flights does not all fly the same
-                    // line. Seed 0 is the direct great circle.
-                    var legCourse = FlightPlanGeo.InitialBearingDeg(
-                        sid.Lat, sid.Lon, arr.Lat, arr.Lon);
-                    var offset = (random.NextDouble() * 2 - 1) *
-                                 Math.Min(8000, enrouteDistance * 0.02);
-                    point = FlightPlanGeo.DestinationPoint(
-                        point.Lat, point.Lon, legCourse + 90, offset);
+                    var fraction = (double)i / (fixCount + 1);
+                    var point = FlightPlanGeo.IntermediatePoint(
+                        start.Latitude, start.Longitude,
+                        arr.Lat, arr.Lon, fraction);
+                    if (random != null)
+                    {
+                        // Deterministic lateral offset per seed, so a
+                        // fleet does not all fly the same line.
+                        var legCourse = FlightPlanGeo.InitialBearingDeg(
+                            start.Latitude, start.Longitude,
+                            arr.Lat, arr.Lon);
+                        var offset = (random.NextDouble() * 2 - 1) *
+                            Math.Min(8000, enrouteDistance * 0.02);
+                        point = FlightPlanGeo.DestinationPoint(
+                            point.Lat, point.Lon, legCourse + 90, offset);
+                    }
+                    legs.Add(new FlightPlanLeg(
+                        $"ENR{i:D2}", FlightPlanLegType.Enroute,
+                        point.Lat, point.Lon,
+                        cruiseAltitudeFt, perf.CruiseSpeedKts));
                 }
-                legs.Add(new FlightPlanLeg(
-                    $"ENR{i:D2}", FlightPlanLegType.Enroute,
-                    point.Lat, point.Lon,
-                    cruiseAltitudeFt, perf.CruiseSpeedKts));
             }
 
-            legs.Add(new FlightPlanLeg(
-                "ARR01", FlightPlanLegType.Arrival, arr.Lat, arr.Lon,
-                destination.ElevationFt + 3500, perf.ArrivalSpeedKts));
+            if (request.ArrivalProcedure is { Legs.Count: > 0 } star)
+            {
+                foreach (var leg in star.Legs)
+                    legs.Add(new FlightPlanLeg(
+                        leg.Name, FlightPlanLegType.Arrival,
+                        leg.Latitude, leg.Longitude,
+                        leg.AltitudeConstraintFt ??
+                            destination.ElevationFt + 3500,
+                        perf.ArrivalSpeedKts,
+                        FlyBy: leg.FlyBy,
+                        MinimumAltitudeFt: leg.MinimumAltitudeFt,
+                        SpeedLimitKts: leg.SpeedLimitKts));
+            }
+            else
+            {
+                legs.Add(new FlightPlanLeg(
+                    "ARR01", FlightPlanLegType.Arrival, arr.Lat, arr.Lon,
+                    destination.ElevationFt + 3500, perf.ArrivalSpeedKts));
+            }
         }
 
         // Generic approach, identical at every airport: downwind, base,
@@ -315,14 +465,37 @@ public static class FlightPlanEngine
             approach.DownwindEnd.Lat, approach.DownwindEnd.Lon,
             patternAltitudeFt, perf.ApproachSpeedKts));
 
-        var (totalDistance, eet) = MeasureRoute(request, legs);
+        // Dispatch profile: altitude and speed constraint at every
+        // fix from the climb/cruise/step/descent profile, then the OFP
+        // (fuel, weights, navlog) integrated over the same profile.
+        var approachDistance = ApproachDistanceMeters(request, legs);
+        if (!isLocal)
+            legs = ApplyDispatchProfile(
+                request, legs, cruiseAltitudeFt, approachDistance);
+        var ofp = DispatchPlanner.Build(
+            request, legs, cruiseAltitudeFt, approachDistance, isLocal);
+        if (ofp.TakeoffWeightKg > perf.MaxTakeoffWeightKg)
+            warnings.Add(
+                $"Planned TOW {ofp.TakeoffWeightKg:F0} kg exceeds " +
+                $"{perf.Name} MTOW {perf.MaxTakeoffWeightKg:F0} kg.");
+        if (ofp.LandingWeightKg > perf.MaxLandingWeightKg)
+            warnings.Add(
+                $"Planned LDW {ofp.LandingWeightKg:F0} kg exceeds " +
+                $"{perf.Name} MLW {perf.MaxLandingWeightKg:F0} kg.");
+        var totalDistance = RouteDistanceMeters(request, legs);
+        var eet = ofp.NavLog.Count > 0
+            ? ofp.NavLog[ofp.NavLog.Count - 1].CumulativeTime
+            : TimeSpan.Zero;
 
         return new FlightPlan(
             isLocal ? FlightPlanKind.LocalCircuit
                     : FlightPlanKind.AirportToAirport,
             origin, destination,
             request.DepartureRunway, request.ArrivalRunway,
-            legs, missed, cruiseAltitudeFt, totalDistance, eet, warnings);
+            legs, missed, ofp.InitialCruiseAltitudeFt,
+            totalDistance, eet, warnings, ofp,
+            request.DepartureProcedure?.Name,
+            request.ArrivalProcedure?.Name);
     }
 
     /// Semicircular rule: eastbound odd flight levels (FL330/350/370),
@@ -354,28 +527,114 @@ public static class FlightPlanEngine
         return Math.Clamp(altitude, floor, perf.MaxCruiseAltitudeFt);
     }
 
-    private static (double DistanceMeters, TimeSpan Eet) MeasureRoute(
+    private static double RouteDistanceMeters(
         FlightPlanRequest request, IReadOnlyList<FlightPlanLeg> legs)
     {
         var distance = 0.0;
-        var seconds = 0.0;
         var (lat, lon) = (request.DepartureRunway.ThresholdLatitude,
                           request.DepartureRunway.ThresholdLongitude);
         foreach (var leg in legs)
         {
-            var legDistance = FlightPlanGeo.DistanceMeters(
+            distance += FlightPlanGeo.DistanceMeters(
                 lat, lon, leg.Latitude, leg.Longitude);
-            distance += legDistance;
-            // Average of the speed constraints at both ends would need
-            // the previous leg; the fix constraint alone is close enough
-            // for an EET, with a climb/descent allowance on top.
-            seconds += legDistance /
-                       Math.Max(60, leg.TargetSpeedKts) / 0.514444;
             (lat, lon) = (leg.Latitude, leg.Longitude);
         }
-        if (legs.Any(l => l.TargetAltitudeFt > 20000))
-            seconds += 10 * 60;
-        return (distance, TimeSpan.FromSeconds(seconds));
+        return distance;
+    }
+
+    private static double ApproachDistanceMeters(
+        FlightPlanRequest request, IReadOnlyList<FlightPlanLeg> legs)
+    {
+        var distance = 0.0;
+        var (lat, lon) = (request.DepartureRunway.ThresholdLatitude,
+                          request.DepartureRunway.ThresholdLongitude);
+        foreach (var leg in legs)
+        {
+            var segment = FlightPlanGeo.DistanceMeters(
+                lat, lon, leg.Latitude, leg.Longitude);
+            if (leg.Type == FlightPlanLegType.Approach)
+                distance += segment;
+            (lat, lon) = (leg.Latitude, leg.Longitude);
+        }
+        return distance;
+    }
+
+    /// Fill altitude/speed constraints from the dispatch profile.
+    /// Published procedure constraints and the generic approach keep
+    /// theirs; en-route fixes get the profile altitude at their
+    /// distance (climbing, cruising with step climbs, or descending),
+    /// clamped to the airway altitude band, and the scheduled TAS for
+    /// that altitude. This is what makes the aircraft respect real
+    /// altitudes instead of jumping straight to cruise level.
+    private static List<FlightPlanLeg> ApplyDispatchProfile(
+        FlightPlanRequest request, List<FlightPlanLeg> legs,
+        double finalCruiseAltitudeFt, double approachDistanceMeters)
+    {
+        var perf = request.Performance ?? AircraftPerformanceProfile.Default;
+        var total = RouteDistanceMeters(request, legs);
+        var (initialCruise, steps) = DispatchPlanner.PlanStepClimbs(
+            finalCruiseAltitudeFt, total / 1000);
+        var patternAltitudeFt = request.Destination.ElevationFt +
+            ApproachProcedure.PatternAltitudeAglFt;
+
+        var result = new List<FlightPlanLeg>();
+        var cumulative = 0.0;
+        var (lat, lon) = (request.DepartureRunway.ThresholdLatitude,
+                          request.DepartureRunway.ThresholdLongitude);
+        foreach (var leg in legs)
+        {
+            cumulative += FlightPlanGeo.DistanceMeters(
+                lat, lon, leg.Latitude, leg.Longitude);
+            (lat, lon) = (leg.Latitude, leg.Longitude);
+
+            if (leg.Type == FlightPlanLegType.Approach)
+            {
+                result.Add(leg);
+                continue;
+            }
+
+            var profileAltitude = DispatchPlanner.ProfileAltitudeFt(
+                cumulative, total, approachDistanceMeters,
+                request.Origin.ElevationFt, patternAltitudeFt,
+                initialCruise, steps);
+            var hasConstraint =
+                leg.Type is FlightPlanLegType.Departure or
+                            FlightPlanLegType.Arrival &&
+                leg.Name is not ("DEP01" or "SID01" or "ARR01");
+            var altitude = hasConstraint
+                ? leg.TargetAltitudeFt
+                : profileAltitude;
+            if (leg.MinimumAltitudeFt is { } minimum)
+                altitude = Math.Max(altitude, minimum);
+            if (leg.MaximumAltitudeFt is { } maximum &&
+                maximum > request.Origin.ElevationFt)
+                altitude = Math.Min(altitude, maximum);
+            altitude = Math.Max(
+                altitude,
+                Math.Min(request.Origin.ElevationFt,
+                         request.Destination.ElevationFt) + 1500);
+
+            var stage = leg.Type == FlightPlanLegType.Departure
+                ? "CLB"
+                : leg.Type == FlightPlanLegType.Arrival
+                    ? "DSC"
+                    : cumulative < total / 2 ? "CLB" : "DSC";
+            var speed = DispatchPlanner.ScheduledTasKts(
+                perf, stage, altitude);
+            if (leg.Name == "DEP01")
+                speed = perf.InitialClimbSpeedKts;
+            if (leg.Type == FlightPlanLegType.Arrival)
+                speed = Math.Min(speed, perf.ArrivalSpeedKts + 30);
+            if (leg.SpeedLimitKts is { } limit && limit > 80)
+                speed = Math.Min(speed, limit);
+
+            result.Add(leg with
+            {
+                TargetAltitudeFt = altitude,
+                TargetSpeedKts = speed
+            });
+        }
+        return result;
     }
 
     private static void WarnRunway(
@@ -565,9 +824,7 @@ public sealed class FlightPlanGuidance
             remaining += _legLengthsMeters[i];
 
         var targetAltitude = TargetAltitudeFt(active, remaining);
-        var targetSpeed = active.TargetSpeedKts;
-        if (altitudeFt < 10000)
-            targetSpeed = Math.Min(targetSpeed, 250);
+        var targetSpeed = TargetSpeedKts(active, altitudeFt);
         var targetVs = TargetVerticalSpeedFpm(
             active, altitudeFt, targetAltitude, speedKts);
 
@@ -577,22 +834,69 @@ public sealed class FlightPlanGuidance
             distanceToActiveFix, crossTrack, remaining, sequenced);
     }
 
-    /// Altitude the profile wants now: the active fix constraint, but
-    /// never above the descent profile to the destination. That cap is
-    /// what starts the descent at top of descent instead of arriving
-    /// over the arrival gate at cruise level.
+    /// Speed the dispatch schedule wants at the current altitude:
+    /// 250 IAS below FL100, climb/descent IAS, then cruise Mach. The
+    /// fix constraint and any published speed limit still cap it, and
+    /// the circuit/approach keep their constraint speeds.
+    private double TargetSpeedKts(FlightPlanLeg active, double altitudeFt)
+    {
+        var target = active.TargetSpeedKts;
+        if (Plan.Kind == FlightPlanKind.AirportToAirport &&
+            active.Type is FlightPlanLegType.Departure or
+                           FlightPlanLegType.Enroute or
+                           FlightPlanLegType.Arrival)
+        {
+            var stage = active.Type == FlightPlanLegType.Arrival
+                ? "DSC" : "CLB";
+            var scheduled = DispatchPlanner.ScheduledTasKts(
+                AircraftPerformanceProfile.Default, stage, altitudeFt);
+            target = active.Type == FlightPlanLegType.Arrival
+                ? Math.Min(scheduled, target + 30)
+                : Math.Max(target, Math.Min(scheduled, 470));
+            if (active.Name == "DEP01")
+                target = Math.Min(target, 185);
+        }
+        if (active.SpeedLimitKts is { } limit && limit > 80)
+            target = Math.Min(target, limit);
+        if (altitudeFt < 10000)
+            target = Math.Min(target,
+                DispatchPlanner.TasFromIas(250, altitudeFt));
+        return target;
+    }
+
+    /// Altitude the profile wants now: the active fix constraint,
+    /// capped by the dispatch profile at the distance flown. The cap
+    /// is what keeps the climb on profile, holds the cruise/step
+    /// level, and starts the descent at top of descent instead of
+    /// arriving over the arrival gate at cruise level.
     private double TargetAltitudeFt(FlightPlanLeg active, double remainingMeters)
     {
         var target = active.TargetAltitudeFt;
         if (Plan.Kind == FlightPlanKind.AirportToAirport &&
-            active.Type is FlightPlanLegType.Enroute or
+            active.Type is FlightPlanLegType.Departure or
+                           FlightPlanLegType.Enroute or
                            FlightPlanLegType.Arrival)
         {
-            var profileCap = Plan.Destination.ElevationFt +
-                ApproachProcedure.PatternAltitudeAglFt +
-                Math.Max(0, remainingMeters - _approachDistanceMeters) *
-                Math.Tan(DescentAngleDeg * Math.PI / 180) * 3.28084;
-            target = Math.Min(target, profileCap);
+            var total = _legLengthsMeters.Sum();
+            var flown = Math.Max(0, total - remainingMeters);
+            var ofp = Plan.Ofp;
+            var profileCap = DispatchPlanner.ProfileAltitudeFt(
+                flown, total, _approachDistanceMeters,
+                Plan.Origin.ElevationFt,
+                Plan.Destination.ElevationFt +
+                    ApproachProcedure.PatternAltitudeAglFt,
+                ofp?.InitialCruiseAltitudeFt ?? Plan.CruiseAltitudeFt,
+                ofp?.StepClimbs ?? Array.Empty<StepClimb>());
+            // A published constraint above the profile (SID/STAR
+            // crossing altitude) still wins; otherwise ride profile.
+            var hasConstraint = active.Name is not
+                ("DEP01" or "SID01" or "ARR01") &&
+                active.Type != FlightPlanLegType.Enroute;
+            target = hasConstraint
+                ? target
+                : Math.Min(target, profileCap + 1200);
+            if (active.MinimumAltitudeFt is { } minimum)
+                target = Math.Max(target, minimum);
         }
         return target;
     }
@@ -606,7 +910,7 @@ public sealed class FlightPlanGuidance
             Plan.Kind == FlightPlanKind.AirportToAirport &&
             active.Type is FlightPlanLegType.Enroute or
                            FlightPlanLegType.Arrival &&
-            targetAltitudeFt < active.TargetAltitudeFt - 100;
+            targetAltitudeFt < Plan.CruiseAltitudeFt - 100;
 
         if (onDescentProfile && error <= 100)
         {
