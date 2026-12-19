@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Net.Http;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -43,7 +42,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 25;
+    private const int TestNumber = 26;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -60,8 +59,6 @@ public class ProgramH4
     private static PreparedTaxiGraph? _taxiGraph;
     private static PreparedTaxiGraph? _runwayGraph;
     private static NavDataRepository? _navData;
-    private static string? _simBriefUsername;
-    private static readonly HttpClient _http = new();
 
     private static Phase _phase = Phase.None;
     private static volatile bool _phaseRunning;
@@ -124,7 +121,6 @@ public class ProgramH4
             _navData = new NavDataRepository(
                 dbPath, loggerFactory.CreateLogger<NavDataRepository>());
             _navData.GetStats();
-            _simBriefUsername = configuration["SimBrief:Username"];
             var testAirport = configuration["AirportData:TestAirport"] ?? "LEBL";
 
             _airport = airportRepo.GetAirport(testAirport);
@@ -311,7 +307,6 @@ public class ProgramH4
             };
 
             var patternButton = MakeButton("GATE→GATE");
-            var simBriefButton = MakeButton("SIMBRIEF OFP");
             var taxiButton = MakeButton("TAXI Phase");
             var takeoffButton = MakeButton("TAKEOFF");
             var landingButton = MakeButton("LANDING");
@@ -337,7 +332,6 @@ public class ProgramH4
             phaseRow.Children.Add(taxiButton);
             phaseRow.Children.Add(takeoffButton);
             phaseRow.Children.Add(landingButton);
-            phaseRow.Children.Add(simBriefButton);
 
             var controlRow = new WrapPanel();
             controlRow.Children.Add(stopButton);
@@ -678,6 +672,10 @@ public class ProgramH4
 
             _simConnect.Connected += (s, e) =>
             {
+                // Facility Data probe: airport/runways straight from
+                // MSFS, logged for comparison with the local DB.
+                _simConnect.RequestAirportFacilityData(
+                    _airport?.Ident ?? "LEBL");
                 try { OnConnected(); }
                 catch (Exception ex) { Log.Error(ex, "Failed to handle Connected event"); }
             };
@@ -894,43 +892,6 @@ public class ProgramH4
                 RefreshProfile();
             };
 
-
-            // --------------------------------------------- SIMBRIEF OFP
-            // Fetches the latest OFP generated on the configured
-            // SimBrief account (appsettings SimBrief:Username) and
-            // shows/logs it. Only on click, per SimBrief API rules.
-            simBriefButton.Click += async (s, e) =>
-            {
-                if (string.IsNullOrWhiteSpace(_simBriefUsername))
-                {
-                    statusText.Text +=
-                        "\n\nSimBrief: pon tu usuario en appsettings.json " +
-                        "(SimBrief:Username), genera un plan en simbrief.com " +
-                        "y pulsa otra vez.";
-                    return;
-                }
-                try
-                {
-                    simBriefButton.IsEnabled = false;
-                    var url = "https://www.simbrief.com/api/xml.fetcher.php" +
-                        $"?username={Uri.EscapeDataString(_simBriefUsername)}" +
-                        "&client=TrafficBrain&json=v2";
-                    var json = await _http.GetStringAsync(url);
-                    var summary = SimBriefOfp.ParseSummary(json);
-                    Log.Information("SimBrief OFP: {Summary}", summary);
-                    statusText.Text += $"\n\nSimBrief OFP: {summary}";
-                }
-                catch (Exception ex)
-                {
-                    Log.Warning(ex, "SimBrief OFP fetch failed");
-                    statusText.Text +=
-                        $"\n\nSimBrief OFP error: {ex.Message}";
-                }
-                finally
-                {
-                    simBriefButton.IsEnabled = true;
-                }
-            };
 
             // ------------------------------------------------------ TAXI
             taxiButton.Click += (s, e) =>

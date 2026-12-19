@@ -1,6 +1,6 @@
 namespace TrafficBrain.SimInterface;
 
-/// One navlog row, in the shape a SimBrief OFP prints per fix: stage,
+/// One navlog row, in the shape a dispatch OFP prints per fix: stage,
 /// airway, course, distance, planned altitude, IAS/Mach/TAS/GS, wind
 /// component, cumulative time and fuel remaining. AircraftManager logs
 /// these when a plan is set, and guidance flies the same profile, so
@@ -25,9 +25,9 @@ public sealed record StepClimb(double AtDistanceNm, double ToAltitudeFt);
 
 /// Dispatch (OFP) data computed for a flight plan: cost index, cruise
 /// levels with step climbs, TOC/TOD, fuel breakdown, weights, times
-/// and the navlog. This is TrafficBrain's own dispatcher, modelled on
-/// how SimBrief builds an OFP; it is not SimBrief data unless the plan
-/// was imported from SimBrief (see SimBriefOfp).
+/// and the navlog. TrafficBrain's own local dispatcher: no external
+/// service, account or API involved, everything computed on the
+/// user's machine from the navdata the sim itself carries.
 public sealed record OperationalFlightPlan(
     int CostIndex,
     double InitialCruiseAltitudeFt,

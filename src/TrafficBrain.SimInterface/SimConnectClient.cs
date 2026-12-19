@@ -38,14 +38,42 @@ public class SimConnectClient : IDisposable
     {
         UserPosition = 0,
         FrameTick = 1,
-        ObjectInfo = 2
+        ObjectInfo = 2,
+        FacilityAirport = 100
     }
 
     private enum DataRequest
     {
         UserPosition = 0,
         FrameTick = 1,
-        ObjectInfo = 2
+        ObjectInfo = 2,
+        FacilityAirport = 100
+    }
+
+    // Facility Data API records (built into MSFS, no external data
+    // files): the sim itself hands over airport/runway data for any
+    // ICAO, add-on scenery included. Field order in the struct must
+    // match the definition order registered below.
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
+    private struct FacilityAirportData
+    {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)]
+        public string Name;
+        public double Latitude;
+        public double Longitude;
+        public int RunwayCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct FacilityRunwayData
+    {
+        public float Heading;
+        public float LengthMeters;
+        public float WidthMeters;
+        public int PrimaryNumber;
+        public int PrimaryDesignator;
+        public int SecondaryNumber;
+        public int SecondaryDesignator;
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
@@ -98,6 +126,22 @@ public class SimConnectClient : IDisposable
     }
 
     public bool IsConnected => _connected;
+
+    /// Ask MSFS itself (Facility Data API) for an airport and its
+    /// runways. Results are logged; this is the first step of moving
+    /// TrafficBrain's data source from external databases to the sim
+    /// alone, so only the game is needed.
+    public void RequestAirportFacilityData(string icao)
+    {
+        Enqueue(sc =>
+        {
+            _logger.LogInformation(
+                "🏢 Facility API: requesting {Icao} from MSFS", icao);
+            sc.RequestFacilityData(
+                DataDefinition.FacilityAirport,
+                DataRequest.FacilityAirport, icao, "");
+        });
+    }
 
     /// <summary>
     /// Queue work to run on the SimConnect pump thread. This is the only
@@ -237,6 +281,8 @@ public class SimConnectClient : IDisposable
             _simConnect.OnRecvException += OnRecvException;
             _simConnect.OnRecvSimobjectData += OnRecvSimobjectData;
             _simConnect.OnRecvAssignedObjectId += OnRecvAssignedObjectId;
+            _simConnect.OnRecvFacilityData += OnRecvFacilityData;
+            _simConnect.OnRecvFacilityDataEnd += OnRecvFacilityDataEnd;
 
             _logger.LogInformation(
                 "SimConnect connection attempt #{Attempt} - waiting for OnRecvOpen...",
@@ -289,6 +335,23 @@ public class SimConnectClient : IDisposable
         _simConnect.AddToDataDefinition(DataDefinition.ObjectInfo, "SIM ON GROUND", "bool", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
         _simConnect.RegisterDataDefineStruct<ObjectInfoData>(DataDefinition.ObjectInfo);
 
+        // Facility Data definition: airport with nested runways.
+        foreach (var field in new[]
+                 {
+                     "OPEN AIRPORT", "NAME64", "LATITUDE", "LONGITUDE",
+                     "N_RUNWAYS",
+                     "OPEN RUNWAY", "HEADING", "LENGTH", "WIDTH",
+                     "PRIMARY_NUMBER", "PRIMARY_DESIGNATOR",
+                     "SECONDARY_NUMBER", "SECONDARY_DESIGNATOR",
+                     "CLOSE RUNWAY", "CLOSE AIRPORT"
+                 })
+            _simConnect.AddToFacilityDefinition(
+                DataDefinition.FacilityAirport, field);
+        _simConnect.RegisterFacilityDataDefineStruct<FacilityAirportData>(
+            SIMCONNECT_FACILITY_DATA_TYPE.AIRPORT);
+        _simConnect.RegisterFacilityDataDefineStruct<FacilityRunwayData>(
+            SIMCONNECT_FACILITY_DATA_TYPE.RUNWAY);
+
         _logger.LogInformation("Data definitions registered + user position and visual-frame tick requested");
     }
 
@@ -327,6 +390,56 @@ public class SimConnectClient : IDisposable
             RequestId = data.dwRequestID
         });
     }
+
+    private void OnRecvFacilityData(
+        SimConnect sender, SIMCONNECT_RECV_FACILITY_DATA data)
+    {
+        try
+        {
+            switch ((SIMCONNECT_FACILITY_DATA_TYPE)data.Type)
+            {
+                case SIMCONNECT_FACILITY_DATA_TYPE.AIRPORT:
+                    var airport = (FacilityAirportData)data.Data[0];
+                    _logger.LogInformation(
+                        "🏢 Facility API airport: {Name} " +
+                        "({Lat:F4}, {Lon:F4}), {Runways} runways",
+                        airport.Name, airport.Latitude,
+                        airport.Longitude, airport.RunwayCount);
+                    break;
+                case SIMCONNECT_FACILITY_DATA_TYPE.RUNWAY:
+                    var runway = (FacilityRunwayData)data.Data[0];
+                    _logger.LogInformation(
+                        "🏢 Facility API runway {Primary}/{Secondary}: " +
+                        "{Length:F0} m x {Width:F0} m, heading {Heading:F0}",
+                        RunwayEndName(runway.PrimaryNumber,
+                                      runway.PrimaryDesignator),
+                        RunwayEndName(runway.SecondaryNumber,
+                                      runway.SecondaryDesignator),
+                        runway.LengthMeters, runway.WidthMeters,
+                        runway.Heading);
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Facility data parse failed");
+        }
+    }
+
+    private void OnRecvFacilityDataEnd(
+        SimConnect sender, SIMCONNECT_RECV_FACILITY_DATA_END data)
+    {
+        _logger.LogInformation("🏢 Facility API: airport data complete");
+    }
+
+    private static string RunwayEndName(int number, int designator) =>
+        number.ToString("00") + designator switch
+        {
+            1 => "L",
+            2 => "R",
+            3 => "C",
+            _ => ""
+        };
 
     private void OnRecvSimobjectData(SimConnect sender, SIMCONNECT_RECV_SIMOBJECT_DATA data)
     {

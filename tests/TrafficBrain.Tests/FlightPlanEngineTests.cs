@@ -230,40 +230,4 @@ public class FlightPlanEngineTests
         Assert.Null(ias);
         Assert.Equal(0.78, mach!.Value, 2);
     }
-
-    [Fact]
-    public void SimBriefOfp_ParsesSummaryAndBuildsPlan()
-    {
-        const string json = """
-        {
-          "general": {"route": "SIDAA UL110 FIXAA STAR1",
-                      "costindex": "20", "initial_altitude": "35000",
-                      "sid_ident": "TEST1A", "star_ident": "TEST2B"},
-          "origin": {"icao_code": "AAAA", "plan_rwy": "06R"},
-          "destination": {"icao_code": "BBBB", "plan_rwy": "32L"},
-          "fuel": {"plan_ramp": "8500", "enroute_burn": "4200"},
-          "weights": {"est_tow": "68000", "est_ldw": "63800"},
-          "navlog": [
-            {"ident": "SIDAA", "type": "wpt", "stage": "CLB",
-             "via_airway": "DCT", "pos_lat": "41.35", "pos_long": "2.15",
-             "altitude_feet": "5000", "true_airspeed": "250"},
-            {"ident": "TOC", "type": "ltlg", "stage": "CLB",
-             "pos_lat": "41.0", "pos_long": "1.0",
-             "altitude_feet": "35000"},
-            {"ident": "FIXAA", "type": "wpt", "stage": "CRZ",
-             "via_airway": "UL110", "pos_lat": "40.8", "pos_long": "-1.0",
-             "altitude_feet": "35000", "true_airspeed": "455"}
-          ]
-        }
-        """;
-        var summary = SimBriefOfp.ParseSummary(json);
-        Assert.Equal("AAAA", summary.OriginIdent);
-        Assert.Equal(8500, summary.BlockFuelKg);
-        var plan = SimBriefOfp.ToFlightPlan(
-            json, Origin, Destination, DepartureRunway, ArrivalRunway);
-        Assert.Contains(plan.Legs, l => l.Name == "FIXAA" &&
-                                        l.ViaAirway == "UL110");
-        Assert.DoesNotContain(plan.Legs, l => l.Name == "TOC");
-        Assert.Equal("FINAL", plan.Legs[plan.Legs.Count - 1].Name);
-    }
 }

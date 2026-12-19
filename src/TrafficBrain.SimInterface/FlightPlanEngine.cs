@@ -24,7 +24,7 @@ namespace TrafficBrain.SimInterface;
 ///
 /// Every plan also carries a dispatch OFP (DispatchPlanner): cost
 /// index, cruise levels with step climbs, TOC/TOD, fuel, weights and a
-/// navlog, modelled on a SimBrief OFP. Guidance flies the same
+/// navlog, computed locally. Guidance flies the same
 /// altitude/speed profile the OFP prints.
 ///
 /// Guidance is leg-based with fly-by sequencing, like ApproachEngine:
