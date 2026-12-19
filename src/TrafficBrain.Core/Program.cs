@@ -43,7 +43,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 41;
+    private const int TestNumber = 42;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -73,6 +73,7 @@ public class ProgramH4
     // Map state: world coordinates are metres east/north of the airport
     // reference point, with Y negated so north is up on the canvas.
     private static Canvas? _mapCanvas;
+    private static ComboBox? _runwayCombo;
     private static Canvas? _worldLayer;
     private static Ellipse? _aircraftMarker;
     private static Polyline? _routeLine;
@@ -208,9 +209,7 @@ public class ProgramH4
             {
                 Text = $"TrafficBrain H4 - Phase Testing\n\n" +
                        $"Airport: {_airportName} ({_airportIdent})\n" +
-                       $"Taxi graph: {_taxiGraph.NodeCount} nodes, " +
-                       $"{_taxiGraph.ComponentCount} component(s), " +
-                       $"{_taxiGraph.BridgeCount} bridge(s)\n\n" +
+                       "Taxi graph: waiting for MSFS layout\n\n" +
                        "Test phases (independent):\n" +
                        "  TAXI: Parking -> Hold short (A* route)\n" +
                        "  TAKEOFF: Threshold -> Airborne\n" +
@@ -289,6 +288,7 @@ public class ProgramH4
             // (wind, limits, length at this weight). The dropdown
             // further down is only for static spawn tests.
             var runwayCombo = new ComboBox { Width = 220, Margin = new Thickness(0, 0, 0, 6) };
+            _runwayCombo = runwayCombo;
             foreach (var r in _runwayEnds)
                 runwayCombo.Items.Add(
                     $"RWY {RunwayDesignator(r)}  hdg {r.Heading:F0}");
