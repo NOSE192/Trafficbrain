@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 58;
+    private const int TestNumber = 59;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -114,7 +114,7 @@ public class ProgramH4
 
             // Always next to the executable, wherever it is
             // launched from, so the log is findable.
-            var logPath = Path.Combine(
+            var logPath = System.IO.Path.Combine(
                 AppDomain.CurrentDomain.BaseDirectory, "logs",
                 "trafficbrain-" +
                 DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".log");
