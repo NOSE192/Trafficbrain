@@ -42,7 +42,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 26;
+    private const int TestNumber = 27;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -427,6 +427,7 @@ public class ProgramH4
                               ? ""
                               : $"OFP: {m.CurrentFlightPlan.Ofp.Summary()}\n")) +
                     $"Stand: {m.OriginStand}   State: {m.GetState()}\n" +
+                    $"{m.Profile.LoadSheet()}\n" +
                     $"Departure: {m.DepartureTime?.ToString("HH:mm") ?? "--:--"}   " +
                     $"Arrival: {m.ArrivalTime?.ToString("HH:mm") ?? "--:--"}\n" +
                     $"Speed: {m.GetSpeedKts():F0} kt   Alt: {m.GetAltitudeFt():F0} ft   " +
@@ -783,10 +784,20 @@ public class ProgramH4
 
             spawnStandButton.Click += (s, e) =>
             {
-                var node = _taxiGraph?.Nodes.FirstOrDefault(n => n.ParkingId.HasValue)
-                           ?? _taxiGraph?.Nodes.FirstOrDefault();
+                var ranked = _parkings == null
+                    ? new List<Parking>()
+                    : StandAllocator.RankedStands(
+                        _parkings, AircraftInstance.DefaultA320);
+                var stand = ranked.FirstOrDefault();
+                var node = stand == null
+                    ? _taxiGraph?.Nodes.FirstOrDefault(n => n.ParkingId.HasValue)
+                    : _taxiGraph?.Nodes.FirstOrDefault(
+                        n => n.ParkingId == stand.ParkingId);
                 if (node != null)
-                    SpawnStatic(node.Latitude, node.Longitude, 90, $"stand {node.NodeId}");
+                    SpawnStatic(node.Latitude, node.Longitude,
+                        stand?.Heading ?? 90,
+                        stand == null ? $"stand {node.NodeId}"
+                                      : $"stand {StandAllocator.Describe(stand)}");
             };
 
             spawnTaxiwayButton.Click += (s, e) =>
@@ -813,14 +824,24 @@ public class ProgramH4
                 if (_phaseRunning || _taxiGraph == null || _aircraftManager == null) return;
                 if (_runwayEnds.Count == 0) return;
                 var rwySel = _runwayEnds[Math.Clamp(runwayCombo.SelectedIndex, 0, _runwayEnds.Count - 1)];
-                var route = FindTestTaxiRoute(_taxiGraph, rwySel.Lat, rwySel.Lon,
+                // This flight's aircraft and load: every GATE->GATE
+                // weighs different, so VR, VAPP, acceleration, climb
+                // and gust response differ too.
+                var aircraft = new AircraftInstance(
+                    AircraftTypeProfile.A320Neo,
+                    FlightLoad.Random(AircraftTypeProfile.A320Neo,
+                                      new Random(), sectorKm: 300));
+                Log.Information("🧾 Load sheet: {Sheet}", aircraft.LoadSheet());
+                LogRunwaySuitability(rwySel, aircraft);
+                var route = FindTestTaxiRoute(_taxiGraph, aircraft,
+                                              rwySel.Lat, rwySel.Lon,
                                               rwySel.Heading);
                 if (route == null)
                 {
                     statusText.Text += "\n\nNo route/runway for GATE→GATE.";
                     return;
                 }
-                var (path, startNode, endNode) = route.Value;
+                var (path, startNode, endNode, stand) = route.Value;
                 var rwy = rwySel;
                 // Pathfind INTO the runway: hold-short -> centreline
                 // node 150 m past threshold, over real taxiway/runway
@@ -835,7 +856,10 @@ public class ProgramH4
                             n.Latitude, n.Longitude, entryLat, entryLon))
                         .FirstOrDefault();
                     var entryPath = entryNode == null ? null
-                        : _runwayGraph.FindPathNodes(endNode.NodeId, entryNode.NodeId);
+                        : _runwayGraph.FindPathNodes(
+                            endNode.NodeId, entryNode.NodeId,
+                            aircraft.Type.MinimumTaxiwayWidthMeters,
+                            30.0 * aircraft.Type.WingspanMeters / 35.8);
                     if (entryPath is { Count: > 1 })
                     {
                         path = path.Concat(entryPath.Skip(1)).ToList();
@@ -854,7 +878,10 @@ public class ProgramH4
                 var m = _aircraftManager;
                 m.Despawn();
                 m.FullPattern = true;
-                m.OriginStand = startNode.NodeId;
+                m.Profile = aircraft;
+                m.OriginStand = stand == null
+                    ? startNode.NodeId
+                    : StandAllocator.Describe(stand);
                 // Flight plan for this flight: local circuit from the
                 // selected runway back to the same runway, built only
                 // from DB airport/runway data. Climb/Cruise follow its
@@ -885,7 +912,7 @@ public class ProgramH4
                 CentreMapOn(path[0].Latitude, path[0].Longitude, pixelsPerMeter: 0.08);
                 m.SpawnAtParking(path[0].Latitude, path[0].Longitude, heading);
                 BeginPhase(Phase.Pattern,
-                    $"GATE→GATE: stand {startNode.NodeId} → taxi via {string.Join(", ", _taxiGraph.RouteTaxiwayNames(path))} → {rwy.Name} → circuit → land → stand\n" +
+                    $"GATE→GATE: stand {m.OriginStand} → taxi via {string.Join(", ", _taxiGraph.RouteTaxiwayNames(path))} → {rwy.Name} → circuit → land → stand\n" +
                     $"Flight plan: {flightPlan.Summary()}\n" +
                     $"OFP navlog: {string.Join(" | ", flightPlan.Ofp!.NavLog.Select(n => $"{n.Fix} {n.Stage} {n.AltitudeFt:F0}ft {n.TrueAirspeedKts:F0}kt"))}");
                 ScheduleStart(() => m.StartTaxiOut());
@@ -898,7 +925,12 @@ public class ProgramH4
             {
                 if (_phaseRunning || _taxiGraph == null || _aircraftManager == null) return;
 
-                var route = FindTestTaxiRoute(_taxiGraph);
+                var aircraft = new AircraftInstance(
+                    AircraftTypeProfile.A320Neo,
+                    FlightLoad.Random(AircraftTypeProfile.A320Neo,
+                                      new Random(), sectorKm: 300));
+                Log.Information("🧾 Load sheet: {Sheet}", aircraft.LoadSheet());
+                var route = FindTestTaxiRoute(_taxiGraph, aircraft);
                 if (route == null)
                 {
                     statusText.Text += "\n\nNo parking -> hold-short route found. " +
@@ -906,7 +938,7 @@ public class ProgramH4
                     return;
                 }
 
-                var (path, startNode, endNode) = route.Value;
+                var (path, startNode, endNode, stand) = route.Value;
                 var heading = Bearing(path[0].Latitude, path[0].Longitude,
                                       path[Math.Min(2, path.Count - 1)].Latitude,
                                       path[Math.Min(2, path.Count - 1)].Longitude);
@@ -915,6 +947,10 @@ public class ProgramH4
                     startNode.NodeId, startNode.NodeType, endNode.NodeId, endNode.NodeType, path.Count);
 
                 _aircraftManager.Despawn();
+                _aircraftManager.Profile = aircraft;
+                _aircraftManager.OriginStand = stand == null
+                    ? startNode.NodeId
+                    : StandAllocator.Describe(stand);
                 _aircraftManager.SetTaxiPath(path);
                 DrawRoute(path);
                 CentreMapOn(path[0].Latitude, path[0].Longitude, pixelsPerMeter: 0.15);
@@ -1184,15 +1220,50 @@ public class ProgramH4
 
     // ------------------------------------------------------------ taxi route
 
-    private static (List<TaxiNode> Path, TaxiNode Start, TaxiNode End)? FindTestTaxiRoute(
-        PreparedTaxiGraph graph, double? nearLat = null, double? nearLon = null,
+    private static (List<TaxiNode> Path, TaxiNode Start, TaxiNode End,
+        Parking? Stand)? FindTestTaxiRoute(
+        PreparedTaxiGraph graph, AircraftInstance aircraft,
+        double? nearLat = null, double? nearLon = null,
         double? runwayHeadingDeg = null)
     {
         var random = new Random();
-        var starts = graph.Nodes
-            .Where(n => n.NodeType == "P" || n.ParkingId.HasValue)
-            .OrderBy(_ => random.Next())
-            .ToList();
+        // Stand allocation by role and size: an A320 only spawns on
+        // passenger gates that fit its wingspan, smallest sufficient
+        // first so heavy gates stay free. Random among the best few
+        // so tests do not always use the same stand.
+        var ranked = _parkings == null
+            ? new List<Parking>()
+            : StandAllocator.RankedStands(_parkings, aircraft);
+        var nodeByParking = graph.Nodes
+            .Where(n => n.ParkingId.HasValue)
+            .GroupBy(n => n.ParkingId!.Value)
+            .ToDictionary(g => g.Key, g => g.First());
+        var standByNode = new Dictionary<string, Parking>();
+        var starts = new List<TaxiNode>();
+        foreach (var stand in ranked.Take(24).OrderBy(_ => random.Next()))
+        {
+            if (!nodeByParking.TryGetValue(stand.ParkingId, out var node))
+                continue;
+            starts.Add(node);
+            standByNode[node.NodeId] = stand;
+        }
+        Log.Information(
+            "🅿 Stand allocation for {Type} (span {Span:F1} m, needs " +
+            "r>={Radius:F1} m): {Compatible} compatible of {Total} parkings; " +
+            "best: {Best}",
+            aircraft.Type.IcaoType, aircraft.Type.WingspanMeters,
+            aircraft.Type.RequiredStandRadiusMeters,
+            ranked.Count, _parkings?.Count ?? 0,
+            string.Join(", ", ranked.Take(5).Select(StandAllocator.Describe)));
+        if (starts.Count == 0)
+        {
+            Log.Warning("No compatible stand for {Type}; falling back to " +
+                        "any parking node", aircraft.Type.IcaoType);
+            starts = graph.Nodes
+                .Where(n => n.NodeType == "P" || n.ParkingId.HasValue)
+                .OrderBy(_ => random.Next())
+                .ToList();
+        }
         var holdShorts = graph.Nodes
             .Where(n => n.NodeType == "HSND")
             .ToList();
@@ -1219,7 +1290,8 @@ public class ProgramH4
 
         // Prefer a route long enough to judge taxiway following, but not a
         // full airport tour. Fall back to any route that exists.
-        (List<TaxiNode> Path, TaxiNode Start, TaxiNode End)? fallback = null;
+        (List<TaxiNode> Path, TaxiNode Start, TaxiNode End, Parking? Stand)?
+            fallback = null;
 
         foreach (var start in starts.Take(40))
         {
@@ -1257,17 +1329,22 @@ public class ProgramH4
 
             foreach (var (end, _) in candidates)
             {
-                var path = graph.FindPathNodes(start.NodeId, end.NodeId);
+                var path = graph.FindPathNodes(
+                    start.NodeId, end.NodeId,
+                    aircraft.Type.MinimumTaxiwayWidthMeters,
+                    30.0 * aircraft.Type.WingspanMeters / 35.8);
                 if (path is not { Count: >= 2 }) continue;
 
                 var length = PathLengthMeters(path);
-                fallback ??= (path, start, end);
+                fallback ??= (path, start, end,
+                    standByNode.GetValueOrDefault(start.NodeId));
 
                 if (length is > 700 and < 4000)
                 {
                     Log.Information("Taxi route {Start} -> {End}: {Length:F0} m, {Count} nodes",
                                     start.NodeId, end.NodeId, length, path.Count);
-                    return (path, start, end);
+                    return (path, start, end,
+                        standByNode.GetValueOrDefault(start.NodeId));
                 }
             }
         }
@@ -1278,6 +1355,40 @@ public class ProgramH4
                             fallback.Value.Path.Count);
 
         return fallback;
+    }
+
+    // Runway suitability for this flight at its actual weight: wind
+    // components against the type limits and length against the
+    // distance this load needs. Logged, not enforced, while Jon
+    // picks the runway manually for tests; ATC will enforce later.
+    private static void LogRunwaySuitability(
+        (string Name, double Lat, double Lon, double Heading, double Length) rwy,
+        AircraftInstance aircraft)
+    {
+        var manager = _aircraftManager;
+        var windDir = manager?.WindDirectionDeg ?? 0;
+        var windKt = (manager?.WindSpeedKt ?? 0) + (manager?.WindGustKt ?? 0);
+        var rel = (windDir - rwy.Heading) * Math.PI / 180.0;
+        var headwind = windKt * Math.Cos(rel);
+        var crosswind = Math.Abs(windKt * Math.Sin(rel));
+        // DB runway length units vary by source; >6000 can only be feet.
+        var lengthMeters = rwy.Length > 6000 ? rwy.Length * 0.3048 : rwy.Length;
+        Log.Information(
+            "🛬 Runway {Name} hdg {Heading:F0}: wind {WindDir:F0}°/{WindKt:F0} kt " +
+            "-> head {Head:F0} kt, cross {Cross:F0} kt (limits tail {Tail:F0}, " +
+            "cross {CrossLimit:F0}); length {Length:F0} m vs required " +
+            "TO {To:F0} m / LDG {Ldg:F0} m at this weight{Warning}",
+            rwy.Name, rwy.Heading, windDir, windKt, headwind, crosswind,
+            aircraft.Type.MaxTailwindKts, aircraft.Type.MaxCrosswindKts,
+            lengthMeters, aircraft.RequiredTakeoffDistanceMeters,
+            aircraft.RequiredLandingDistanceMeters,
+            headwind < -aircraft.Type.MaxTailwindKts
+                ? "  ⚠ TAILWIND OVER LIMIT"
+                : crosswind > aircraft.Type.MaxCrosswindKts
+                    ? "  ⚠ CROSSWIND OVER LIMIT"
+                    : lengthMeters < aircraft.RequiredTakeoffDistanceMeters
+                        ? "  ⚠ SHORT FOR THIS WEIGHT"
+                        : "");
     }
 
     // Signed cross-track distance (metres) of a point from the runway

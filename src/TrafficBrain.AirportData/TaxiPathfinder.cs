@@ -64,7 +64,7 @@ public sealed class PreparedTaxiGraph
 {
     private readonly Dictionary<string, TaxiNode> _nodes;
     private readonly Dictionary<string, string> _canonicalOf;
-    private readonly Dictionary<string, List<(string To, double Cost, string? Name)>> _adjacency;
+    private readonly Dictionary<string, List<(string To, double Cost, string? Name, double Width)>> _adjacency;
     private readonly ILogger? _logger;
 
     public int NodeCount => _nodes.Count;
@@ -79,7 +79,7 @@ public sealed class PreparedTaxiGraph
     private PreparedTaxiGraph(
         Dictionary<string, TaxiNode> nodes,
         Dictionary<string, string> canonicalOf,
-        Dictionary<string, List<(string To, double Cost, string? Name)>> adjacency,
+        Dictionary<string, List<(string To, double Cost, string? Name, double Width)>> adjacency,
         ILogger? logger,
         int mergedNodeCount,
         int componentCount,
@@ -187,12 +187,14 @@ public sealed class PreparedTaxiGraph
         var mergedCount = nodeList.Count - canonicalNodes.Count;
 
         // ---- 2. Adjacency (undirected taxi geometry, no runway edges) ----
-        var adjacency = new Dictionary<string, List<(string To, double Cost, string? Name)>>();
-        void AddArc(string from, string to, double cost, string? name = null)
+        var adjacency = new Dictionary<string, List<(string To, double Cost, string? Name, double Width)>>();
+        void AddArc(string from, string to, double cost, string? name = null,
+                    double width = 0)
         {
             if (!adjacency.TryGetValue(from, out var list))
-                adjacency[from] = list = new List<(string, double, string?)>();
-            list.Add((to, cost, name));
+                adjacency[from] = list =
+                    new List<(string, double, string?, double)>();
+            list.Add((to, cost, name, width));
         }
 
         var runwayEdgesSkipped = 0;
@@ -232,9 +234,9 @@ public sealed class PreparedTaxiGraph
                 edge.PathType.Contains("PATH", StringComparison.OrdinalIgnoreCase))
                 cost *= 1.5;
 
-            AddArc(from, to, cost, name);
+            AddArc(from, to, cost, name, edge.Width);
             if (!respectEdgeDirection)
-                AddArc(to, from, cost, name);
+                AddArc(to, from, cost, name, edge.Width);
         }
 
         // ---- 3. Components + shortest-gap bridging ----
@@ -245,7 +247,7 @@ public sealed class PreparedTaxiGraph
 
         var componentOf = new UnionFind(canonicalIds.Count);
         foreach (var (from, arcs) in adjacency)
-            foreach (var (to, _, _) in arcs)
+            foreach (var (to, _, _, _) in arcs)
                 componentOf.Union(canonicalIndex[from], canonicalIndex[to]);
 
         int CountComponents() =>
@@ -368,8 +370,15 @@ public sealed class PreparedTaxiGraph
         return canonical != null && _nodes.TryGetValue(canonical, out node!);
     }
 
-    /// <summary>A* over the prepared graph. Returns canonical node ids.</summary>
-    public List<string>? FindPath(string startNodeId, string endNodeId)
+    /// A* over the prepared graph. Returns canonical node ids.
+    /// Size-aware: taxiways narrower than the aircraft's ICAO code
+    /// needs are heavily penalised (an A380 does not taxi where an
+    /// A320 does), and changing taxiway costs more for bigger
+    /// aircraft, whose turns are wider and slower.
+    public List<string>? FindPath(
+        string startNodeId, string endNodeId,
+        double minimumTaxiwayWidthMeters = 0,
+        double taxiwayChangePenaltyMeters = 30.0)
     {
         var start = CanonicalId(startNodeId);
         var end = CanonicalId(endNodeId);
@@ -414,7 +423,7 @@ public sealed class PreparedTaxiGraph
 
             if (!_adjacency.TryGetValue(current.Node, out var arcs)) continue;
 
-            foreach (var (neighbor, cost, name) in arcs)
+            foreach (var (neighbor, cost, name, width) in arcs)
             {
                 if (!_nodes.ContainsKey(neighbor)) continue;
                 var next = (neighbor, name);
@@ -423,7 +432,13 @@ public sealed class PreparedTaxiGraph
                 var step = cost;
                 if (current.Via != null && name != null &&
                     !string.Equals(current.Via, name, StringComparison.OrdinalIgnoreCase))
-                    step += 30.0; // taxiway change penalty (metres equiv.)
+                    step += taxiwayChangePenaltyMeters;
+                // Narrow taxiway for this size class: avoid unless
+                // there is no other way. Width 0 means unknown data
+                // (apron connectors), not a narrow taxiway.
+                if (minimumTaxiwayWidthMeters > 0 && width > 0 &&
+                    width < minimumTaxiwayWidthMeters)
+                    step *= 8.0;
 
                 var tentative = gScore[current] + step;
                 if (!gScore.TryGetValue(next, out var known) || tentative < known)
@@ -441,9 +456,14 @@ public sealed class PreparedTaxiGraph
     }
 
     /// <summary>A* returning the nodes themselves, ready for SetTaxiPath.</summary>
-    public List<TaxiNode>? FindPathNodes(string startNodeId, string endNodeId)
+    public List<TaxiNode>? FindPathNodes(
+        string startNodeId, string endNodeId,
+        double minimumTaxiwayWidthMeters = 0,
+        double taxiwayChangePenaltyMeters = 30.0)
     {
-        var ids = FindPath(startNodeId, endNodeId);
+        var ids = FindPath(startNodeId, endNodeId,
+                           minimumTaxiwayWidthMeters,
+                           taxiwayChangePenaltyMeters);
         return ids?.Select(id => _nodes[id]).ToList();
     }
 
