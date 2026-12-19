@@ -1094,6 +1094,43 @@ public class AircraftManager
         Set(32, AircraftLight.Logo);
     }
 
+    // Advance past every waypoint reached OR passed abeam. Capturing
+    // only within 15 m orbited for 88 s in the Test 56 runway exit:
+    // ground turn radius is ~25-44 m, so a corner cut wider than
+    // 15 m leaves the waypoint behind and pure pursuit circles it.
+    // Test 58 fixed RunwayExit only; taxi-out and taxi-in kept the
+    // same 15 m capture and the same latent orbit on a sharp corner.
+    // The final node is precise when it is the stand (park on it),
+    // but passable when behind for holding/await points, where
+    // already being past it is exactly where the next state starts.
+    private void AdvancePastReachedWaypoints(bool passFinalWhenBehind)
+    {
+        if (_taxiPath == null) return;
+        while (_currentWaypointIndex < _taxiPath.Count)
+        {
+            var wp = _taxiPath[_currentWaypointIndex];
+            var d = Distance(_currentLat, _currentLon,
+                             wp.Latitude, wp.Longitude);
+            if (d < WAYPOINT_REACHED_METERS)
+            {
+                _currentWaypointIndex++;
+                continue;
+            }
+            var isFinal = _currentWaypointIndex + 1 >= _taxiPath.Count;
+            if (isFinal && !passFinalWhenBehind) break;
+            var passed = !isFinal && Distance(
+                _currentLat, _currentLon,
+                _taxiPath[_currentWaypointIndex + 1].Latitude,
+                _taxiPath[_currentWaypointIndex + 1].Longitude) < d;
+            var behind = Math.Abs(WrapAngle(
+                Bearing(_currentLat, _currentLon,
+                        wp.Latitude, wp.Longitude) -
+                _currentHeading)) > 100.0 && d < 80.0;
+            if (!passed && !behind) break;
+            _currentWaypointIndex++;
+        }
+    }
+
     private void UpdateTaxiOut(double dt)
     {
         if (_taxiPath == null || _currentWaypointIndex >= _taxiPath.Count)
@@ -1124,22 +1161,11 @@ public class AircraftManager
             return;
         }
         
+        AdvancePastReachedWaypoints(passFinalWhenBehind: true);
+        if (_currentWaypointIndex >= _taxiPath.Count)
+            return;  // Will transition next frame
         var waypoint = _taxiPath[_currentWaypointIndex];
-        var dist = Distance(_currentLat, _currentLon, waypoint.Latitude, waypoint.Longitude);
-        
-        if (dist < WAYPOINT_REACHED_METERS)
-        {
-            _currentWaypointIndex++;
-            if (_currentWaypointIndex < _taxiPath.Count)
-            {
-                waypoint = _taxiPath[_currentWaypointIndex];
-            }
-            else
-            {
-                return;  // Will transition next frame
-            }
-        }
-        
+
         // Move toward waypoint, slowing for turns
         var bearing = Bearing(_currentLat, _currentLon, waypoint.Latitude, waypoint.Longitude);
         MoveToward(waypoint.Latitude, waypoint.Longitude, bearing, TaxiSpeedForTurn(bearing), dt, onGround: true);
@@ -1905,31 +1931,7 @@ public class AircraftManager
                 "⏸ Holding at await point, requesting stand assignment");
             return;
         }
-        // Advance past every waypoint reached OR passed abeam.
-        // Capturing only within 15 m orbited for 88 s in the
-        // Test 56 log: at 12+ kt the ground turn radius is
-        // ~44 m, so a corner cut wider than 15 m leaves the
-        // waypoint behind and the aircraft circles it forever.
-        while (_currentWaypointIndex < _taxiPath.Count)
-        {
-            var wp = _taxiPath[_currentWaypointIndex];
-            var d = Distance(_currentLat, _currentLon,
-                             wp.Latitude, wp.Longitude);
-            var passed = false;
-            if (_currentWaypointIndex + 1 < _taxiPath.Count)
-            {
-                var next = _taxiPath[_currentWaypointIndex + 1];
-                passed = Distance(_currentLat, _currentLon,
-                                  next.Latitude, next.Longitude) < d;
-            }
-            var behind = Math.Abs(WrapAngle(
-                Bearing(_currentLat, _currentLon,
-                        wp.Latitude, wp.Longitude) -
-                _currentHeading)) > 100.0 && d < 80.0;
-            if (d >= WAYPOINT_REACHED_METERS && !passed && !behind)
-                break;
-            _currentWaypointIndex++;
-        }
+        AdvancePastReachedWaypoints(passFinalWhenBehind: true);
         if (_currentWaypointIndex >= _taxiPath.Count) return;
         var waypoint = _taxiPath[_currentWaypointIndex];
         var bearing = Bearing(_currentLat, _currentLon,
@@ -1985,22 +1987,12 @@ public class AircraftManager
             return;
         }
         
+        // Intermediate corners pass abeam like the runway exit;
+        // the final stand node stays precise so it parks on it.
+        AdvancePastReachedWaypoints(passFinalWhenBehind: false);
+        if (_currentWaypointIndex >= _taxiPath.Count) return;
         var waypoint = _taxiPath[_currentWaypointIndex];
-        var dist = Distance(_currentLat, _currentLon, waypoint.Latitude, waypoint.Longitude);
-        
-        if (dist < WAYPOINT_REACHED_METERS)
-        {
-            _currentWaypointIndex++;
-            if (_currentWaypointIndex < _taxiPath.Count)
-            {
-                waypoint = _taxiPath[_currentWaypointIndex];
-            }
-            else
-            {
-                return;
-            }
-        }
-        
+
         var bearing = Bearing(_currentLat, _currentLon, waypoint.Latitude, waypoint.Longitude);
         MoveToward(waypoint.Latitude, waypoint.Longitude, bearing, TaxiSpeedForTurn(bearing), dt, onGround: true);
     }
@@ -2366,6 +2358,7 @@ public class AircraftManager
             _missedApproachRejoin = false;
             ActiveFlightPlanLeg = "-";
             ArrivalTaxiPath = null;
+            _precomputedStand = null;
             _approach = null;
             _downwindPoint = null;
             _basePoint = null;
