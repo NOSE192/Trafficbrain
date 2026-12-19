@@ -43,7 +43,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 39;
+    private const int TestNumber = 40;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -912,7 +912,14 @@ public class ProgramH4
                         ? _runwayGraph.Nodes.Where(
                             n => runwayNodeIds.Contains(n.NodeId))
                         : _runwayGraph.Nodes;
+                    // On the centreline, not just incident to a
+                    // runway edge: crossing links touch the runway
+                    // at its edge and the entry path then overshoots
+                    // across it to the far taxiway.
                     var entryNode = entryCandidates
+                        .Where(n => Math.Abs(RunwaySideMeters(
+                            n.Latitude, n.Longitude,
+                            rwy.Lat, rwy.Lon, rwy.Heading)) < 30.0)
                         .OrderBy(n => PreparedTaxiGraph.DistanceMeters(
                             n.Latitude, n.Longitude, entryLat, entryLon))
                         .FirstOrDefault();
@@ -1289,6 +1296,33 @@ public class ProgramH4
     private static void ApplyFacilityLayout(
         SimConnectClient.FacilityAirportLayout layout)
     {
+        // Full Facility Data: runways, airport reference and ground
+        // altitude also come from MSFS, so nothing about the
+        // airport layout depends on the Little Navmap database
+        // once the layout arrives. Thresholds are centre ±
+        // half-length along the runway heading.
+        if (layout.Runways.Count > 0)
+        {
+            _runwayEnds.Clear();
+            foreach (var rwy in layout.Runways)
+            {
+                var (pLat, pLon) = OffsetMeters(
+                    rwy.CenterLatitude, rwy.CenterLongitude,
+                    rwy.Heading + 180.0, rwy.LengthMeters / 2.0);
+                var (sLat, sLon) = OffsetMeters(
+                    rwy.CenterLatitude, rwy.CenterLongitude,
+                    rwy.Heading, rwy.LengthMeters / 2.0);
+                _runwayEnds.Add((rwy.PrimaryName, pLat, pLon,
+                                 rwy.Heading, rwy.LengthMeters));
+                _runwayEnds.Add((rwy.SecondaryName, sLat, sLon,
+                                 (rwy.Heading + 180.0) % 360.0,
+                                 rwy.LengthMeters));
+            }
+        }
+        _originLat = layout.Latitude;
+        _originLon = layout.Longitude;
+        if (layout.AltitudeMeters > 0)
+            _groundAltitudeFt = layout.AltitudeMeters * 3.28084;
         var nodes = new Dictionary<string, TaxiNode>();
         foreach (var point in layout.Points)
         {
@@ -1705,6 +1739,11 @@ public class ProgramH4
     private static string RunwayDesignator(
         (string Name, double Lat, double Lon, double Heading, double Length) rwy)
     {
+        // Facility Data names the ends directly (06R/24L); only
+        // database-era internal names need the navdata lookup.
+        if (!string.IsNullOrWhiteSpace(rwy.Name) &&
+            !rwy.Name.StartsWith("RWY", StringComparison.Ordinal))
+            return rwy.Name;
         var fromNav = _navData?.FindRunwayEndName(
             _airport?.Ident ?? "LEBL", rwy.Lat, rwy.Lon);
         if (!string.IsNullOrWhiteSpace(fromNav)) return fromNav;

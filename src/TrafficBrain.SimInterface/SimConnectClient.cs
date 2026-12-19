@@ -61,6 +61,7 @@ public class SimConnectClient : IDisposable
         public string Name;
         public double Latitude;
         public double Longitude;
+        public double AltitudeMeters;
         public int RunwayCount;
         public int TaxiPointCount;
         public int TaxiParkingCount;
@@ -71,6 +72,8 @@ public class SimConnectClient : IDisposable
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     private struct FacilityRunwayData
     {
+        public double CenterLatitude;
+        public double CenterLongitude;
         public float Heading;
         public float LengthMeters;
         public float WidthMeters;
@@ -175,14 +178,21 @@ public class SimConnectClient : IDisposable
         int Index, int Type, int Name, int Suffix, int Number,
         double Heading, double RadiusMeters,
         double Latitude, double Longitude);
+    public sealed record FacilityRunway(
+        string PrimaryName, string SecondaryName,
+        double CenterLatitude, double CenterLongitude,
+        double Heading, double LengthMeters, double WidthMeters);
     public sealed record FacilityAirportLayout(
         string Name, double Latitude, double Longitude,
+        double AltitudeMeters,
+        List<FacilityRunway> Runways,
         List<FacilityTaxiPoint> Points, List<FacilityTaxiPath> Paths,
         List<FacilityParking> Parkings, List<string> TaxiNames);
     public event Action<FacilityAirportLayout>? FacilityLayoutReceived;
 
     private string _facilityName = "";
-    private double _facilityLat, _facilityLon;
+    private double _facilityLat, _facilityLon, _facilityAltMeters;
+    private readonly List<FacilityRunway> _facilityRunways = new();
     private readonly List<FacilityTaxiPoint> _facilityPoints = new();
     private readonly List<FacilityTaxiPath> _facilityPaths = new();
     private readonly List<FacilityParking> _facilityParkings = new();
@@ -409,10 +419,10 @@ public class SimConnectClient : IDisposable
         // Facility Data definition: airport with nested runways.
         foreach (var field in new[]
                  {
-                     "OPEN AIRPORT", "NAME64", "LATITUDE", "LONGITUDE",
+                     "OPEN AIRPORT", "NAME64", "LATITUDE", "LONGITUDE", "ALTITUDE",
                      "N_RUNWAYS", "N_TAXI_POINTS", "N_TAXI_PARKINGS",
                      "N_TAXI_PATHS", "N_TAXI_NAMES",
-                     "OPEN RUNWAY", "HEADING", "LENGTH", "WIDTH",
+                     "OPEN RUNWAY", "LATITUDE", "LONGITUDE", "HEADING", "LENGTH", "WIDTH",
                      "PRIMARY_NUMBER", "PRIMARY_DESIGNATOR",
                      "SECONDARY_NUMBER", "SECONDARY_DESIGNATOR",
                      "CLOSE RUNWAY",
@@ -493,6 +503,8 @@ public class SimConnectClient : IDisposable
                     _facilityName = airport.Name;
                     _facilityLat = airport.Latitude;
                     _facilityLon = airport.Longitude;
+                    _facilityAltMeters = airport.AltitudeMeters;
+                    _facilityRunways.Clear();
                     _facilityPoints.Clear();
                     _facilityPaths.Clear();
                     _facilityParkings.Clear();
@@ -544,6 +556,14 @@ public class SimConnectClient : IDisposable
                                       runway.SecondaryDesignator),
                         runway.LengthMeters, runway.WidthMeters,
                         runway.Heading);
+                    _facilityRunways.Add(new FacilityRunway(
+                        RunwayEndName(runway.PrimaryNumber,
+                                      runway.PrimaryDesignator),
+                        RunwayEndName(runway.SecondaryNumber,
+                                      runway.SecondaryDesignator),
+                        runway.CenterLatitude, runway.CenterLongitude,
+                        runway.Heading, runway.LengthMeters,
+                        runway.WidthMeters));
                     break;
             }
         }
@@ -564,6 +584,8 @@ public class SimConnectClient : IDisposable
         if (_facilityPoints.Count > 0 && _facilityPaths.Count > 0)
             FacilityLayoutReceived?.Invoke(new FacilityAirportLayout(
                 _facilityName, _facilityLat, _facilityLon,
+                _facilityAltMeters,
+                new List<FacilityRunway>(_facilityRunways),
                 new List<FacilityTaxiPoint>(_facilityPoints),
                 new List<FacilityTaxiPath>(_facilityPaths),
                 new List<FacilityParking>(_facilityParkings),
