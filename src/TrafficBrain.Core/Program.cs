@@ -43,7 +43,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 40;
+    private const int TestNumber = 41;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -53,13 +53,13 @@ public class ProgramH4
     private static AircraftManager? _aircraftManager =>
         _fleet.Count == 0 ? null :
         _fleet[Math.Clamp(_selectedAircraft, 0, _fleet.Count - 1)];
-    private static Airport? _airport;
+    private static string _airportIdent = "LEBL";
+    private static string _airportName = "";
     private static List<Parking>? _parkings;
     private static Dictionary<string, TaxiNode>? _taxiNodes;
     private static List<TaxiEdge>? _taxiEdges;
     private static PreparedTaxiGraph? _taxiGraph;
     private static PreparedTaxiGraph? _runwayGraph;
-    private static NavDataRepository? _navData;
     private static readonly HashSet<int> _occupiedParkingIds = new();
 
     private static Phase _phase = Phase.None;
@@ -123,90 +123,17 @@ public class ProgramH4
 
             var loggerFactory = LoggerFactory.Create(builder => builder.AddSerilog(dispose: true));
 
-            var dbPath = configuration["AirportData:LittleNavmapDbPath"] ??
-                         @"C:\Users\User\AppData\Roaming\ABarthel\little_navmap_db\little_navmap_msfs24.sqlite";
-
-            var airportRepo = new AirportDataRepository(dbPath, loggerFactory.CreateLogger<AirportDataRepository>());
-            // Real navdata (waypoints, airways, SID/STAR) from the
-            // Little Navmap databases; Navigraph DB preferred.
-            _navData = new NavDataRepository(
-                dbPath, loggerFactory.CreateLogger<NavDataRepository>());
-            _navData.GetStats();
-            var testAirport = configuration["AirportData:TestAirport"] ?? "LEBL";
-
-            _airport = airportRepo.GetAirport(testAirport);
-            if (_airport == null)
-            {
-                Log.Error("Airport {Airport} not found!", testAirport);
-                MessageBox.Show($"Airport {testAirport} not found!", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
-                return;
-            }
-
-            _originLat = _airport.Latitude;
-            _originLon = _airport.Longitude;
-
-            Log.Information("Airport: {Name} ({Ident})", _airport.Name, _airport.Ident);
-
-            var taxiPaths = airportRepo.GetTaxiPaths(_airport.AirportId);
-            _parkings = airportRepo.GetParkings(_airport.AirportId);
-
-            var graphBuilder = new TaxiGraphBuilder(loggerFactory.CreateLogger<TaxiGraphBuilder>());
-            (_taxiNodes, _taxiEdges) = graphBuilder.BuildGraph(taxiPaths, _parkings);
-
-            Log.Information("Loaded: {Parkings} parkings, {Nodes} taxi nodes, {Edges} edges",
-                _parkings.Count, _taxiNodes.Count, _taxiEdges.Count);
-
-            // Repair + index the graph once. Diagnostics (merged nodes,
-            // components, bridges) go to the log; check them first if taxi
-            // routing still looks wrong.
-            var pathfinder = new TaxiPathfinder(loggerFactory.CreateLogger<TaxiPathfinder>());
-            _taxiGraph = pathfinder.Prepare(_taxiNodes, _taxiEdges);
-            // Second graph including runway edges, only to pathfind
-            // the entry segment hold-short -> runway centreline.
-            _runwayGraph = pathfinder.Prepare(_taxiNodes, _taxiEdges,
-                                              includeRunwayEdges: true);
-
-            _groundAltitudeFt = _airport.Altitude > 0 ? _airport.Altitude : 14.0;
-
-            foreach (var runway in airportRepo.GetRunways(_airport.AirportId))
-            {
-                var primaryHeading = Bearing(runway.PrimaryLatitude, runway.PrimaryLongitude,
-                                             runway.SecondaryLatitude, runway.SecondaryLongitude);
-                var endDistance = PreparedTaxiGraph.DistanceMeters(
-                    runway.PrimaryLatitude, runway.PrimaryLongitude,
-                    runway.SecondaryLatitude, runway.SecondaryLongitude);
-
-                if (runway.Length > 0 && Math.Abs(endDistance - runway.Length) > runway.Length * 0.2)
-                {
-                    Log.Warning(
-                        "Runway {RunwayId}: end-to-end distance {EndDistance:F0} m differs from " +
-                        "DB length {Length:F0} m; primary/secondary coordinates may not be thresholds",
-                        runway.RunwayId, endDistance, runway.Length);
-                }
-
-                _runwayEnds.Add(($"RWY{runway.RunwayId} primary",
-                                 runway.PrimaryLatitude, runway.PrimaryLongitude, primaryHeading,
-                                 runway.Length));
-                _runwayEnds.Add(($"RWY{runway.RunwayId} secondary",
-                                 runway.SecondaryLatitude, runway.SecondaryLongitude,
-                                 (primaryHeading + 180.0) % 360.0,
-                                 runway.Length));
-            }
-            Log.Information("Loaded {Count} runway ends, ground altitude {Alt:F0} ft",
-                            _runwayEnds.Count, _groundAltitudeFt);
-            if (_navData != null)
-            {
-                var procedures = _navData.GetProcedures(_airport.Ident);
-                Log.Information(
-                    "Procedures {Ident}: SID [{Sids}] STAR [{Stars}]",
-                    _airport.Ident,
-                    string.Join(", ", procedures
-                        .Where(pr => pr.Kind == "SID")
-                        .Select(pr => pr.Name).Distinct().Take(12)),
-                    string.Join(", ", procedures
-                        .Where(pr => pr.Kind == "STAR")
-                        .Select(pr => pr.Name).Distinct().Take(12)));
-            }
+            // Full Facility Data reset: no airport database at all.
+            // Runways, taxi points/paths, parkings and names are
+            // requested from MSFS on connect and the graph is built
+            // from that layout only, so it always matches the
+            // installed scenery. Until it arrives there is no
+            // graph and GATE-to-GATE waits.
+            _airportIdent =
+                configuration["AirportData:TestAirport"] ?? "LEBL";
+            Log.Information(
+                "Airport {Ident}: waiting for MSFS Facility Data layout",
+                _airportIdent);
 
             _simConnect = new SimConnectClient(loggerFactory.CreateLogger<SimConnectClient>(), "TrafficBrain-H4");
             var firstManager = new AircraftManager(
@@ -280,7 +207,7 @@ public class ProgramH4
             var statusText = new TextBlock
             {
                 Text = $"TrafficBrain H4 - Phase Testing\n\n" +
-                       $"Airport: {_airport.Name} ({_airport.Ident})\n" +
+                       $"Airport: {_airportName} ({_airportIdent})\n" +
                        $"Taxi graph: {_taxiGraph.NodeCount} nodes, " +
                        $"{_taxiGraph.ComponentCount} component(s), " +
                        $"{_taxiGraph.BridgeCount} bridge(s)\n\n" +
@@ -706,7 +633,7 @@ public class ProgramH4
             {
                 // Facility Data: airport layout straight from MSFS.
                 _simConnect.RequestAirportFacilityData(
-                    _airport?.Ident ?? "LEBL");
+                    _airportIdent);
                 try { OnConnected(); }
                 catch (Exception ex) { Log.Error(ex, "Failed to handle Connected event"); }
             };
@@ -928,7 +855,8 @@ public class ProgramH4
                             endNode.NodeId, entryNode.NodeId,
                             aircraft.Type.MinimumTaxiwayWidthMeters,
                             5.0 * aircraft.Type.WingspanMeters / 35.8);
-                    if (entryPath is { Count: > 1 })
+                    if (entryPath is { Count: > 1 } &&
+                        CountRunwayCrossings(entryPath) <= 1)
                     {
                         path = path.Concat(entryPath.Skip(1)).ToList();
                         Log.Information("Runway entry path: {Count} nodes to {Entry}",
@@ -961,14 +889,12 @@ public class ProgramH4
                 // legs (DEP01 -> XWIND -> DWIND) and hand over to the
                 // approach states; taxi/takeoff/landing are unchanged.
                 var planAirport = new FlightPlanAirport(
-                    _airport?.Ident ?? "LEBL",
-                    _airport?.Latitude ?? rwy.Lat,
-                    _airport?.Longitude ?? rwy.Lon,
+                    _airportIdent,
+                    _originLat,
+                    _originLon,
                     _groundAltitudeFt);
-                var runwayDesignator = _navData?.FindRunwayEndName(
-                    planAirport.Ident, rwy.Lat, rwy.Lon);
                 var planRunway = new FlightPlanRunway(
-                    runwayDesignator ?? rwy.Name.Split(' ')[0],
+                    RunwayDesignator(rwy),
                     rwy.Lat, rwy.Lon, rwy.Heading, rwy.Length);
                 var flightPlan = FlightPlanEngine.Create(
                     new FlightPlanRequest(
@@ -1118,7 +1044,7 @@ public class ProgramH4
 
                 statusText.Text =
                     $"TrafficBrain H4 - Phase Testing\n\n" +
-                    $"Airport: {_airport.Name} ({_airport.Ident})\n\n" +
+                    $"Airport: {_airportName} ({_airportIdent})\n\n" +
                     "SimConnect connected! Select a phase to test.";
                 stateText.Text = "State: Not started";
                 coordText.Text = "Position: --";
@@ -1319,6 +1245,7 @@ public class ProgramH4
                                  rwy.LengthMeters));
             }
         }
+        _airportName = layout.Name;
         _originLat = layout.Latitude;
         _originLon = layout.Longitude;
         if (layout.AltitudeMeters > 0)
@@ -1583,8 +1510,8 @@ public class ProgramH4
                             end.Latitude, end.Longitude,
                             nearLat.Value, nearLon.Value,
                             runwayHeadingDeg.Value);
-                        return Math.Abs(endSide) < 40.0 ||
-                               Math.Sign(endSide) == Math.Sign(startSide);
+                        return Math.Sign(endSide) ==
+                               Math.Sign(startSide);
                     })
                     .ToList();
                 if (sameSide.Count > 0)
@@ -1744,9 +1671,6 @@ public class ProgramH4
         if (!string.IsNullOrWhiteSpace(rwy.Name) &&
             !rwy.Name.StartsWith("RWY", StringComparison.Ordinal))
             return rwy.Name;
-        var fromNav = _navData?.FindRunwayEndName(
-            _airport?.Ident ?? "LEBL", rwy.Lat, rwy.Lon);
-        if (!string.IsNullOrWhiteSpace(fromNav)) return fromNav;
         var number = (int)Math.Round(rwy.Heading / 10.0) % 36;
         if (number == 0) number = 36;
         return number.ToString("D2");
@@ -1867,7 +1791,8 @@ public class ProgramH4
 
     private static void BuildMap()
     {
-        if (_worldLayer == null || _mapBuilt) return;
+        if (_worldLayer == null || _mapBuilt ||
+            (_originLat == 0 && _originLon == 0)) return;
         _mapBuilt = true;
         _worldLayer.Children.Clear();
         _loadedTiles.Clear();
