@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 55;
+    private const int TestNumber = 56;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -76,6 +76,8 @@ public class ProgramH4
     private static Ellipse? _aircraftMarker;
     private static Polyline? _routeLine;
     private static Polyline? _flightPlanLine;
+    private static Polyline? _arrivalLine;
+    private static List<TaxiNode>? _lastArrivalPath;
     private static readonly List<Line> _mapLines = new();
     private static readonly List<Line> _runwayCentrelines = new();
     private static readonly List<Ellipse> _parkingMarkers = new();
@@ -242,10 +244,11 @@ public class ProgramH4
             };
 
             var patternButton = MakeButton("GATE→GATE");
+            var landingGateButton = MakeButton("LANDING→GATE");
             var taxiButton = MakeButton("TAXI Phase");
             var takeoffButton = MakeButton("TAKEOFF");
             var landingButton = MakeButton("LANDING");
-            patternButton.IsEnabled = taxiButton.IsEnabled = takeoffButton.IsEnabled = landingButton.IsEnabled = false;
+            patternButton.IsEnabled = landingGateButton.IsEnabled = taxiButton.IsEnabled = takeoffButton.IsEnabled = landingButton.IsEnabled = false;
 
             var stopButton = MakeButton("Pause");
             var resetButton = MakeButton("Reset");
@@ -264,6 +267,7 @@ public class ProgramH4
 
             var phaseRow = new WrapPanel();
             phaseRow.Children.Add(patternButton);
+            phaseRow.Children.Add(landingGateButton);
             phaseRow.Children.Add(taxiButton);
             phaseRow.Children.Add(takeoffButton);
             phaseRow.Children.Add(landingButton);
@@ -582,6 +586,7 @@ public class ProgramH4
             void SetPhaseButtonsEnabled(bool enabled)
             {
                 patternButton.IsEnabled = enabled;
+                landingGateButton.IsEnabled = enabled;
                 taxiButton.IsEnabled = enabled;
                 takeoffButton.IsEnabled = enabled;
                 landingButton.IsEnabled = enabled;
@@ -1039,6 +1044,46 @@ public class ProgramH4
                 BeginPhase(Phase.Landing, $"LANDING Phase: runway {rwy.Name}, 5 km final");
                 ScheduleStart(() =>
                     _aircraftManager.StartFinalApproach(rwy.Lat, rwy.Lon, rwy.Heading),
+                    delaySeconds: 1.0);
+            };
+
+            // ------------------------------------------ LANDING→GATE
+            landingGateButton.Click += (s, e) =>
+            {
+                if (_phaseRunning || _aircraftManager == null) return;
+                if (_runwayEnds.Count == 0)
+                {
+                    statusText.Text += "\n\nNo runways from MSFS yet; wait for the facility layout.";
+                    return;
+                }
+                var aircraft = new AircraftInstance(
+                    AircraftTypeProfile.A320Neo,
+                    FlightLoad.Random(AircraftTypeProfile.A320Neo,
+                                      new Random(), 800));
+                var rwy = SelectRunwayInUse(aircraft);
+                const double finalDistanceM = 8000;
+                var (spawnLat, spawnLon) = OffsetMeters(
+                    rwy.Lat, rwy.Lon, rwy.Heading, -finalDistanceM);
+                var spawnAltFt = _groundAltitudeFt +
+                    finalDistanceM * Math.Tan(3.0 * Math.PI / 180.0) * 3.28084;
+                var m = _aircraftManager;
+                m.Despawn();
+                ClearRoute();
+                _occupiedParkingIds.Clear();
+                m.Profile = aircraft;
+                m.FullPattern = true;
+                m.RunwayExitProvider = (lat, lon, heading) =>
+                    FindRunwayExitRoute(lat, lon, heading, aircraft);
+                m.StandRouteProvider = (lat, lon) =>
+                    AssignArrivalStand(lat, lon, aircraft);
+                m.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading);
+                CentreMapOn(spawnLat, spawnLon, pixelsPerMeter: 0.03);
+                m.Spawn(spawnLat, spawnLon, rwy.Heading,
+                        spawnAltFt, onGround: false, speedKts: 160);
+                BeginPhase(Phase.Pattern,
+                    $"LANDING→GATE: RWY {RunwayDesignator(rwy)} → land → exit → await → stand");
+                ScheduleStart(() =>
+                    m.StartFinalApproach(rwy.Lat, rwy.Lon, rwy.Heading),
                     delaySeconds: 1.0);
             };
 
@@ -1892,6 +1937,7 @@ public class ProgramH4
             StandAllocator.Describe(best.Value.Stand),
             string.Join(", ", _taxiGraph.RouteTaxiwayNames(best.Value.Path)),
             PathLengthMeters(best.Value.Path));
+        DrawArrivalRoute(best.Value.Path);
         return (best.Value.Path, StandAllocator.Describe(best.Value.Stand));
     }
 
@@ -2127,6 +2173,18 @@ public class ProgramH4
         _worldLayer.Children.Add(_flightPlanLine);
         if (_lastFlightPlan != null) DrawFlightPlan(_lastFlightPlan);
 
+        // Arrival taxi route in grey: calculated during the
+        // approach (stand assigned before touchdown, like ATC
+        // would), driven after runway exit and the await point.
+        _arrivalLine = new Polyline
+        {
+            Stroke = Brushes.LightGray,
+            StrokeThickness = 2.5 / _pixelsPerMeter,
+            StrokeLineJoin = PenLineJoin.Round
+        };
+        _worldLayer.Children.Add(_arrivalLine);
+        if (_lastArrivalPath != null) DrawArrivalRoute(_lastArrivalPath);
+
         _aircraftMarker = new Ellipse
         {
             Fill = Brushes.Red,
@@ -2151,6 +2209,22 @@ public class ProgramH4
             }));
     }
 
+    private static void DrawArrivalRoute(List<TaxiNode> path)
+    {
+        _lastArrivalPath = path;
+        if (_arrivalLine == null) return;
+        void Draw() => _arrivalLine.Points = new PointCollection(
+            path.Select(n =>
+            {
+                var (x, y) = ToWorldMeters(n.Latitude, n.Longitude);
+                return new Point(x, y);
+            }));
+        var dispatcher = System.Windows.Application.Current?.Dispatcher;
+        if (dispatcher != null && !dispatcher.CheckAccess())
+            dispatcher.BeginInvoke(Draw);
+        else Draw();
+    }
+
     private static void DrawFlightPlan(FlightPlan plan)
     {
         _lastFlightPlan = plan;
@@ -2172,6 +2246,9 @@ public class ProgramH4
     {
         _lastRoutePath = null;
         _lastFlightPlan = null;
+        _lastArrivalPath = null;
+        if (_arrivalLine != null)
+            _arrivalLine.Points = new PointCollection();
         if (_routeLine != null)
             _routeLine.Points = new PointCollection();
         if (_flightPlanLine != null)
