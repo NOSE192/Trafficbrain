@@ -228,7 +228,7 @@ public sealed class PreparedTaxiGraph
             // unnamed apron/path segments so the route follows the
             // streets it should instead of cutting across aprons.
             var name = string.IsNullOrWhiteSpace(edge.Name) ? null : edge.Name.Trim();
-            if (name == null) cost *= 1.05;
+            if (name == null) cost *= 1.5;
             if (isRunway) cost *= 10.0; // never taxi on a runway
             if (edge.PathType != null &&
                 edge.PathType.Contains("PATH", StringComparison.OrdinalIgnoreCase))
@@ -457,8 +457,9 @@ public sealed class PreparedTaxiGraph
                     var turnDeg = Math.Abs(
                         (outBearing - inBearing) * 180.0 / Math.PI);
                     if (turnDeg > 180) turnDeg = 360 - turnDeg;
-                    if (turnDeg > 120) step += 40.0;
-                    else if (turnDeg > 75) step += 15.0;
+                    if (turnDeg > 120) step += 250.0;
+                    else if (turnDeg > 75) step += 80.0;
+                    else if (turnDeg > 45) step += 25.0;
                     else if (turnDeg > 45) step += 5.0;
                 }
 
