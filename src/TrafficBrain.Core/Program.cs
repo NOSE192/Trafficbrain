@@ -42,7 +42,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 30;
+    private const int TestNumber = 31;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -824,6 +824,10 @@ public class ProgramH4
             {
                 if (_phaseRunning || _taxiGraph == null || _aircraftManager == null) return;
                 if (_runwayEnds.Count == 0) return;
+                // New cycle, new occupancy: without this, stands
+                // reserved by earlier GATE->GATE runs stayed occupied
+                // forever and the allocator ran out of gates.
+                _occupiedParkingIds.Clear();
                 var rwySel = _runwayEnds[Math.Clamp(runwayCombo.SelectedIndex, 0, _runwayEnds.Count - 1)];
                 // This flight's aircraft and load: every GATE->GATE
                 // weighs different, so VR, VAPP, acceleration, climb

@@ -375,7 +375,6 @@ public class AircraftManager
         public double LeadingRight;
     }
 
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
     // AI-aircraft control surface deflections (radians, settable):
     // AILERON LEFT/RIGHT DEFLECTION, ELEVATOR DEFLECTION and RUDDER
     // DEFLECTION are the AI variants; the POSITION vars are user-only.
@@ -390,6 +389,7 @@ public class AircraftManager
         public double NoseWheelSteer;
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
     private struct ThrottleLeversData
     {
         public double Lever1; // percent, negative = reverse
