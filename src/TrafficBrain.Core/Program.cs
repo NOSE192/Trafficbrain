@@ -42,7 +42,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 32;
+    private const int TestNumber = 33;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -346,14 +346,29 @@ public class ProgramH4
             leftPanel.Children.Add(statusText);
             leftPanel.Children.Add(stateText);
             leftPanel.Children.Add(coordText);
+
+            var runwayTitle = new TextBlock
+            {
+                Text = "RUNWAY IN USE (departure / arrival)",
+                FontSize = 12, FontWeight = FontWeights.Bold,
+                Margin = new Thickness(0, 10, 0, 6)
+            };
+            leftPanel.Children.Add(runwayTitle);
+            var runwayCombo = new ComboBox { Width = 220, Margin = new Thickness(0, 0, 0, 6) };
+            foreach (var r in _runwayEnds)
+                runwayCombo.Items.Add($"{r.Name}  hdg {r.Heading:F0}");
+            if (runwayCombo.Items.Count > 0) runwayCombo.SelectedIndex = 0;
+            leftPanel.Children.Add(runwayCombo);
+
             leftPanel.Children.Add(phaseRow);
             leftPanel.Children.Add(controlRow);
             leftPanel.Children.Add(followCheckBox);
             leftPanel.Children.Add(zoomRow);
 
-            // Static spawn test: parked aircraft that stays put, for
-            // lights/systems testing. Stand, taxiway or runway start
-            // (runway chosen in the dropdown).
+            // Static spawn test only: parked aircraft that stays put,
+            // for lights/systems testing. The runway button spawns on
+            // the runway in use selected above; this section does not
+            // choose the departure runway for moving aircraft.
             var spawnTitle = new TextBlock
             {
                 Text = "STATIC SPAWN TEST",
@@ -361,12 +376,6 @@ public class ProgramH4
                 Margin = new Thickness(0, 14, 0, 6)
             };
             leftPanel.Children.Add(spawnTitle);
-
-            var runwayCombo = new ComboBox { Width = 220, Margin = new Thickness(0, 0, 0, 6) };
-            foreach (var r in _runwayEnds)
-                runwayCombo.Items.Add($"{r.Name}  hdg {r.Heading:F0}");
-            if (runwayCombo.Items.Count > 0) runwayCombo.SelectedIndex = 0;
-            leftPanel.Children.Add(runwayCombo);
 
             var spawnRow = new WrapPanel();
             var spawnStandButton = MakeButton("Stand");
