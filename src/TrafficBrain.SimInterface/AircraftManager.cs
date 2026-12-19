@@ -1159,7 +1159,13 @@ public class AircraftManager
                    Math.Cos(tLat * Math.PI / 180.0);
         var north = (_currentLat - tLat) * 111320.0;
         var crossTrack = east * Math.Cos(hdgRad) - north * Math.Sin(hdgRad);
-        if (dist < 45 && Math.Abs(crossTrack) < 8)
+        var alongTrack = east * Math.Sin(hdgRad) + north * Math.Cos(hdgRad);
+        // The taxi route now ends on the centreline ~300 m past the
+        // threshold (Test 48), i.e. BEYOND this 60 m line-up point.
+        // Requiring dist < 45 there made the aircraft turn 180 and
+        // drive back down the runway. Already past the point and on
+        // the centreline is lined up: align and go.
+        if ((dist < 45 || alongTrack >= 45) && Math.Abs(crossTrack) < 8)
         {
             _currentSpeedKts = 0;
             _currentHeading = NormalizeHeading(_currentHeading +

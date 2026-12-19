@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 48;
+    private const int TestNumber = 50;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -817,11 +817,53 @@ public class ProgramH4
                 // Runway in use chosen by the airport, not the user:
                 // wind into the nose, crosswind/tailwind within the
                 // type limits, length enough at this weight.
+                // Stand and runway chosen together, like a real
+                // airport: every runway end that wind/limits/length
+                // allow gets its best taxi route, and the coherent
+                // one wins (no runway crossings, shortest taxi).
+                // Choosing the runway by wind alone sent the taxi
+                // across the transverse runway from the far stands.
+                (List<TaxiNode> Path, TaxiNode Start, TaxiNode End,
+                    Parking? Stand)? route = null;
                 var rwySel = SelectRunwayInUse(aircraft);
+                var bestJointScore = double.MaxValue;
+                foreach (var candidate in _runwayEnds)
+                {
+                    var windFrom = _aircraftManager?.WindDirectionDeg ?? 270;
+                    var windKt = _aircraftManager?.WindSpeedKt ?? 0;
+                    var rel = (windFrom - candidate.Heading) *
+                              Math.PI / 180.0;
+                    var head = windKt * Math.Cos(rel);
+                    var cross = Math.Abs(windKt * Math.Sin(rel));
+                    if (-head > aircraft.Type.MaxTailwindKts ||
+                        cross > aircraft.Type.MaxCrosswindKts ||
+                        candidate.Length <
+                            aircraft.RequiredTakeoffDistanceMeters)
+                        continue;
+                    var candidateRoute = FindTestTaxiRoute(
+                        _taxiGraph, aircraft, candidate.Lat,
+                        candidate.Lon, candidate.Heading);
+                    if (candidateRoute == null) continue;
+                    var crossings = CountRunwayCrossings(
+                        candidateRoute.Value.Path);
+                    var jointScore = crossings * 4000.0 +
+                        PathLengthMeters(candidateRoute.Value.Path) -
+                        head * 50.0;
+                    Log.Information(
+                        "🛫 Candidate RWY {Designator}: crossings " +
+                        "{Crossings}, taxi {Length:F0} m, headwind " +
+                        "{Head:F0} kt, score {Score:F0}",
+                        RunwayDesignator(candidate), crossings,
+                        PathLengthMeters(candidateRoute.Value.Path),
+                        head, jointScore);
+                    if (jointScore < bestJointScore)
+                    {
+                        bestJointScore = jointScore;
+                        route = candidateRoute;
+                        rwySel = candidate;
+                    }
+                }
                 LogRunwaySuitability(rwySel, aircraft);
-                var route = FindTestTaxiRoute(_taxiGraph, aircraft,
-                                              rwySel.Lat, rwySel.Lon,
-                                              rwySel.Heading);
                 if (route == null)
                 {
                     statusText.Text += "\n\nNo route/runway for GATE→GATE.";
@@ -894,18 +936,31 @@ public class ProgramH4
                 // centreline past the threshold: ending at the
                 // holding point leaves the aircraft short of the
                 // runway and the line-up gets lost.
-                var (clLat, clLon) = OffsetMeters(
-                    rwy.Lat, rwy.Lon, rwy.Heading, 300.0);
-                path = path.Concat(new[]
+                // Only append it if the route does not already end
+                // further down the runway: appending a point behind
+                // the entry node would send the aircraft backwards.
+                var lastNode = path[^1];
+                var hdgRad49 = rwy.Heading * Math.PI / 180.0;
+                var lastEast = (lastNode.Longitude - rwy.Lon) * 111320.0 *
+                    Math.Cos(rwy.Lat * Math.PI / 180.0);
+                var lastNorth = (lastNode.Latitude - rwy.Lat) * 111320.0;
+                var lastAlong = lastEast * Math.Sin(hdgRad49) +
+                                lastNorth * Math.Cos(hdgRad49);
+                if (lastAlong < 280.0)
                 {
-                    new TaxiNode
+                    var (clLat, clLon) = OffsetMeters(
+                        rwy.Lat, rwy.Lon, rwy.Heading, 300.0);
+                    path = path.Concat(new[]
                     {
-                        NodeId = "RWY-CENTRELINE",
-                        Latitude = clLat,
-                        Longitude = clLon,
-                        NodeType = "RUNWAY"
-                    }
-                }).ToList();
+                        new TaxiNode
+                        {
+                            NodeId = "RWY-CENTRELINE",
+                            Latitude = clLat,
+                            Longitude = clLon,
+                            NodeType = "RUNWAY"
+                        }
+                    }).ToList();
+                }
                 var heading = Bearing(path[0].Latitude, path[0].Longitude,
                                       path[Math.Min(2, path.Count - 1)].Latitude,
                                       path[Math.Min(2, path.Count - 1)].Longitude);
