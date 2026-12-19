@@ -1045,7 +1045,10 @@ public class AircraftManager
             if (UseLiveTrafficBridge)
                 ExportSnapshotLocked();
             else if (_takenOver)
+            {
+                ApplyAutomaticLights();
                 SendPositionToSim(sc!);
+            }
             else if ((DateTime.UtcNow - _spawnedAtUtc).TotalSeconds > 3.0 &&
                      _aircraftObjectId.HasValue)
             {
@@ -2192,12 +2195,19 @@ public class AircraftManager
             (_currentPitch - _previousPitch) / Math.Max(0.004, _lastDt),
             0.5);
         _previousPitch = _currentPitch;
+        // Flight-control check while lining up: surfaces sweep
+        // once, like the real before-takeoff check.
+        var checkPhase = _state == AircraftState.LineUp
+            ? Math.Sin((DateTime.UtcNow - _stateEntryTime).TotalSeconds * 2.2)
+            : 0.0;
         var aileronDeg = Math.Clamp(
-            -_currentBank * 1.2 + _yawRateDegSec * 4.0, -25, 25);
-        var elevatorDeg = Math.Clamp(_pitchRateApprox * 6.0, -20, 25);
+            -_currentBank * 1.8 + _yawRateDegSec * 6.0 +
+            checkPhase * 18.0, -25, 25);
+        var elevatorDeg = Math.Clamp(
+            _pitchRateApprox * 8.0 + checkPhase * 14.0, -20, 25);
         var rudderDeg = airborne
             ? Math.Clamp(_yawRateDegSec * 5.0 - _crabDeg * 1.5, -25, 25)
-            : Math.Clamp(_steeringInputDeg * 0.45, -25, 25);
+            : Math.Clamp(_steeringInputDeg * 0.6 + checkPhase * 16.0, -25, 25);
         var noseWheelDeg = airborne
             ? 0.0
             : Math.Clamp(_steeringInputDeg *

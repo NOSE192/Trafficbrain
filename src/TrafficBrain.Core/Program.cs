@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 54;
+    private const int TestNumber = 55;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -844,23 +844,37 @@ public class ProgramH4
                         _taxiGraph, aircraft, candidate.Lat,
                         candidate.Lon, candidate.Heading);
                     if (candidateRoute == null) continue;
+                    // Score the FULL route the aircraft will drive:
+                    // stand -> holding -> runway entry -> centreline.
+                    // Scoring only stand -> holding left the entry
+                    // turn (the hairpin in Jon's screenshot) outside
+                    // the comparison, so the coherent entry could
+                    // never win. Crossings stay on the taxi part:
+                    // the entry legitimately touches the centreline.
+                    var fullPath = AppendRunwayEntry(
+                        candidateRoute.Value.Path,
+                        candidateRoute.Value.End, candidate, aircraft);
                     var crossings = CountRunwayCrossings(
                         candidateRoute.Value.Path);
+                    var turnPenalty = RouteTurnPenaltyMeters(fullPath);
                     var jointScore = crossings * 4000.0 +
-                        RouteTurnPenaltyMeters(candidateRoute.Value.Path) +
-                        PathLengthMeters(candidateRoute.Value.Path) +
+                        turnPenalty +
+                        PathLengthMeters(fullPath) +
                         Math.Max(0.0, -head) * 150.0 + cross * 20.0;
                     Log.Information(
                         "🛫 Candidate RWY {Designator}: crossings " +
-                        "{Crossings}, taxi {Length:F0} m, headwind " +
+                        "{Crossings}, taxi {Length:F0} m, turns " +
+                        "{Turns:F0} m, headwind " +
                         "{Head:F0} kt, score {Score:F0}",
                         RunwayDesignator(candidate), crossings,
-                        PathLengthMeters(candidateRoute.Value.Path),
+                        PathLengthMeters(fullPath), turnPenalty,
                         head, jointScore);
                     if (jointScore < bestJointScore)
                     {
                         bestJointScore = jointScore;
-                        route = candidateRoute;
+                        route = (fullPath, candidateRoute.Value.Start,
+                                 candidateRoute.Value.End,
+                                 candidateRoute.Value.Stand);
                         rwySel = candidate;
                     }
                 }
@@ -872,96 +886,10 @@ public class ProgramH4
                 }
                 var (path, startNode, endNode, stand) = route.Value;
                 var rwy = rwySel;
-                // Pathfind INTO the runway: hold-short -> centreline
-                // node 150 m past threshold, over real taxiway/runway
-                // edges, instead of a straight line across the grass.
-                if (_runwayGraph != null)
-                {
-                    var hRad = rwy.Heading * Math.PI / 180.0;
-                    var entryLat = rwy.Lat + 150 / 111320.0 * Math.Cos(hRad);
-                    var entryLon = rwy.Lon + 150 / (111320.0 * Math.Cos(rwy.Lat * Math.PI / 180.0)) * Math.Sin(hRad);
-                    // Entry node must lie ON the runway (incident to a
-                    // RUNWAY edge): the merely nearest node can be on
-                    // the parallel taxiway, and line-up then drives
-                    // straight across the grass to the threshold.
-                    var runwayNodeIds = new HashSet<string>();
-                    if (_taxiEdges != null)
-                        foreach (var edge in _taxiEdges)
-                        {
-                            if (edge.PathType == null ||
-                                !edge.PathType.Contains(
-                                    "RUNWAY",
-                                    StringComparison.OrdinalIgnoreCase))
-                                continue;
-                            var fromId = _runwayGraph.CanonicalId(
-                                edge.FromNodeId);
-                            var toId = _runwayGraph.CanonicalId(
-                                edge.ToNodeId);
-                            if (fromId != null) runwayNodeIds.Add(fromId);
-                            if (toId != null) runwayNodeIds.Add(toId);
-                        }
-                    var entryCandidates = runwayNodeIds.Count > 0
-                        ? _runwayGraph.Nodes.Where(
-                            n => runwayNodeIds.Contains(n.NodeId))
-                        : _runwayGraph.Nodes;
-                    // On the centreline, not just incident to a
-                    // runway edge: crossing links touch the runway
-                    // at its edge and the entry path then overshoots
-                    // across it to the far taxiway.
-                    var entryNode = entryCandidates
-                        .Where(n => Math.Abs(RunwaySideMeters(
-                            n.Latitude, n.Longitude,
-                            rwy.Lat, rwy.Lon, rwy.Heading)) < 30.0)
-                        .OrderBy(n => PreparedTaxiGraph.DistanceMeters(
-                            n.Latitude, n.Longitude, entryLat, entryLon))
-                        .FirstOrDefault();
-                    var entryPath = entryNode == null ? null
-                        : _runwayGraph.FindPathNodes(
-                            endNode.NodeId, entryNode.NodeId,
-                            aircraft.Type.MinimumTaxiwayWidthMeters,
-                            5.0 * aircraft.Type.WingspanMeters / 35.8);
-                    if (entryPath is { Count: > 1 } &&
-                        CountRunwayCrossings(entryPath) <= 1)
-                    {
-                        path = path.Concat(entryPath.Skip(1)).ToList();
-                        Log.Information("Runway entry path: {Count} nodes to {Entry}",
-                                        entryPath.Count, entryNode!.NodeId);
-                    }
-                    else
-                    {
-                        Log.Warning("No runway entry path from {End}; line-up will drive direct",
-                                    endNode.NodeId);
-                    }
-                }
-                // The taxi route must end INSIDE the runway, on the
-                // centreline past the threshold: ending at the
-                // holding point leaves the aircraft short of the
-                // runway and the line-up gets lost.
-                // Only append it if the route does not already end
-                // further down the runway: appending a point behind
-                // the entry node would send the aircraft backwards.
-                var lastNode = path[^1];
-                var hdgRad49 = rwy.Heading * Math.PI / 180.0;
-                var lastEast = (lastNode.Longitude - rwy.Lon) * 111320.0 *
-                    Math.Cos(rwy.Lat * Math.PI / 180.0);
-                var lastNorth = (lastNode.Latitude - rwy.Lat) * 111320.0;
-                var lastAlong = lastEast * Math.Sin(hdgRad49) +
-                                lastNorth * Math.Cos(hdgRad49);
-                if (lastAlong < 280.0)
-                {
-                    var (clLat, clLon) = OffsetMeters(
-                        rwy.Lat, rwy.Lon, rwy.Heading, 300.0);
-                    path = path.Concat(new[]
-                    {
-                        new TaxiNode
-                        {
-                            NodeId = "RWY-CENTRELINE",
-                            Latitude = clLat,
-                            Longitude = clLon,
-                            NodeType = "RUNWAY"
-                        }
-                    }).ToList();
-                }
+                // path already includes the runway entry and the
+                // centreline point: AppendRunwayEntry ran for every
+                // candidate during selection, so the winner is the
+                // coherent full route, not just the shortest taxi.
                 var heading = Bearing(path[0].Latitude, path[0].Longitude,
                                       path[Math.Min(2, path.Count - 1)].Latitude,
                                       path[Math.Min(2, path.Count - 1)].Longitude);
@@ -1499,23 +1427,148 @@ public class ProgramH4
     // coherent clearance even if it is short.
     private static double RouteTurnPenaltyMeters(List<TaxiNode> path)
     {
-        var penalty = 0.0;
-        for (var i = 1; i + 1 < path.Count; i++)
+        // Simplify first: graph nodes can sit a few metres apart,
+        // and raw bearings between them invent sharp turns that
+        // are not in the clearance. Keep anchors >= 20 m apart.
+        var anchors = new List<TaxiNode>();
+        foreach (var node in path)
         {
+            if (anchors.Count == 0 ||
+                PreparedTaxiGraph.DistanceMeters(anchors[^1], node) >= 20.0)
+                anchors.Add(node);
+        }
+        if (path.Count > 0 &&
+            (anchors.Count == 0 || anchors[^1] != path[^1]))
+            anchors.Add(path[^1]);
+
+        var penalty = 0.0;
+        for (var i = 1; i + 1 < anchors.Count; i++)
+        {
+            // Local metres, not raw degrees: a degree of longitude
+            // is shorter than a degree of latitude, so degree-space
+            // bearings distort every turn angle.
+            var metersPerDegreeLon = 111320.0 * Math.Cos(
+                anchors[i].Latitude * Math.PI / 180.0);
             var inBearing = Math.Atan2(
-                path[i].Longitude - path[i - 1].Longitude,
-                path[i].Latitude - path[i - 1].Latitude);
+                (anchors[i].Longitude - anchors[i - 1].Longitude) *
+                    metersPerDegreeLon,
+                (anchors[i].Latitude - anchors[i - 1].Latitude) * 111320.0);
             var outBearing = Math.Atan2(
-                path[i + 1].Longitude - path[i].Longitude,
-                path[i + 1].Latitude - path[i].Latitude);
+                (anchors[i + 1].Longitude - anchors[i].Longitude) *
+                    metersPerDegreeLon,
+                (anchors[i + 1].Latitude - anchors[i].Latitude) * 111320.0);
             var turn = Math.Abs(
                 (outBearing - inBearing) * 180.0 / Math.PI);
             if (turn > 180) turn = 360 - turn;
-            if (turn > 120) penalty += 250.0;
-            else if (turn > 75) penalty += 80.0;
-            else if (turn > 45) penalty += 25.0;
+            // A hairpin is not bought back with a few hundred
+            // metres of shorter taxi: near-hard, but still a
+            // fallback when it is the only route that exists.
+            if (turn > 120) penalty += 1000.0;
+            else if (turn > 75) penalty += 200.0;
+            else if (turn > 45) penalty += 50.0;
         }
         return penalty;
+    }
+
+    // Holding point -> runway centreline, over real taxiway/runway
+    // edges, ending inside the runway past the threshold. Runs for
+    // every candidate during joint selection so the entry turn is
+    // part of the score, not an afterthought on the winner.
+    private static List<TaxiNode> AppendRunwayEntry(
+        List<TaxiNode> taxiPath, TaxiNode endNode,
+        (string Name, double Lat, double Lon, double Heading,
+            double Length) rwy,
+        AircraftInstance aircraft)
+    {
+        var path = new List<TaxiNode>(taxiPath);
+        if (_runwayGraph != null)
+        {
+            var hRad = rwy.Heading * Math.PI / 180.0;
+            var entryLat = rwy.Lat + 150 / 111320.0 * Math.Cos(hRad);
+            var entryLon = rwy.Lon + 150 / (111320.0 * Math.Cos(rwy.Lat * Math.PI / 180.0)) * Math.Sin(hRad);
+            // Entry node must lie ON the runway (incident to a
+            // RUNWAY edge): the merely nearest node can be on
+            // the parallel taxiway, and line-up then drives
+            // straight across the grass to the threshold.
+            var runwayNodeIds = new HashSet<string>();
+            if (_taxiEdges != null)
+                foreach (var edge in _taxiEdges)
+                {
+                    if (edge.PathType == null ||
+                        !edge.PathType.Contains(
+                            "RUNWAY",
+                            StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    var fromId = _runwayGraph.CanonicalId(
+                        edge.FromNodeId);
+                    var toId = _runwayGraph.CanonicalId(
+                        edge.ToNodeId);
+                    if (fromId != null) runwayNodeIds.Add(fromId);
+                    if (toId != null) runwayNodeIds.Add(toId);
+                }
+            var entryCandidates = runwayNodeIds.Count > 0
+                ? _runwayGraph.Nodes.Where(
+                    n => runwayNodeIds.Contains(n.NodeId))
+                : _runwayGraph.Nodes;
+            // On the centreline, not just incident to a
+            // runway edge: crossing links touch the runway
+            // at its edge and the entry path then overshoots
+            // across it to the far taxiway.
+            var entryNode = entryCandidates
+                .Where(n => Math.Abs(RunwaySideMeters(
+                    n.Latitude, n.Longitude,
+                    rwy.Lat, rwy.Lon, rwy.Heading)) < 30.0)
+                .OrderBy(n => PreparedTaxiGraph.DistanceMeters(
+                    n.Latitude, n.Longitude, entryLat, entryLon))
+                .FirstOrDefault();
+            var entryPath = entryNode == null ? null
+                : _runwayGraph.FindPathNodes(
+                    endNode.NodeId, entryNode.NodeId,
+                    aircraft.Type.MinimumTaxiwayWidthMeters,
+                    5.0 * aircraft.Type.WingspanMeters / 35.8);
+            if (entryPath is { Count: > 1 } &&
+                CountRunwayCrossings(entryPath) <= 1)
+            {
+                path = path.Concat(entryPath.Skip(1)).ToList();
+                Log.Information("Runway entry path: {Count} nodes to {Entry}",
+                                entryPath.Count, entryNode!.NodeId);
+            }
+            else
+            {
+                Log.Warning("No runway entry path from {End}; line-up will drive direct",
+                            endNode.NodeId);
+            }
+        }
+        // The taxi route must end INSIDE the runway, on the
+        // centreline past the threshold: ending at the
+        // holding point leaves the aircraft short of the
+        // runway and the line-up gets lost.
+        // Only append it if the route does not already end
+        // further down the runway: appending a point behind
+        // the entry node would send the aircraft backwards.
+        var lastNode = path[^1];
+        var hdgRad = rwy.Heading * Math.PI / 180.0;
+        var lastEast = (lastNode.Longitude - rwy.Lon) * 111320.0 *
+            Math.Cos(rwy.Lat * Math.PI / 180.0);
+        var lastNorth = (lastNode.Latitude - rwy.Lat) * 111320.0;
+        var lastAlong = lastEast * Math.Sin(hdgRad) +
+                        lastNorth * Math.Cos(hdgRad);
+        if (lastAlong < 130.0)
+        {
+            var (clLat, clLon) = OffsetMeters(
+                rwy.Lat, rwy.Lon, rwy.Heading, 150.0);
+            path = path.Concat(new[]
+            {
+                new TaxiNode
+                {
+                    NodeId = "RWY-CENTRELINE",
+                    Latitude = clLat,
+                    Longitude = clLon,
+                    NodeType = "RUNWAY"
+                }
+            }).ToList();
+        }
+        return path;
     }
 
     private static int CountRunwayCrossings(List<TaxiNode> path)
