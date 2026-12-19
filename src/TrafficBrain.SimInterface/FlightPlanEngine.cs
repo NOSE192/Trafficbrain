@@ -505,7 +505,7 @@ public static class FlightPlanEngine
         AircraftPerformanceProfile perf)
     {
         var km = airportDistanceMeters / 1000;
-        var altitude = km switch
+        double altitude = km switch
         {
             < 150 => 12000,
             < 300 => 22000,
