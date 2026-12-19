@@ -43,7 +43,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 38;
+    private const int TestNumber = 39;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -1414,6 +1414,45 @@ public class ProgramH4
         _ => null
     };
 
+    // How many runway centrelines a taxi route geometrically
+    // crosses. Taxiway edges that cross a runway exist in the
+    // graph (real crossing taxiways), so edge type alone does not
+    // catch them; segment intersection does.
+    private static int CountRunwayCrossings(List<TaxiNode> path)
+    {
+        var crossings = 0;
+        for (var r = 0; r + 1 < _runwayEnds.Count; r += 2)
+        {
+            var a = ToWorldMeters(_runwayEnds[r].Lat, _runwayEnds[r].Lon);
+            var b = ToWorldMeters(
+                _runwayEnds[r + 1].Lat, _runwayEnds[r + 1].Lon);
+            for (var i = 0; i + 1 < path.Count; i++)
+            {
+                var p1 = ToWorldMeters(
+                    path[i].Latitude, path[i].Longitude);
+                var p2 = ToWorldMeters(
+                    path[i + 1].Latitude, path[i + 1].Longitude);
+                if (SegmentsIntersect(a, b, p1, p2)) crossings++;
+            }
+        }
+        return crossings;
+    }
+
+    private static bool SegmentsIntersect(
+        (double X, double Y) a, (double X, double Y) b,
+        (double X, double Y) c, (double X, double Y) d)
+    {
+        double Cross((double X, double Y) o,
+                     (double X, double Y) p,
+                     (double X, double Y) q) =>
+            (p.X - o.X) * (q.Y - o.Y) - (p.Y - o.Y) * (q.X - o.X);
+        var d1 = Cross(c, d, a);
+        var d2 = Cross(c, d, b);
+        var d3 = Cross(a, b, c);
+        var d4 = Cross(a, b, d);
+        return ((d1 > 0) != (d2 > 0)) && ((d3 > 0) != (d4 > 0));
+    }
+
     private static (List<TaxiNode> Path, TaxiNode Start, TaxiNode End,
         Parking? Stand)? FindTestTaxiRoute(
         PreparedTaxiGraph graph, AircraftInstance aircraft,
@@ -1494,7 +1533,7 @@ public class ProgramH4
             best = null;
         var bestScore = double.MaxValue;
 
-        foreach (var start in starts.Take(10))
+        foreach (var start in starts.Take(24))
         {
             var usableHoldShorts = holdShorts;
             if (nearLat.HasValue && nearLon.HasValue &&
@@ -1518,7 +1557,7 @@ public class ProgramH4
                     usableHoldShorts = sameSide;
             }
 
-            foreach (var end in usableHoldShorts.Take(10))
+            foreach (var end in usableHoldShorts.Take(16))
             {
                 var straight = PreparedTaxiGraph.DistanceMeters(start, end);
                 if (straight < 150) continue;
@@ -1532,7 +1571,15 @@ public class ProgramH4
                 var detourRatio = length / Math.Max(1.0, straight);
                 // Score: real distance, plus a heavy charge for
                 // detouring beyond a coherent taxi route.
-                var score = length +
+                // Crossing a runway needs an explicit ATC crossing
+                // clearance and is never the coherent taxi route
+                // while an alternative exists: charge each runway
+                // centreline the route geometrically crosses like
+                // several kilometres of taxi. This is the piece
+                // that made routes cut across the transverse runway
+                // and loop around the far side.
+                var crossings = CountRunwayCrossings(path);
+                var score = length + crossings * 4000.0 +
                     Math.Max(0.0, detourRatio - 1.35) * 2000.0;
                 if (score < bestScore)
                 {
@@ -1551,14 +1598,15 @@ public class ProgramH4
             Log.Information(
                 "🧭 Taxi clearance: stand {Stand} via {Streets} to " +
                 "holding point {End}; {Length:F0} m, detour ratio " +
-                "{Ratio:F2}",
+                "{Ratio:F2}, runway crossings {Crossings}",
                 best.Value.Stand == null
                     ? best.Value.Start.NodeId
                     : StandAllocator.Describe(best.Value.Stand),
                 string.Join(", ",
                     graph.RouteTaxiwayNames(best.Value.Path)),
                 best.Value.End.NodeId, length,
-                length / Math.Max(1.0, straight));
+                length / Math.Max(1.0, straight),
+                CountRunwayCrossings(best.Value.Path));
         }
         return best;
     }
