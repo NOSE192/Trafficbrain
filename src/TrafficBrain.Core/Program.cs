@@ -42,7 +42,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 33;
+    private const int TestNumber = 34;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -347,18 +347,14 @@ public class ProgramH4
             leftPanel.Children.Add(stateText);
             leftPanel.Children.Add(coordText);
 
-            var runwayTitle = new TextBlock
-            {
-                Text = "RUNWAY IN USE (departure / arrival)",
-                FontSize = 12, FontWeight = FontWeights.Bold,
-                Margin = new Thickness(0, 10, 0, 6)
-            };
-            leftPanel.Children.Add(runwayTitle);
+            // No runway selector for moving aircraft: GATE->GATE
+            // chooses the runway in use itself, like a real airport
+            // (wind, limits, length at this weight). The dropdown
+            // further down is only for static spawn tests.
             var runwayCombo = new ComboBox { Width = 220, Margin = new Thickness(0, 0, 0, 6) };
             foreach (var r in _runwayEnds)
-                runwayCombo.Items.Add($"{r.Name}  hdg {r.Heading:F0}");
-            if (runwayCombo.Items.Count > 0) runwayCombo.SelectedIndex = 0;
-            leftPanel.Children.Add(runwayCombo);
+                runwayCombo.Items.Add(
+                    $"RWY {RunwayDesignator(r)}  hdg {r.Heading:F0}");
 
             leftPanel.Children.Add(phaseRow);
             leftPanel.Children.Add(controlRow);
@@ -376,6 +372,8 @@ public class ProgramH4
                 Margin = new Thickness(0, 14, 0, 6)
             };
             leftPanel.Children.Add(spawnTitle);
+            if (runwayCombo.Items.Count > 0) runwayCombo.SelectedIndex = 0;
+            leftPanel.Children.Add(runwayCombo);
 
             var spawnRow = new WrapPanel();
             var spawnStandButton = MakeButton("Stand");
@@ -837,7 +835,6 @@ public class ProgramH4
                 // reserved by earlier GATE->GATE runs stayed occupied
                 // forever and the allocator ran out of gates.
                 _occupiedParkingIds.Clear();
-                var rwySel = _runwayEnds[Math.Clamp(runwayCombo.SelectedIndex, 0, _runwayEnds.Count - 1)];
                 // This flight's aircraft and load: every GATE->GATE
                 // weighs different, so VR, VAPP, acceleration, climb
                 // and gust response differ too.
@@ -846,6 +843,10 @@ public class ProgramH4
                     FlightLoad.Random(AircraftTypeProfile.A320Neo,
                                       new Random(), sectorKm: 300));
                 Log.Information("🧾 Load sheet: {Sheet}", aircraft.LoadSheet());
+                // Runway in use chosen by the airport, not the user:
+                // wind into the nose, crosswind/tailwind within the
+                // type limits, length enough at this weight.
+                var rwySel = SelectRunwayInUse(aircraft);
                 LogRunwaySuitability(rwySel, aircraft);
                 var route = FindTestTaxiRoute(_taxiGraph, aircraft,
                                               rwySel.Lat, rwySel.Lon,
@@ -931,7 +932,7 @@ public class ProgramH4
                 CentreMapOn(path[0].Latitude, path[0].Longitude, pixelsPerMeter: 0.08);
                 m.SpawnAtParking(path[0].Latitude, path[0].Longitude, heading);
                 BeginPhase(Phase.Pattern,
-                    $"GATE→GATE: stand {m.OriginStand} → taxi via {string.Join(", ", _taxiGraph.RouteTaxiwayNames(path))} → {rwy.Name} → circuit → land → stand\n" +
+                    $"GATE→GATE: stand {m.OriginStand} → taxi via {string.Join(", ", _taxiGraph.RouteTaxiwayNames(path))} → RWY {RunwayDesignator(rwy)} → circuit → land → stand\n" +
                     $"Flight plan: {flightPlan.Summary()}\n" +
                     $"OFP navlog: {string.Join(" | ", flightPlan.Ofp!.NavLog.Select(n => $"{n.Fix} {n.Stage} {n.AltitudeFt:F0}ft {n.TrueAirspeedKts:F0}kt"))}");
                 ScheduleStart(() => m.StartTaxiOut());
@@ -1475,6 +1476,65 @@ public class ProgramH4
             string.Join(", ", _taxiGraph.RouteTaxiwayNames(best.Value.Path)),
             PathLengthMeters(best.Value.Path));
         return (best.Value.Path, StandAllocator.Describe(best.Value.Stand));
+    }
+
+    // Real designator (06R, 24L...) from navdata when available;
+    // the DB runway name field is an internal id, not a designator.
+    private static string RunwayDesignator(
+        (string Name, double Lat, double Lon, double Heading, double Length) rwy)
+    {
+        var fromNav = _navData?.FindRunwayEndName(
+            _airport?.Ident ?? "LEBL", rwy.Lat, rwy.Lon);
+        if (!string.IsNullOrWhiteSpace(fromNav)) return fromNav;
+        var number = (int)Math.Round(rwy.Heading / 10.0) % 36;
+        if (number == 0) number = 36;
+        return number.ToString("D2");
+    }
+
+    // Runway-in-use selection like a real airport: into-wind first,
+    // crosswind/tailwind inside type limits, length enough for the
+    // takeoff and landing distance at this flight's weight; longest
+    // suitable runway wins in calm wind.
+    private static (string Name, double Lat, double Lon, double Heading,
+        double Length) SelectRunwayInUse(AircraftInstance aircraft)
+    {
+        var manager = _fleet.FirstOrDefault();
+        var windDir = manager?.WindDirectionDeg ?? 270;
+        var windKt = (manager?.WindSpeedKt ?? 0) +
+                     (manager?.WindGustKt ?? 0);
+        var required = Math.Max(
+            aircraft.RequiredTakeoffDistanceMeters,
+            aircraft.RequiredLandingDistanceMeters);
+        var best = _runwayEnds[0];
+        var bestScore = double.MinValue;
+        foreach (var rwy in _runwayEnds)
+        {
+            var rel = (windDir - rwy.Heading) * Math.PI / 180.0;
+            var headwind = windKt * Math.Cos(rel);
+            var crosswind = Math.Abs(windKt * Math.Sin(rel));
+            var lengthM = rwy.Length > 6000
+                ? rwy.Length * 0.3048 : rwy.Length;
+            var score = headwind * 10.0 - crosswind * 2.0 +
+                        lengthM / 100.0;
+            if (-headwind > aircraft.Type.MaxTailwindKts) score -= 1000;
+            if (crosswind > aircraft.Type.MaxCrosswindKts) score -= 1000;
+            if (lengthM < required) score -= 1000;
+            Log.Information(
+                "🛫 RWY {Designator}: head {Head:F0} kt, cross " +
+                "{Cross:F0} kt, {Length:F0} m (needs {Required:F0} m), " +
+                "score {Score:F0}",
+                RunwayDesignator(rwy), headwind, crosswind, lengthM,
+                required, score);
+            if (score > bestScore)
+            {
+                bestScore = score;
+                best = rwy;
+            }
+        }
+        Log.Information(
+            "🛫 Runway in use: RWY {Designator} (wind {Dir:F0}°/" +
+            "{Kt:F0} kt)", RunwayDesignator(best), windDir, windKt);
+        return best;
     }
 
     // Runway suitability for this flight at its actual weight: wind
