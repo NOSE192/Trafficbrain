@@ -228,11 +228,11 @@ public sealed class PreparedTaxiGraph
             // unnamed apron/path segments so the route follows the
             // streets it should instead of cutting across aprons.
             var name = string.IsNullOrWhiteSpace(edge.Name) ? null : edge.Name.Trim();
-            if (name == null) cost *= 1.35;
-            if (isRunway) cost *= 3.0; // runway only for entry/exit segment
+            if (name == null) cost *= 1.05;
+            if (isRunway) cost *= 10.0; // never taxi on a runway
             if (edge.PathType != null &&
                 edge.PathType.Contains("PATH", StringComparison.OrdinalIgnoreCase))
-                cost *= 1.2;
+                cost *= 1.05;
 
             AddArc(from, to, cost, name, edge.Width);
             if (!respectEdgeDirection)
@@ -438,7 +438,7 @@ public sealed class PreparedTaxiGraph
                 // (apron connectors), not a narrow taxiway.
                 if (minimumTaxiwayWidthMeters > 0 && width > 0 &&
                     width < minimumTaxiwayWidthMeters)
-                    step *= 3.5;
+                    step *= 2.0;
 
                 // Sharp-turn penalty from the incoming direction:
                 // routes should flow along taxiways, not take odd
@@ -457,9 +457,9 @@ public sealed class PreparedTaxiGraph
                     var turnDeg = Math.Abs(
                         (outBearing - inBearing) * 180.0 / Math.PI);
                     if (turnDeg > 180) turnDeg = 360 - turnDeg;
-                    if (turnDeg > 120) step += 180.0;
-                    else if (turnDeg > 75) step += 60.0;
-                    else if (turnDeg > 45) step += 20.0;
+                    if (turnDeg > 120) step += 40.0;
+                    else if (turnDeg > 75) step += 15.0;
+                    else if (turnDeg > 45) step += 5.0;
                 }
 
                 var tentative = gScore[current] + step;

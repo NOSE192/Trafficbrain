@@ -42,7 +42,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 31;
+    private const int TestNumber = 32;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -864,7 +864,7 @@ public class ProgramH4
                         : _runwayGraph.FindPathNodes(
                             endNode.NodeId, entryNode.NodeId,
                             aircraft.Type.MinimumTaxiwayWidthMeters,
-                            14.0 * aircraft.Type.WingspanMeters / 35.8);
+                            5.0 * aircraft.Type.WingspanMeters / 35.8);
                     if (entryPath is { Count: > 1 })
                     {
                         path = path.Concat(entryPath.Skip(1)).ToList();
@@ -1251,7 +1251,7 @@ public class ProgramH4
             .ToDictionary(g => g.Key, g => g.First());
         var standByNode = new Dictionary<string, Parking>();
         var starts = new List<TaxiNode>();
-        foreach (var stand in ranked.Take(24).OrderBy(_ => random.Next()))
+        foreach (var stand in ranked.Take(24))
         {
             if (!nodeByParking.TryGetValue(stand.ParkingId, out var node))
                 continue;
@@ -1299,16 +1299,19 @@ public class ProgramH4
             return null;
         }
 
-        // Prefer a route long enough to judge taxiway following, but not a
-        // full airport tour. Fall back to any route that exists.
+        // Coherent taxi clearance, like real ATC: assigned runway,
+        // route via named taxiways, hold short at the holding point.
+        // Evaluate stand/holding-point combinations and take the
+        // shortest valid route; a route far longer than the direct
+        // distance is a detour, not a taxi clearance, and is rejected
+        // while any coherent alternative exists. No randomness: the
+        // same stand and runway always produce the same clearance.
         (List<TaxiNode> Path, TaxiNode Start, TaxiNode End, Parking? Stand)?
-            fallback = null;
+            best = null;
+        var bestScore = double.MaxValue;
 
-        foreach (var start in starts.Take(40))
+        foreach (var start in starts.Take(10))
         {
-            // Real ATC keeps the aircraft on its own side of the
-            // departure runway: only holding points on the same side
-            // as the stand are usable, unless none exist in the data.
             var usableHoldShorts = holdShorts;
             if (nearLat.HasValue && nearLon.HasValue &&
                 runwayHeadingDeg.HasValue)
@@ -1331,41 +1334,49 @@ public class ProgramH4
                     usableHoldShorts = sameSide;
             }
 
-            var candidates = usableHoldShorts
-                .Select(end => (End: end,
-                                Straight: PreparedTaxiGraph.DistanceMeters(start, end)))
-                .Where(c => c.Straight is > 400 and < 3500)
-                .OrderBy(_ => random.Next())
-                .Take(10);
-
-            foreach (var (end, _) in candidates)
+            foreach (var end in usableHoldShorts.Take(10))
             {
+                var straight = PreparedTaxiGraph.DistanceMeters(start, end);
+                if (straight < 150) continue;
                 var path = graph.FindPathNodes(
                     start.NodeId, end.NodeId,
                     aircraft.Type.MinimumTaxiwayWidthMeters,
-                    14.0 * aircraft.Type.WingspanMeters / 35.8);
+                    5.0 * aircraft.Type.WingspanMeters / 35.8);
                 if (path is not { Count: >= 2 }) continue;
 
                 var length = PathLengthMeters(path);
-                fallback ??= (path, start, end,
-                    standByNode.GetValueOrDefault(start.NodeId));
-
-                if (length is > 700 and < 4000)
+                var detourRatio = length / Math.Max(1.0, straight);
+                // Score: real distance, plus a heavy charge for
+                // detouring beyond a coherent taxi route.
+                var score = length +
+                    Math.Max(0.0, detourRatio - 1.35) * 2000.0;
+                if (score < bestScore)
                 {
-                    Log.Information("Taxi route {Start} -> {End}: {Length:F0} m, {Count} nodes",
-                                    start.NodeId, end.NodeId, length, path.Count);
-                    return (path, start, end,
+                    bestScore = score;
+                    best = (path, start, end,
                         standByNode.GetValueOrDefault(start.NodeId));
                 }
             }
         }
 
-        if (fallback != null)
-            Log.Information("Taxi route (fallback) {Start} -> {End}: {Count} nodes",
-                            fallback.Value.Start.NodeId, fallback.Value.End.NodeId,
-                            fallback.Value.Path.Count);
-
-        return fallback;
+        if (best != null)
+        {
+            var length = PathLengthMeters(best.Value.Path);
+            var straight = PreparedTaxiGraph.DistanceMeters(
+                best.Value.Start, best.Value.End);
+            Log.Information(
+                "🧭 Taxi clearance: stand {Stand} via {Streets} to " +
+                "holding point {End}; {Length:F0} m, detour ratio " +
+                "{Ratio:F2}",
+                best.Value.Stand == null
+                    ? best.Value.Start.NodeId
+                    : StandAllocator.Describe(best.Value.Stand),
+                string.Join(", ",
+                    graph.RouteTaxiwayNames(best.Value.Path)),
+                best.Value.End.NodeId, length,
+                length / Math.Max(1.0, straight));
+        }
+        return best;
     }
 
     // Runway exit: holding/await point ahead of the rollout position,
@@ -1400,7 +1411,7 @@ public class ProgramH4
             var path = _runwayGraph.FindPathNodes(
                 startNode.NodeId, exit.Node.NodeId,
                 aircraft.Type.MinimumTaxiwayWidthMeters,
-                14.0 * aircraft.Type.WingspanMeters / 35.8);
+                5.0 * aircraft.Type.WingspanMeters / 35.8);
             if (path is { Count: >= 2 } &&
                 PathLengthMeters(path) < 1800)
             {
@@ -1440,7 +1451,7 @@ public class ProgramH4
             var path = _taxiGraph.FindPathNodes(
                 startNode.NodeId, node.NodeId,
                 aircraft.Type.MinimumTaxiwayWidthMeters,
-                14.0 * aircraft.Type.WingspanMeters / 35.8);
+                5.0 * aircraft.Type.WingspanMeters / 35.8);
             if (path is not { Count: >= 2 }) continue;
             var cost = StandAllocator.Score(stand, aircraft) * 20.0 +
                        PathLengthMeters(path);
