@@ -110,7 +110,7 @@ public sealed class PreparedTaxiGraph
             return new PreparedTaxiGraph(
                 new Dictionary<string, TaxiNode>(),
                 new Dictionary<string, string>(),
-                new Dictionary<string, List<(string, double, string?)>>(),
+                new Dictionary<string, List<(string, double, string?, double)>>(),
                 logger, 0, 0, 0, 0);
         }
 
