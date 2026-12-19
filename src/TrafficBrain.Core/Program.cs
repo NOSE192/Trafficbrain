@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 50;
+    private const int TestNumber = 51;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -1572,7 +1572,27 @@ public class ProgramH4
             // Keep a wider pool: the same-side filter below discards
             // holding points across the runway, which would force the
             // taxi route to cross the runway just to line up.
+            // Only holding points AT the threshold: along-track
+            // -300..+500 m from it and within 300 m of the
+            // centreline. Without this, minimising taxi length
+            // picks a mid-runway intersection holding point next
+            // to the stand and the route is a stub that never
+            // reaches the departure end.
             holdShorts = holdShorts
+                .Where(n =>
+                {
+                    if (!runwayHeadingDeg.HasValue) return true;
+                    var hRad = runwayHeadingDeg.Value * Math.PI / 180.0;
+                    var east = (n.Longitude - nearLon.Value) * 111320.0 *
+                        Math.Cos(nearLat.Value * Math.PI / 180.0);
+                    var north = (n.Latitude - nearLat.Value) * 111320.0;
+                    var along = east * Math.Sin(hRad) +
+                                north * Math.Cos(hRad);
+                    var cross = east * Math.Cos(hRad) -
+                                north * Math.Sin(hRad);
+                    return along > -300.0 && along < 500.0 &&
+                           Math.Abs(cross) < 300.0;
+                })
                 .OrderBy(n => Math.Pow(n.Latitude - nearLat.Value, 2) +
                               Math.Pow(n.Longitude - nearLon.Value, 2))
                 .Take(24)
