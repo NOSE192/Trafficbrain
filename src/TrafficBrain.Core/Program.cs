@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using System.Windows.Media.Imaging;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Serilog;
@@ -42,7 +43,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 35;
+    private const int TestNumber = 36;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -86,6 +87,8 @@ public class ProgramH4
     private static double _pixelsPerMeter = 0.05;
     private static bool _followAircraft = true;
     private static bool _mapBuilt;
+    private static Canvas? _tileLayer;
+    private static readonly HashSet<string> _loadedTiles = new();
 
     // Runway ends derived from the Little Navmap DB at startup.
     private static readonly List<(string Name, double Lat, double Lon, double Heading, double Length)> _runwayEnds = new();
@@ -1344,6 +1347,13 @@ public class ProgramH4
         _runwayGraph = pathfinder.Prepare(nodes, edges,
             snapMeters: 0.5, maxBridgeMeters: 0,
             includeRunwayEdges: true);
+        _mapCanvas?.Dispatcher.Invoke(() =>
+        {
+            _mapBuilt = false;
+            BuildMap();
+            RefreshStrokeThicknesses();
+            ApplyMapTransform();
+        });
         Log.Information(
             "🏢 Facility taxi graph active: {Nodes} nodes, {Edges} " +
             "edges, {Parkings} parkings, {HoldShorts} hold-shorts, " +
@@ -1731,6 +1741,12 @@ public class ProgramH4
         if (_worldLayer == null || _mapBuilt) return;
         _mapBuilt = true;
         _worldLayer.Children.Clear();
+        _loadedTiles.Clear();
+        // Real satellite map under the airport drawing (Esri World
+        // Imagery tiles, cached by WPF). If there is no internet the
+        // dark background and the taxi drawing still work.
+        _tileLayer = new Canvas { Opacity = 0.85 };
+        _worldLayer.Children.Add(_tileLayer);
         _mapLines.Clear();
         _runwayCentrelines.Clear();
         _parkingMarkers.Clear();
@@ -1825,8 +1841,10 @@ public class ProgramH4
         {
             Fill = Brushes.Red,
             Stroke = Brushes.White,
-            StrokeThickness = 2.0 / _pixelsPerMeter
+            StrokeThickness = 2.0 / _pixelsPerMeter,
+            ToolTip = "TBR001"
         };
+        ToolTipService.SetInitialShowDelay(_aircraftMarker, 100);
         _worldLayer.Children.Add(_aircraftMarker);
         UpdateMarkerSize();
     }
@@ -1945,11 +1963,76 @@ public class ProgramH4
             width / 2 - _centerX * _pixelsPerMeter,
             height / 2 - _centerY * _pixelsPerMeter));
         _worldLayer.RenderTransform = transform;
+        RefreshSatelliteTiles(width, height);
+    }
+
+    // Satellite tiles covering the visible world rectangle. Tile
+    // zoom follows the map scale; tiles are placed in world metres
+    // so pan/zoom/follow need no extra work.
+    private static void RefreshSatelliteTiles(double width, double height)
+    {
+        if (_tileLayer == null) return;
+        var metersPerPixel = 1.0 / _pixelsPerMeter;
+        // Web-mercator ground resolution at the airport latitude.
+        var zoom = (int)Math.Clamp(Math.Round(Math.Log2(
+            156543.03392 * Math.Cos(_originLat * Math.PI / 180.0) /
+            metersPerPixel)), 10, 18);
+        var n = Math.Pow(2, zoom);
+        var tileMeters = 40075016.686 *
+            Math.Cos(_originLat * Math.PI / 180.0) / n;
+        var halfW = width / 2 / _pixelsPerMeter;
+        var halfH = height / 2 / _pixelsPerMeter;
+        // World metres -> lat/lon of the visible corners.
+        double LatOf(double y) => _originLat - y / 111320.0;
+        double LonOf(double x) => _originLon + x /
+            (111320.0 * Math.Cos(_originLat * Math.PI / 180.0));
+        int TileX(double lon) => (int)Math.Floor((lon + 180.0) / 360.0 * n);
+        int TileY(double lat)
+        {
+            var rad = lat * Math.PI / 180.0;
+            return (int)Math.Floor(
+                (1 - Math.Log(Math.Tan(rad) + 1 / Math.Cos(rad)) /
+                 Math.PI) / 2 * n);
+        }
+        var x0 = TileX(LonOf(_centerX - halfW));
+        var x1 = TileX(LonOf(_centerX + halfW));
+        var y0 = TileY(LatOf(_centerY - halfH));
+        var y1 = TileY(LatOf(_centerY + halfH));
+        if ((x1 - x0 + 1) * (y1 - y0 + 1) > 64) return;
+        for (var tx = x0; tx <= x1; tx++)
+        for (var ty = y0; ty <= y1; ty++)
+        {
+            var key = $"{zoom}/{tx}/{ty}";
+            if (!_loadedTiles.Add(key)) continue;
+            var lonWest = tx / n * 360.0 - 180.0;
+            var latNorth = Math.Atan(Math.Sinh(
+                Math.PI * (1 - 2 * ty / n))) * 180.0 / Math.PI;
+            var (wx, wy) = ToWorldMeters(latNorth, lonWest);
+            var image = new Image
+            {
+                Width = tileMeters,
+                Height = tileMeters,
+                Stretch = Stretch.Fill,
+                Source = new BitmapImage(new Uri(
+                    "https://server.arcgisonline.com/ArcGIS/rest/" +
+                    $"services/World_Imagery/MapServer/tile/{zoom}/{ty}/{tx}"))
+            };
+            Canvas.SetLeft(image, wx);
+            Canvas.SetTop(image, wy);
+            _tileLayer.Children.Add(image);
+        }
     }
 
     private static void UpdateAircraftMarker(double lat, double lon)
     {
         if (_aircraftMarker == null) return;
+        var m = _aircraftManager;
+        if (m != null)
+            _aircraftMarker.ToolTip =
+                $"{m.BridgeCallsign} · {m.Profile.Type.IcaoType}\n" +
+                $"{m.RouteFrom} → {m.RouteTo}\n" +
+                $"{m.GetSpeedKts():F0} kt · {m.GetAltitudeFt():F0} ft · " +
+                $"hdg {m.GetHeading():F0}°";
 
         var (x, y) = ToWorldMeters(lat, lon);
         var size = _aircraftMarker.Width;
