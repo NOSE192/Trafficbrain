@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 59;
+    private const int TestNumber = 60;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -77,6 +77,7 @@ public class ProgramH4
     private static Polyline? _routeLine;
     private static Polyline? _flightPlanLine;
     private static Polyline? _arrivalLine;
+    private static string _sessionLogPath = "";
     private static List<TaxiNode>? _lastArrivalPath;
     private static readonly List<Line> _mapLines = new();
     private static readonly List<Line> _runwayCentrelines = new();
@@ -114,14 +115,14 @@ public class ProgramH4
 
             // Always next to the executable, wherever it is
             // launched from, so the log is findable.
-            var logPath = System.IO.Path.Combine(
+            _sessionLogPath = System.IO.Path.Combine(
                 AppDomain.CurrentDomain.BaseDirectory, "logs",
                 "trafficbrain-" +
                 DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".log");
 
             Log.Logger = new LoggerConfiguration()
                 .MinimumLevel.Debug()
-                .WriteTo.File(logPath, rollOnFileSizeLimit: false, retainedFileCountLimit: 30,
+                .WriteTo.File(_sessionLogPath, rollOnFileSizeLimit: false, retainedFileCountLimit: 30,
                     outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} [{Level:u3}] {Message:lj}{NewLine}{Exception}")
                 .CreateLogger();
 
@@ -280,6 +281,24 @@ public class ProgramH4
             var controlRow = new WrapPanel();
             controlRow.Children.Add(stopButton);
             controlRow.Children.Add(resetButton);
+            var logButton = MakeButton("Abrir log");
+            logButton.Click += (s, e) =>
+            {
+                try
+                {
+                    System.Diagnostics.Process.Start(
+                        new System.Diagnostics.ProcessStartInfo(
+                            "explorer.exe",
+                            "/select,\"" + _sessionLogPath + "\"")
+                        { UseShellExecute = true });
+                }
+                catch (Exception ex)
+                {
+                    statusText.Text += "\n\nLog: " + _sessionLogPath +
+                        " (" + ex.Message + ")";
+                }
+            };
+            controlRow.Children.Add(logButton);
 
             var zoomRow = new WrapPanel();
             zoomRow.Children.Add(zoomInButton);
