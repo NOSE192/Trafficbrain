@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 51;
+    private const int TestNumber = 52;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -847,8 +847,8 @@ public class ProgramH4
                     var crossings = CountRunwayCrossings(
                         candidateRoute.Value.Path);
                     var jointScore = crossings * 4000.0 +
-                        PathLengthMeters(candidateRoute.Value.Path) -
-                        head * 50.0;
+                        PathLengthMeters(candidateRoute.Value.Path) +
+                        Math.Max(0.0, -head) * 150.0 + cross * 20.0;
                     Log.Information(
                         "🛫 Candidate RWY {Designator}: crossings " +
                         "{Crossings}, taxi {Length:F0} m, headwind " +
@@ -1348,6 +1348,17 @@ public class ProgramH4
             }
         }
         _airportName = layout.Name;
+        try
+        {
+            System.IO.Directory.CreateDirectory("fixtures");
+            System.IO.File.WriteAllText(
+                $"fixtures/{_airportIdent}-layout.json",
+                System.Text.Json.JsonSerializer.Serialize(layout));
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Could not dump layout fixture");
+        }
         _originLat = layout.Latitude;
         _originLon = layout.Longitude;
         if (layout.AltitudeMeters > 0)
@@ -1497,9 +1508,31 @@ public class ProgramH4
                 var p2 = ToWorldMeters(
                     path[i + 1].Latitude, path[i + 1].Longitude);
                 if (SegmentsIntersect(a, b, p1, p2)) crossings++;
+                // Touch crossing: scenery often splits the crossing
+                // at a node ON the centreline, so neither segment
+                // strictly intersects it. Count arriving at such a
+                // node from off the line.
+                else if (DistanceToSegmentMeters(p2, a, b) < 5.0 &&
+                         DistanceToSegmentMeters(p1, a, b) >= 5.0)
+                    crossings++;
             }
         }
         return crossings;
+    }
+
+    private static double DistanceToSegmentMeters(
+        (double X, double Y) p, (double X, double Y) a,
+        (double X, double Y) b)
+    {
+        var dx = b.X - a.X;
+        var dy = b.Y - a.Y;
+        var len2 = dx * dx + dy * dy;
+        var t = len2 == 0 ? 0 :
+            Math.Clamp(((p.X - a.X) * dx + (p.Y - a.Y) * dy) / len2,
+                       0.0, 1.0);
+        var cx = a.X + t * dx - p.X;
+        var cy = a.Y + t * dy - p.Y;
+        return Math.Sqrt(cx * cx + cy * cy);
     }
 
     private static bool SegmentsIntersect(
