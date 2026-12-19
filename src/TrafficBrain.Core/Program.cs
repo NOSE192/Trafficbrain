@@ -43,7 +43,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 37;
+    private const int TestNumber = 38;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -89,6 +89,13 @@ public class ProgramH4
     private static bool _mapBuilt;
     private static Canvas? _tileLayer;
     private static readonly HashSet<string> _loadedTiles = new();
+    private static int _tileZoom = -1;
+    // Last drawn route/plan, kept so rebuilding the map (when the
+    // Facility layout arrives) does not erase the orange route the
+    // user is looking at.
+    private static List<TaxiNode>? _lastRoutePath;
+    private static FlightPlan? _lastFlightPlan;
+    private static DateTime _lastToolTipUpdate = DateTime.MinValue;
 
     // Runway ends derived from the Little Navmap DB at startup.
     private static readonly List<(string Name, double Lat, double Lon, double Heading, double Length)> _runwayEnds = new();
@@ -881,7 +888,31 @@ public class ProgramH4
                     var hRad = rwy.Heading * Math.PI / 180.0;
                     var entryLat = rwy.Lat + 150 / 111320.0 * Math.Cos(hRad);
                     var entryLon = rwy.Lon + 150 / (111320.0 * Math.Cos(rwy.Lat * Math.PI / 180.0)) * Math.Sin(hRad);
-                    var entryNode = _runwayGraph.Nodes
+                    // Entry node must lie ON the runway (incident to a
+                    // RUNWAY edge): the merely nearest node can be on
+                    // the parallel taxiway, and line-up then drives
+                    // straight across the grass to the threshold.
+                    var runwayNodeIds = new HashSet<string>();
+                    if (_taxiEdges != null)
+                        foreach (var edge in _taxiEdges)
+                        {
+                            if (edge.PathType == null ||
+                                !edge.PathType.Contains(
+                                    "RUNWAY",
+                                    StringComparison.OrdinalIgnoreCase))
+                                continue;
+                            var fromId = _runwayGraph.CanonicalId(
+                                edge.FromNodeId);
+                            var toId = _runwayGraph.CanonicalId(
+                                edge.ToNodeId);
+                            if (fromId != null) runwayNodeIds.Add(fromId);
+                            if (toId != null) runwayNodeIds.Add(toId);
+                        }
+                    var entryCandidates = runwayNodeIds.Count > 0
+                        ? _runwayGraph.Nodes.Where(
+                            n => runwayNodeIds.Contains(n.NodeId))
+                        : _runwayGraph.Nodes;
+                    var entryNode = entryCandidates
                         .OrderBy(n => PreparedTaxiGraph.DistanceMeters(
                             n.Latitude, n.Longitude, entryLat, entryLon))
                         .FirstOrDefault();
@@ -1267,10 +1298,18 @@ public class ProgramH4
                 NodeId = id,
                 Latitude = point.Latitude,
                 Longitude = point.Longitude,
-                // Hold-short points are taxi points of type
-                // HOLD_SHORT / ILS_HOLD_SHORT (and no-draw variants).
-                NodeType = point.Type is 2 or 4 or 5 or 6
-                    ? "HSND" : "TAXI"
+                // Taxi point types: 2/5 HOLD_SHORT (+no-draw),
+                // 4/6 ILS_HOLD_SHORT (+no-draw), 1 NORMAL. Keep ILS
+                // hold-shorts distinct ("IHSND", as the Little
+                // Navmap graph already did): a departure clearance
+                // ends at a normal hold-short, not at an ILS
+                // protection point further back on the taxiway.
+                NodeType = point.Type switch
+                {
+                    2 or 5 => "HSND",
+                    4 or 6 => "IHSND",
+                    _ => "N"
+                }
             };
         }
         var parkings = new List<Parking>();
@@ -1346,7 +1385,10 @@ public class ProgramH4
         _runwayGraph = pathfinder.Prepare(nodes, edges,
             snapMeters: 0.5, maxBridgeMeters: 0,
             includeRunwayEdges: true);
-        _mapCanvas?.Dispatcher.Invoke(() =>
+        // BeginInvoke, not Invoke: this runs on the SimConnect pump
+        // thread, and rebuilding the map (thousands of shapes) must
+        // not stall the visual-frame tick that drives kinematics.
+        _mapCanvas?.Dispatcher.BeginInvoke(() =>
         {
             _mapBuilt = false;
             BuildMap();
@@ -1355,10 +1397,11 @@ public class ProgramH4
         });
         Log.Information(
             "🏢 Facility taxi graph active: {Nodes} nodes, {Edges} " +
-            "edges, {Parkings} parkings, {HoldShorts} hold-shorts, " +
-            "names: {Names}",
+            "edges, {Parkings} parkings, {HoldShorts} hold-shorts " +
+            "({IlsHoldShorts} ILS), names: {Names}",
             nodes.Count, edges.Count, parkings.Count,
-            layout.Points.Count(pt => pt.Type is 2 or 4 or 5 or 6),
+            layout.Points.Count(pt => pt.Type is 2 or 5),
+            layout.Points.Count(pt => pt.Type is 4 or 6),
             string.Join(", ", layout.TaxiNames.Take(20)));
     }
 
@@ -1825,6 +1868,7 @@ public class ProgramH4
             StrokeLineJoin = PenLineJoin.Round
         };
         _worldLayer.Children.Add(_routeLine);
+        if (_lastRoutePath != null) DrawRoute(_lastRoutePath);
 
         // Flight-plan legs in cyan, under the aircraft marker: the
         // circuit the plan will fly, visible before takeoff.
@@ -1835,6 +1879,7 @@ public class ProgramH4
             StrokeLineJoin = PenLineJoin.Round
         };
         _worldLayer.Children.Add(_flightPlanLine);
+        if (_lastFlightPlan != null) DrawFlightPlan(_lastFlightPlan);
 
         _aircraftMarker = new Ellipse
         {
@@ -1850,6 +1895,7 @@ public class ProgramH4
 
     private static void DrawRoute(List<TaxiNode> path)
     {
+        _lastRoutePath = path;
         if (_routeLine == null) return;
         _routeLine.Points = new PointCollection(
             path.Select(n =>
@@ -1861,6 +1907,7 @@ public class ProgramH4
 
     private static void DrawFlightPlan(FlightPlan plan)
     {
+        _lastFlightPlan = plan;
         if (_flightPlanLine == null) return;
         var points = new List<Point>();
         var (tx, ty) = ToWorldMeters(
@@ -1877,6 +1924,8 @@ public class ProgramH4
 
     private static void ClearRoute()
     {
+        _lastRoutePath = null;
+        _lastFlightPlan = null;
         if (_routeLine != null)
             _routeLine.Points = new PointCollection();
         if (_flightPlanLine != null)
@@ -1993,6 +2042,15 @@ public class ProgramH4
                 (1 - Math.Log(Math.Tan(rad) + 1 / Math.Cos(rad)) /
                  Math.PI) / 2 * n);
         }
+        if (zoom != _tileZoom)
+        {
+            // Zoom changed: tiles from the old level would otherwise
+            // stack under/over the new ones forever (follow mode
+            // crosses levels as the aircraft climbs away).
+            _tileZoom = zoom;
+            _tileLayer.Children.Clear();
+            _loadedTiles.Clear();
+        }
         var x0 = TileX(LonOf(_centerX - halfW));
         var x1 = TileX(LonOf(_centerX + halfW));
         var y0 = TileY(LatOf(_centerY - halfH));
@@ -2026,12 +2084,19 @@ public class ProgramH4
     {
         if (_aircraftMarker == null) return;
         var m = _aircraftManager;
-        if (m != null)
+        // Refresh the hover card at 2 Hz: assigning ToolTip every
+        // 33 ms tick makes WPF restart the tooltip instead of
+        // letting it open and stay readable.
+        if (m != null &&
+            (DateTime.UtcNow - _lastToolTipUpdate).TotalMilliseconds >= 500)
+        {
+            _lastToolTipUpdate = DateTime.UtcNow;
             _aircraftMarker.ToolTip =
                 $"{m.BridgeCallsign} · {m.Profile.Type.IcaoType}\n" +
                 $"{m.RouteFrom} → {m.RouteTo}\n" +
                 $"{m.GetSpeedKts():F0} kt · {m.GetAltitudeFt():F0} ft · " +
                 $"hdg {m.GetHeading():F0}°";
+        }
 
         var (x, y) = ToWorldMeters(lat, lon);
         var size = _aircraftMarker.Width;
