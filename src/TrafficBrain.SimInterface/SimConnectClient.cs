@@ -197,6 +197,14 @@ public class SimConnectClient : IDisposable
     private readonly List<FacilityTaxiPath> _facilityPaths = new();
     private readonly List<FacilityParking> _facilityParkings = new();
     private readonly List<string> _facilityNames = new();
+    // One layout request at a time: a second request with the same
+    // request ID interleaves its records into the same lists, and
+    // taxi points are indexed by arrival order while paths refer
+    // to the sim's own indices, so interleaving corrupts the graph.
+    private bool _facilityRequestInFlight;
+    private bool _facilityLayoutReceived;
+    private int _expectedRunways, _expectedPoints, _expectedPaths,
+        _expectedParkings, _expectedNames;
 
     /// <summary>Ask the sim for an object's resting height data (1 Hz).</summary>
     public void RequestObjectInfo(uint objectId)
@@ -216,6 +224,9 @@ public class SimConnectClient : IDisposable
     {
         Enqueue(sc =>
         {
+            if (_facilityRequestInFlight || _facilityLayoutReceived)
+                return;
+            _facilityRequestInFlight = true;
             _logger.LogInformation(
                 "🏢 Facility API: requesting {Icao} from MSFS", icao);
             sc.RequestFacilityData(
@@ -509,6 +520,11 @@ public class SimConnectClient : IDisposable
                     _facilityPaths.Clear();
                     _facilityParkings.Clear();
                     _facilityNames.Clear();
+                    _expectedRunways = airport.RunwayCount;
+                    _expectedPoints = airport.TaxiPointCount;
+                    _expectedPaths = airport.TaxiPathCount;
+                    _expectedParkings = airport.TaxiParkingCount;
+                    _expectedNames = airport.TaxiNameCount;
                     _logger.LogInformation(
                         "🏢 Facility API airport: {Name} " +
                         "({Lat:F4}, {Lon:F4}), {Runways} runways, " +
@@ -576,12 +592,29 @@ public class SimConnectClient : IDisposable
     private void OnRecvFacilityDataEnd(
         SimConnect sender, SIMCONNECT_RECV_FACILITY_DATA_END data)
     {
+        _facilityRequestInFlight = false;
         _logger.LogInformation(
             "🏢 Facility API: layout complete, {Points} points, " +
             "{Paths} paths, {Parkings} parkings, {Names} names",
             _facilityPoints.Count, _facilityPaths.Count,
             _facilityParkings.Count, _facilityNames.Count);
+        if (_facilityRunways.Count != _expectedRunways ||
+            _facilityPoints.Count != _expectedPoints ||
+            _facilityPaths.Count != _expectedPaths ||
+            _facilityParkings.Count != _expectedParkings ||
+            _facilityNames.Count != _expectedNames)
+            _logger.LogWarning(
+                "🏢 Facility counts mismatch: runways {R}/{ER}, " +
+                "points {P}/{EP}, paths {Pa}/{EPa}, parkings " +
+                "{K}/{EK}, names {N}/{EN}",
+                _facilityRunways.Count, _expectedRunways,
+                _facilityPoints.Count, _expectedPoints,
+                _facilityPaths.Count, _expectedPaths,
+                _facilityParkings.Count, _expectedParkings,
+                _facilityNames.Count, _expectedNames);
         if (_facilityPoints.Count > 0 && _facilityPaths.Count > 0)
+        {
+            _facilityLayoutReceived = true;
             FacilityLayoutReceived?.Invoke(new FacilityAirportLayout(
                 _facilityName, _facilityLat, _facilityLon,
                 _facilityAltMeters,
@@ -590,6 +623,7 @@ public class SimConnectClient : IDisposable
                 new List<FacilityTaxiPath>(_facilityPaths),
                 new List<FacilityParking>(_facilityParkings),
                 new List<string>(_facilityNames)));
+        }
     }
 
     // Bias offsets from the airport reference point: X east,
@@ -672,6 +706,10 @@ public class SimConnectClient : IDisposable
         {
             _simConnect = null;
             _connected = false;
+            // A layout stream cut by a disconnect never sends its
+            // end marker; without this the retry timer would be
+            // blocked by the in-flight guard forever.
+            _facilityRequestInFlight = false;
 
             // Commands queued for a dead connection must not run against the
             // next one (stale spawns, stale despawns).

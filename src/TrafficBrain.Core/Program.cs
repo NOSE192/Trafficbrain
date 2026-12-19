@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 45;
+    private const int TestNumber = 46;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -1244,6 +1244,15 @@ public class ProgramH4
     private static void ApplyFacilityLayout(
         SimConnectClient.FacilityAirportLayout layout)
     {
+        // A retry that was already in flight when the first layout
+        // arrived must not rebuild the graph or yank the map back
+        // to the airport centre while Jon is inspecting a route.
+        if (_taxiGraph != null)
+        {
+            Log.Information(
+                "🏢 Duplicate facility layout ignored; graph already active");
+            return;
+        }
         // Full Facility Data: runways, airport reference and ground
         // altitude also come from MSFS, so nothing about the
         // airport layout depends on the Little Navmap database
