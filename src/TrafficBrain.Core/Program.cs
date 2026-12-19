@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 44;
+    private const int TestNumber = 45;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -605,6 +605,11 @@ public class ProgramH4
             void OnConnected()
             {
                 EnsureDefinitionsRegistered();
+                // Ask MSFS for the airport layout only after the
+                // facility definition is registered; asking earlier
+                // silently returns nothing and, with no database
+                // fallback, leaves no map and no graph.
+                _simConnect?.RequestAirportFacilityData(_airportIdent);
                 window.Dispatcher.Invoke(() =>
                 {
                     SetPhaseButtonsEnabled(true);
@@ -629,9 +634,6 @@ public class ProgramH4
 
             _simConnect.Connected += (s, e) =>
             {
-                // Facility Data: airport layout straight from MSFS.
-                _simConnect.RequestAirportFacilityData(
-                    _airportIdent);
                 try { OnConnected(); }
                 catch (Exception ex) { Log.Error(ex, "Failed to handle Connected event"); }
             };
@@ -653,6 +655,28 @@ public class ProgramH4
                     connectionPollTimer.Stop();
             };
             connectionPollTimer.Start();
+
+            // Keep asking for the layout until MSFS answers (the
+            // scenery may still be loading when we connect).
+            var layoutRetryTimer = new System.Windows.Threading.DispatcherTimer
+            {
+                Interval = TimeSpan.FromSeconds(5)
+            };
+            layoutRetryTimer.Tick += (s, e) =>
+            {
+                if (_taxiGraph != null)
+                {
+                    layoutRetryTimer.Stop();
+                    return;
+                }
+                if (_simConnect is { IsConnected: true })
+                {
+                    Log.Information(
+                        "🏢 Facility layout not received yet, asking again");
+                    _simConnect.RequestAirportFacilityData(_airportIdent);
+                }
+            };
+            layoutRetryTimer.Start();
 
             followCheckBox.Checked += (s, e) => _followAircraft = true;
             followCheckBox.Unchecked += (s, e) => _followAircraft = false;
@@ -965,7 +989,7 @@ public class ProgramH4
 
                 if (_runwayEnds.Count == 0)
                 {
-                    statusText.Text += "\n\nNo runways loaded from the DB; cannot run TAKEOFF.";
+                    statusText.Text += "\n\nNo runways from MSFS yet; wait for the facility layout.";
                     return;
                 }
 
@@ -993,7 +1017,7 @@ public class ProgramH4
 
                 if (_runwayEnds.Count == 0)
                 {
-                    statusText.Text += "\n\nNo runways loaded from the DB; cannot run LANDING.";
+                    statusText.Text += "\n\nNo runways from MSFS yet; wait for the facility layout.";
                     return;
                 }
 
@@ -1351,6 +1375,7 @@ public class ProgramH4
         {
             _mapBuilt = false;
             BuildMap();
+            CentreMapOn(_originLat, _originLon, pixelsPerMeter: 0.05);
             RefreshStrokeThicknesses();
             ApplyMapTransform();
         });
