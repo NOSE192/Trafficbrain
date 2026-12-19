@@ -75,6 +75,7 @@ public class AircraftManager
     { get; set; }
     private DateTime _awaitingStandSince;
     private bool _exitRouteRequested;
+    private DateTime _exitRouteRetryAt = DateTime.MinValue;
 
     public void SetFlightPlan(FlightPlan? plan)
     {
@@ -1793,6 +1794,7 @@ public class AircraftManager
         // for an exit path to a holding/await point ahead, instead
         // of stopping on the runway and leaving wherever.
         if (!_exitRouteRequested && _currentSpeedKts <= 35.0 &&
+            DateTime.UtcNow >= _exitRouteRetryAt &&
             RunwayExitProvider != null)
         {
             _exitRouteRequested = true;
@@ -1809,8 +1811,15 @@ public class AircraftManager
                     exitPath.Count);
                 return;
             }
+            // Do not give up on the first null: the monotonic
+            // filter may reject every candidate from this exact
+            // spot, and a few seconds further on a later exit
+            // can pass. Without the retry the rollout fell back
+            // to reversing the taxi-out path from the runway.
+            _exitRouteRequested = false;
+            _exitRouteRetryAt = DateTime.UtcNow.AddSeconds(3);
             _logger.LogWarning(
-                "No runway exit route found; continuing rollout");
+                "No runway exit route found; retrying in 3 s");
         }
         
         if (_currentSpeedKts < 60 && !_rolloutSystemsSent)
@@ -1889,20 +1898,41 @@ public class AircraftManager
                 "⏸ Holding at await point, requesting stand assignment");
             return;
         }
-        var waypoint = _taxiPath[_currentWaypointIndex];
-        var dist = Distance(_currentLat, _currentLon,
-                            waypoint.Latitude, waypoint.Longitude);
-        if (dist < WAYPOINT_REACHED_METERS)
+        // Advance past every waypoint reached OR passed abeam.
+        // Capturing only within 15 m orbited for 88 s in the
+        // Test 56 log: at 12+ kt the ground turn radius is
+        // ~44 m, so a corner cut wider than 15 m leaves the
+        // waypoint behind and the aircraft circles it forever.
+        while (_currentWaypointIndex < _taxiPath.Count)
         {
+            var wp = _taxiPath[_currentWaypointIndex];
+            var d = Distance(_currentLat, _currentLon,
+                             wp.Latitude, wp.Longitude);
+            var passed = false;
+            if (_currentWaypointIndex + 1 < _taxiPath.Count)
+            {
+                var next = _taxiPath[_currentWaypointIndex + 1];
+                passed = Distance(_currentLat, _currentLon,
+                                  next.Latitude, next.Longitude) < d;
+            }
+            var behind = Math.Abs(WrapAngle(
+                Bearing(_currentLat, _currentLon,
+                        wp.Latitude, wp.Longitude) -
+                _currentHeading)) > 100.0 && d < 80.0;
+            if (d >= WAYPOINT_REACHED_METERS && !passed && !behind)
+                break;
             _currentWaypointIndex++;
-            if (_currentWaypointIndex >= _taxiPath.Count) return;
-            waypoint = _taxiPath[_currentWaypointIndex];
         }
+        if (_currentWaypointIndex >= _taxiPath.Count) return;
+        var waypoint = _taxiPath[_currentWaypointIndex];
         var bearing = Bearing(_currentLat, _currentLon,
                               waypoint.Latitude, waypoint.Longitude);
-        // Exit at speed, slowing to taxi speed for the turn off.
-        var targetSpeed = Math.Min(
-            Math.Max(TaxiSpeedForTurn(bearing), 12.0), 35.0);
+        // Sharp turn off gets true taxi turn speed: the old
+        // 12 kt floor made turn radius wider than capture.
+        var turnError = Math.Abs(WrapAngle(bearing - _currentHeading));
+        var targetSpeed = turnError > 25.0
+            ? TaxiSpeedForTurn(bearing)
+            : Math.Min(Math.Max(TaxiSpeedForTurn(bearing), 12.0), 35.0);
         MoveToward(waypoint.Latitude, waypoint.Longitude, bearing,
                    targetSpeed, dt, onGround: true);
     }

@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 57;
+    private const int TestNumber = 58;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -112,7 +112,12 @@ public class ProgramH4
                 .AddJsonFile("appsettings.json", optional: false)
                 .Build();
 
-            var logPath = "logs/trafficbrain-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".log";
+            // Always next to the executable, wherever it is
+            // launched from, so the log is findable.
+            var logPath = Path.Combine(
+                AppDomain.CurrentDomain.BaseDirectory, "logs",
+                "trafficbrain-" +
+                DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".log");
 
             Log.Logger = new LoggerConfiguration()
                 .MinimumLevel.Debug()
@@ -1904,6 +1909,11 @@ public class ProgramH4
                     prevAlong = Math.Max(prevAlong, nodeAlong);
                 }
             }
+            if (!monotonic || PathLengthMeters(path!) >= 1800)
+                Log.Information(
+                    "Runway exit candidate {Node} rejected: " +
+                    "monotonic={Monotonic}, nodes={Count}",
+                    exit.Node.NodeId, monotonic, path?.Count ?? 0);
             if (monotonic && PathLengthMeters(path!) < 1800)
             {
                 Log.Information(
