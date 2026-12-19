@@ -178,6 +178,7 @@ public class AircraftManager
     private const double WAYPOINT_REACHED_METERS = 15.0;
     
     // Pattern waypoints (set during Init)
+    private ApproachProcedure? _approach;
     private (double Lat, double Lon)? _departureEnd;
     private (double Lat, double Lon)? _downwindPoint;
     private (double Lat, double Lon)? _basePoint;
@@ -802,6 +803,7 @@ public class AircraftManager
             _runwayThreshold = (thresholdLat, thresholdLon);
             _runwayHeading = NormalizeHeading(heading);
             _finalPoint = (thresholdLat, thresholdLon);
+            _approach = new ApproachProcedure(thresholdLat, thresholdLon, heading);
             SetGear(true);
             SetFlaps(4);
             if (_currentSpeedKts < 80) _currentSpeedKts = APPROACH_SPEED_KTS;
@@ -1127,10 +1129,10 @@ public class AircraftManager
         {
             _state = AircraftState.Climb;
             _stateEntryTime = DateTime.UtcNow;
-            _targetAlt = PATTERN_ALTITUDE_FT;
+            _targetAlt = _groundAltitudeFt + PATTERN_ALTITUDE_FT;
             SetGear(false);
             SetFlaps(0);
-            _logger.LogInformation("▶ State: Climb to {Alt}ft", PATTERN_ALTITUDE_FT);
+            _logger.LogInformation("▶ State: Climb to {Alt}ft AGL", PATTERN_ALTITUDE_FT);
         }
     }
 
@@ -1157,7 +1159,15 @@ public class AircraftManager
             var north = (_currentLat - refLat) * 111320.0;
             var hdgRad = _runwayHeading * Math.PI / 180.0;
             var crossTrack = east * Math.Cos(hdgRad) - north * Math.Sin(hdgRad);
-            desired = _runwayHeading - Math.Clamp(crossTrack * 0.15, -5.0, 5.0);
+            var alongTrack = east * Math.Sin(hdgRad) + north * Math.Cos(hdgRad);
+            // Intercept angle that actually closes on the centreline:
+            // the old 5 deg cap could not capture it from a base leg,
+            // so the aircraft paralleled the runway or orbited. Aim at
+            // the threshold, capped at 30 deg, easing as it aligns.
+            var interceptDeg = Math.Clamp(
+                Math.Atan2(crossTrack, Math.Max(-alongTrack, 800.0)) *
+                180.0 / Math.PI, -30.0, 30.0);
+            desired = _runwayHeading - interceptDeg;
         }
 
         var error = WrapAngle(desired - _currentHeading);
@@ -1235,11 +1245,15 @@ public class AircraftManager
 
     private void UpdateDownwind(double dt)
     {
-        if (!_downwindPoint.HasValue) return;
-        
-        var dist = Distance(_currentLat, _currentLon, _downwindPoint.Value.Lat, _downwindPoint.Value.Lon);
-        
-        if (dist < 300)  // 300m to downwind point
+        if (_approach == null) { CalculatePatternWaypoints(); if (_approach == null) return; }
+
+        // Leg-based guidance with fly-by sequencing (ApproachEngine):
+        // sequencing on a 300 m radius around the fix made the aircraft
+        // orbit it forever, because the turn radius at pattern speed
+        // is over a kilometre.
+        if (_approach.ShouldSequenceLeg(_currentLat, _currentLon,
+                _approach.DownwindEntry, _approach.DownwindEnd,
+                ApproachProcedure.DownwindTurnAnticipationMeters))
         {
             _state = AircraftState.Base;
             _stateEntryTime = DateTime.UtcNow;
@@ -1251,37 +1265,48 @@ public class AircraftManager
             _logger.LogInformation("▶ State: Base");
             return;
         }
-        
-        var bearing = Bearing(_currentLat, _currentLon, _downwindPoint.Value.Lat, _downwindPoint.Value.Lon);
-        _currentAlt = Approach(_currentAlt, _groundAltitudeFt + 1500, 8.0 * dt);
+
+        var desired = _approach.DesiredHeadingForLeg(
+            _currentLat, _currentLon,
+            _approach.DownwindEntry, _approach.DownwindEnd);
+        _currentAlt = Approach(_currentAlt,
+            _groundAltitudeFt + ApproachProcedure.PatternAltitudeAglFt, 8.0 * dt);
         _currentPitch = Approach(_currentPitch, 0, 2.0 * dt);
-        MoveToward(_downwindPoint.Value.Lat, _downwindPoint.Value.Lon, bearing, 180.0, dt, onGround: false);
+        MoveWithDesiredHeading(desired, 180.0, dt, onGround: false);
     }
-    
+
     private void UpdateBase(double dt)
     {
-        if (!_basePoint.HasValue) return;
-        
-        var dist = Distance(_currentLat, _currentLon, _basePoint.Value.Lat, _basePoint.Value.Lon);
-        
-        if (dist < 400)
+        if (_approach == null) { CalculatePatternWaypoints(); if (_approach == null) return; }
+
+        // Start the turn to final one turn radius before the
+        // centreline so the arc rolls out aligned, instead of
+        // overshooting and circling back.
+        if (_approach.ShouldSequenceLeg(_currentLat, _currentLon,
+                _approach.DownwindEnd, _approach.FinalIntercept,
+                ApproachProcedure.BaseTurnAnticipationMeters))
         {
             _state = AircraftState.FinalApproach;
             _stateEntryTime = DateTime.UtcNow;
             SetGear(true);
             SetFlaps(4);
-            _logger.LogInformation("▶ State: FinalApproach (pattern intercept)");
+            _logger.LogInformation(
+                "▶ State: FinalApproach (intercept {Dist:F0} m, cross {Cross:F0} m)",
+                -_approach.AlongTrackMeters(_currentLat, _currentLon),
+                _approach.CrossTrackMeters(_currentLat, _currentLon));
             return;
         }
 
-        var bearing = Bearing(_currentLat, _currentLon, _basePoint.Value.Lat, _basePoint.Value.Lon);
-        var interceptAlt = GroundPlaneAltitudeFt +
-            5000 * Math.Tan(3.0 * Math.PI / 180.0) * 3.28084;
-        _currentAlt = Approach(_currentAlt, interceptAlt, 10.0 * dt);
+        var desired = _approach.DesiredHeadingForLeg(
+            _currentLat, _currentLon,
+            _approach.DownwindEnd, _approach.FinalIntercept,
+            lookaheadMeters: 1500.0);
+        _currentAlt = Approach(_currentAlt,
+            _groundAltitudeFt + ApproachProcedure.BaseAltitudeAglFt, 10.0 * dt);
         _currentPitch = Approach(_currentPitch, 0, 2.0 * dt);
-        MoveToward(_basePoint.Value.Lat, _basePoint.Value.Lon, bearing, 160.0, dt, onGround: false);
+        MoveWithDesiredHeading(desired, 160.0, dt, onGround: false);
     }
-    
+
     private void UpdateFinal(double dt)
     {
         if (!_finalPoint.HasValue) return;
@@ -1351,10 +1376,25 @@ public class AircraftManager
         var groundKts = Math.Max(60, _currentSpeedKts - HeadwindKt);
         var secondsToThreshold = Math.Max(0, -AlongTrackFromThreshold()) /
                                  (groundKts * 0.514444);
-        if ((RunwayOccupied && secondsToThreshold <= 30) ||
-            (unstable && heightAglFt < 500))
+        // Stabilized gate: weather/unstable go-arounds are decided by
+        // 500 ft AGL, like a real stabilized-approach check. Below
+        // that the aircraft is committed and lands; it must not
+        // float to almost-touching and then go around for weather.
+        // A blocked runway is the exception at any height.
+        var crossTrackM = _approach?.CrossTrackMeters(_currentLat, _currentLon) ?? 0;
+        var headingErrorDeg = Math.Abs(WrapAngle(_runwayHeading - _currentHeading));
+        var notStabilized = heightAglFt is < 700 and > 250 &&
+                            (Math.Abs(crossTrackM) > 250 || headingErrorDeg > 25);
+        if (RunwayOccupied && secondsToThreshold <= 30)
         {
-            StartGoAround(RunwayOccupied ? "runway occupied" : "weather/unstable");
+            StartGoAround("runway occupied");
+            return;
+        }
+        if ((unstable && heightAglFt is >= 500 and < 1200) || notStabilized)
+        {
+            StartGoAround(notStabilized
+                ? $"not stabilized (cross {crossTrackM:F0} m, hdg err {headingErrorDeg:F0})"
+                : "weather/unstable");
             return;
         }
 
@@ -1557,10 +1597,15 @@ public class AircraftManager
         // the nose never snaps. Position integrates along the heading, not
         // along the target bearing, so the aircraft arcs through corners
         // instead of translating sideways relative to its nose.
+        MoveWithDesiredHeading(bearing, speedKts, dt, onGround);
+    }
+
+    private void MoveWithDesiredHeading(double desiredHeading, double speedKts,
+                                        double dt, bool onGround)
+    {
         _currentSpeedKts = Approach(_currentSpeedKts, speedKts,
                                     (_currentSpeedKts < speedKts ? 2.0 : 3.5) * dt);
-
-        var headingError = WrapAngle(bearing - _currentHeading);
+        var headingError = WrapAngle(desiredHeading - _currentHeading);
         var speedMs = _currentSpeedKts * 0.514444;
         var maxYawRate = onGround
             ? Math.Clamp(Math.Max(speedMs, 1.0) / 25.0 * 180.0 / Math.PI, 2.5, 8.0)
@@ -1772,20 +1817,17 @@ public class AircraftManager
     {
         if (!_runwayThreshold.HasValue) return;
         var (tLat, tLon) = _runwayThreshold.Value;
-        (double Lat, double Lon) Offset(double alongM, double sideM)
-        {
-            var h = _runwayHeading * Math.PI / 180.0;
-            var east = alongM * Math.Sin(h) + sideM * Math.Cos(h);
-            var north = alongM * Math.Cos(h) - sideM * Math.Sin(h);
-            return (tLat + north / 111320.0,
-                    tLon + east / (111320.0 * Math.Cos(tLat * Math.PI / 180.0)));
-        }
-        _downwindPoint = Offset(-5000, -2500);
-        _basePoint = Offset(-5000, 0);
+        // Generic approach procedure from threshold + heading only:
+        // same geometry at every airport, no LEBL-specific chart.
+        _approach = new ApproachProcedure(tLat, tLon, _runwayHeading);
+        _downwindPoint = _approach.DownwindEnd;
+        _basePoint = _approach.FinalIntercept;
         _finalPoint = (tLat, tLon);
-        _logger.LogInformation("Pattern: downwind end {DLat:F4},{DLon:F4} final intercept {FLat:F4},{FLon:F4}",
+        _logger.LogInformation(
+            "Approach: downwind end {DLat:F4},{DLon:F4} final intercept {FLat:F4},{FLon:F4} ({Dist:F0} m)",
             _downwindPoint.Value.Lat, _downwindPoint.Value.Lon,
-            _basePoint.Value.Lat, _basePoint.Value.Lon);
+            _basePoint.Value.Lat, _basePoint.Value.Lon,
+            ApproachProcedure.FinalInterceptMeters);
     }
 
     private double Distance(double lat1, double lon1, double lat2, double lon2)

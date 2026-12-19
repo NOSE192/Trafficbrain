@@ -42,7 +42,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 22;
+    private const int TestNumber = 23;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -776,7 +776,8 @@ public class ProgramH4
                 if (_phaseRunning || _taxiGraph == null || _aircraftManager == null) return;
                 if (_runwayEnds.Count == 0) return;
                 var rwySel = _runwayEnds[Math.Clamp(runwayCombo.SelectedIndex, 0, _runwayEnds.Count - 1)];
-                var route = FindTestTaxiRoute(_taxiGraph, rwySel.Lat, rwySel.Lon);
+                var route = FindTestTaxiRoute(_taxiGraph, rwySel.Lat, rwySel.Lon,
+                                              rwySel.Heading);
                 if (route == null)
                 {
                     statusText.Text += "\n\nNo route/runway for GATE→GATE.";
@@ -1124,7 +1125,8 @@ public class ProgramH4
     // ------------------------------------------------------------ taxi route
 
     private static (List<TaxiNode> Path, TaxiNode Start, TaxiNode End)? FindTestTaxiRoute(
-        PreparedTaxiGraph graph, double? nearLat = null, double? nearLon = null)
+        PreparedTaxiGraph graph, double? nearLat = null, double? nearLon = null,
+        double? runwayHeadingDeg = null)
     {
         var random = new Random();
         var starts = graph.Nodes
@@ -1138,10 +1140,13 @@ public class ProgramH4
         {
             // Holding point of the selected runway: nearest HSND nodes
             // to its threshold, so line-up is a short straight entry.
+            // Keep a wider pool: the same-side filter below discards
+            // holding points across the runway, which would force the
+            // taxi route to cross the runway just to line up.
             holdShorts = holdShorts
                 .OrderBy(n => Math.Pow(n.Latitude - nearLat.Value, 2) +
                               Math.Pow(n.Longitude - nearLon.Value, 2))
-                .Take(6)
+                .Take(24)
                 .ToList();
         }
 
@@ -1158,7 +1163,32 @@ public class ProgramH4
 
         foreach (var start in starts.Take(40))
         {
-            var candidates = holdShorts
+            // Real ATC keeps the aircraft on its own side of the
+            // departure runway: only holding points on the same side
+            // as the stand are usable, unless none exist in the data.
+            var usableHoldShorts = holdShorts;
+            if (nearLat.HasValue && nearLon.HasValue &&
+                runwayHeadingDeg.HasValue)
+            {
+                var startSide = RunwaySideMeters(
+                    start.Latitude, start.Longitude,
+                    nearLat.Value, nearLon.Value, runwayHeadingDeg.Value);
+                var sameSide = holdShorts
+                    .Where(end =>
+                    {
+                        var endSide = RunwaySideMeters(
+                            end.Latitude, end.Longitude,
+                            nearLat.Value, nearLon.Value,
+                            runwayHeadingDeg.Value);
+                        return Math.Abs(endSide) < 40.0 ||
+                               Math.Sign(endSide) == Math.Sign(startSide);
+                    })
+                    .ToList();
+                if (sameSide.Count > 0)
+                    usableHoldShorts = sameSide;
+            }
+
+            var candidates = usableHoldShorts
                 .Select(end => (End: end,
                                 Straight: PreparedTaxiGraph.DistanceMeters(start, end)))
                 .Where(c => c.Straight is > 400 and < 3500)
@@ -1188,6 +1218,22 @@ public class ProgramH4
                             fallback.Value.Path.Count);
 
         return fallback;
+    }
+
+    // Signed cross-track distance (metres) of a point from the runway
+    // axis through the threshold: the sign says which side it is on.
+    private static double RunwaySideMeters(
+        double lat, double lon,
+        double thresholdLat, double thresholdLon, double headingDeg)
+    {
+        var metersPerDegreeLon =
+            111320.0 * Math.Cos(thresholdLat * Math.PI / 180.0);
+        var dx = (lon - thresholdLon) * metersPerDegreeLon;
+        var dy = (lat - thresholdLat) * 111320.0;
+        var hRad = headingDeg * Math.PI / 180.0;
+        var dirX = Math.Sin(hRad);
+        var dirY = Math.Cos(hRad);
+        return dirX * dy - dirY * dx;
     }
 
     private static double PathLengthMeters(List<TaxiNode> path)
