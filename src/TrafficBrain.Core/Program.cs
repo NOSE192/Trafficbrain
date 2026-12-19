@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 47;
+    private const int TestNumber = 48;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -890,6 +890,22 @@ public class ProgramH4
                                     endNode.NodeId);
                     }
                 }
+                // The taxi route must end INSIDE the runway, on the
+                // centreline past the threshold: ending at the
+                // holding point leaves the aircraft short of the
+                // runway and the line-up gets lost.
+                var (clLat, clLon) = OffsetMeters(
+                    rwy.Lat, rwy.Lon, rwy.Heading, 300.0);
+                path = path.Concat(new[]
+                {
+                    new TaxiNode
+                    {
+                        NodeId = "RWY-CENTRELINE",
+                        Latitude = clLat,
+                        Longitude = clLon,
+                        NodeType = "RUNWAY"
+                    }
+                }).ToList();
                 var heading = Bearing(path[0].Latitude, path[0].Longitude,
                                       path[Math.Min(2, path.Count - 1)].Latitude,
                                       path[Math.Min(2, path.Count - 1)].Longitude);
@@ -1881,7 +1897,7 @@ public class ProgramH4
                     StrokeThickness = 1.2 / _pixelsPerMeter
                 };
                 _mapLines.Add(line);
-                _worldLayer.Children.Add(line);
+                // Not drawn: satellite + orange route only.
             }
         }
 
@@ -1901,7 +1917,7 @@ public class ProgramH4
                     Tag = (x, y)
                 };
                 _parkingMarkers.Add(marker);
-                _worldLayer.Children.Add(marker);
+                // Not drawn: satellite + orange route only.
             }
         }
 
