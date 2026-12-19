@@ -43,7 +43,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 36;
+    private const int TestNumber = 37;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -1337,8 +1337,7 @@ public class ProgramH4
                     : null
             });
         }
-        var pathfinder = new TaxiPathfinder(
-            Log.Logger.ForContext<TaxiPathfinder>());
+        var pathfinder = new TaxiPathfinder(null);
         _taxiNodes = nodes;
         _taxiEdges = edges;
         _parkings = parkings;
