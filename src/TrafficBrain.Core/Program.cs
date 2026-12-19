@@ -26,9 +26,7 @@ namespace TrafficBrain.Core;
 ///    landing spawns airborne on a 5 km final instead of on the ground.
 ///  - Runway spawn points were wrong (41.2881, 2.0729 is not a threshold of
 ///    anything at LEBL, and the true runway heading is about 65.5 degrees,
-///    not 70). Runway ends now come from the Little Navmap DB via
-///    AirportDataRepository.GetRunways(), with the heading derived from the
-///    primary->secondary end bearing.
+///    not 70). Runway ends now come from MSFS Facility Data.
 ///  - The minimap now uses a world-metres layer with a scale/translate
 ///    transform. Follow mode only updates the transform, instead of
 ///    rebuilding thousands of Line shapes, and the projection is no longer
@@ -43,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 42;
+    private const int TestNumber = 43;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -98,7 +96,7 @@ public class ProgramH4
     private static FlightPlan? _lastFlightPlan;
     private static DateTime _lastToolTipUpdate = DateTime.MinValue;
 
-    // Runway ends derived from the Little Navmap DB at startup.
+    // Runway ends from MSFS Facility Data.
     private static readonly List<(string Name, double Lat, double Lon, double Heading, double Length)> _runwayEnds = new();
     private static double _groundAltitudeFt = 14.0;
 

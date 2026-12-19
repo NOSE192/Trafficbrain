@@ -14,9 +14,8 @@ namespace TrafficBrain.SimInterface;
 ///   estimated en-route time and a missed-approach segment.
 ///
 /// Navdata: when the caller supplies an airway route and/or SID/STAR
-/// procedure legs (read from the Little Navmap databases by
-/// NavDataRepository, Navigraph DB preferred for navaids/airways/
-/// procedures), those real fixes and constraints are used. Without
+/// procedure legs (from MSFS Facility Data DEPARTURE/ARRIVAL/
+/// APPROACH), those real fixes and constraints are used. Without
 /// them DEP/SID/ENR/ARR fixes are synthetic points generated from
 /// runway geometry and the great-circle route, and the plan says so in
 /// its warnings instead of pretending they are published procedures.
