@@ -36,6 +36,58 @@ public class AircraftManager
     public string RouteTo { get; set; } = "LEBL";
     public DateTime? DepartureTime { get; set; }
     public DateTime? ArrivalTime { get; set; }
+
+    // Flight plan (FlightPlanEngine). When set, Climb/Cruise follow the
+    // plan legs with fly-by sequencing and hand over to the existing
+    // Downwind/Base/FinalApproach states at the DWIND leg. When null,
+    // the old test behaviour (climb straight, cruise 20 s, circuit) is
+    // unchanged, so TAXI/TAKEOFF/LANDING tests are not affected.
+    public FlightPlan? CurrentFlightPlan { get; private set; }
+    public string ActiveFlightPlanLeg { get; private set; } = "-";
+    private FlightPlanGuidance? _flightPlanGuidance;
+
+    /// Taxi-in route at the destination airport, when the caller has
+    /// loaded that airport's taxi graph. Without it, an
+    /// airport-to-airport flight ends at rollout instead of reversing
+    /// the origin taxi-out path on the wrong airport.
+    public List<TaxiNode>? ArrivalTaxiPath { get; set; }
+
+    public void SetFlightPlan(FlightPlan? plan)
+    {
+        lock (_sync)
+        {
+            CurrentFlightPlan = plan;
+            _flightPlanGuidance = plan == null
+                ? null
+                : new FlightPlanGuidance(plan);
+            ActiveFlightPlanLeg = plan?.Legs[0].Name ?? "-";
+            if (plan != null)
+            {
+                RouteFrom = plan.Origin.Ident;
+                RouteTo = plan.Destination.Ident;
+                // Approach geometry belongs to the arrival runway from
+                // the start, so a go-around or an early handover never
+                // uses a previous flight's approach.
+                _approach = new ApproachProcedure(
+                    plan.ArrivalRunway.ThresholdLatitude,
+                    plan.ArrivalRunway.ThresholdLongitude,
+                    plan.ArrivalRunway.HeadingDeg);
+                _downwindPoint = _approach.DownwindEnd;
+                _basePoint = _approach.FinalIntercept;
+                _finalPoint = (plan.ArrivalRunway.ThresholdLatitude,
+                               plan.ArrivalRunway.ThresholdLongitude);
+            }
+        }
+        if (plan == null) return;
+        _logger.LogInformation("🧭 Flight plan: {Summary}", plan.Summary());
+        foreach (var leg in plan.Legs)
+            _logger.LogInformation(
+                "🧭   {Leg} ({Type}) {Lat:F4},{Lon:F4} {Alt:F0} ft {Speed:F0} kt",
+                leg.Name, leg.Type, leg.Latitude, leg.Longitude,
+                leg.TargetAltitudeFt, leg.TargetSpeedKts);
+        foreach (var warning in plan.Warnings)
+            _logger.LogWarning("🧭 Flight plan warning: {Warning}", warning);
+    }
     private int _lastLightMask = -1;
     private bool _rolloutSystemsSent;
     private double _groundAltitudeFt = 14.0;
@@ -1192,8 +1244,92 @@ public class AircraftManager
         _currentLon += distMeters / (111320.0 * Math.Cos(_currentLat * Math.PI / 180.0)) * Math.Sin(hdgRad);
     }
 
+    /// Fly the active flight-plan leg. Departure legs are Climb,
+    /// en-route/arrival legs are Cruise, and sequencing into DWIND
+    /// hands over to the approach states, which already know how to
+    /// fly downwind/base/final. Taxi, takeoff roll, flare and rollout
+    /// are untouched by the plan.
+    private void UpdateFlightPlanGuidance(double dt)
+    {
+        var guidance = _flightPlanGuidance!;
+        var snapshot = guidance.Update(
+            _currentLat, _currentLon, _currentAlt, _currentSpeedKts);
+        ActiveFlightPlanLeg = snapshot.ActiveLeg.Name;
+
+        if (snapshot.SequencedLeg != null)
+            _logger.LogInformation(
+                "🧭 Flight plan: {Sequenced} sequenced -> {Active} " +
+                "({Distance:F1} km to fix, cross {Cross:F0} m, " +
+                "{Remaining:F0} km remaining)",
+                snapshot.SequencedLeg.Name, snapshot.ActiveLeg.Name,
+                snapshot.DistanceToFixMeters / 1000,
+                snapshot.CrossTrackMeters,
+                snapshot.RemainingDistanceMeters / 1000);
+
+        var desiredState = snapshot.ActiveLeg.Type ==
+                           FlightPlanLegType.Departure
+            ? AircraftState.Climb
+            : AircraftState.Cruise;
+        if (_state != desiredState &&
+            _state is AircraftState.Climb or AircraftState.Cruise)
+        {
+            _state = desiredState;
+            _stateEntryTime = DateTime.UtcNow;
+            _logger.LogInformation("▶ State: {State} (flight plan leg {Leg})",
+                                   _state, snapshot.ActiveLeg.Name);
+        }
+
+        _verticalSpeedFpm = Approach(
+            _verticalSpeedFpm, snapshot.TargetVerticalSpeedFpm, 500.0 * dt);
+        _currentAlt += _verticalSpeedFpm / 60.0 * dt;
+        if (_currentAlt < GroundPlaneAltitudeFt)
+            _currentAlt = GroundPlaneAltitudeFt;
+        var speedMs = Math.Max(30, _currentSpeedKts) * 0.514444;
+        var targetPitch = Math.Clamp(
+            2.0 + Math.Atan2(_verticalSpeedFpm * 0.00508, speedMs) *
+            180.0 / Math.PI, -3.0, 13.0);
+        _currentPitch = Approach(_currentPitch, targetPitch, 1.5 * dt);
+
+        MoveWithDesiredHeading(
+            snapshot.DesiredHeadingDeg, snapshot.TargetSpeedKts, dt,
+            onGround: false);
+
+        if (snapshot.ActiveLeg.Name == "DWIND")
+            TransitionToDownwind();
+    }
+
+    private void TransitionToDownwind()
+    {
+        // The arrival airport becomes the reference for ground altitude
+        // and approach geometry (same airport for a local circuit).
+        if (CurrentFlightPlan != null)
+        {
+            _groundAltitudeFt = CurrentFlightPlan.Destination.ElevationFt;
+            _runwayThreshold = (
+                CurrentFlightPlan.ArrivalRunway.ThresholdLatitude,
+                CurrentFlightPlan.ArrivalRunway.ThresholdLongitude);
+            _runwayHeading = NormalizeHeading(
+                CurrentFlightPlan.ArrivalRunway.HeadingDeg);
+        }
+        CalculatePatternWaypoints();
+        _state = AircraftState.Downwind;
+        _stateEntryTime = DateTime.UtcNow;
+        ActiveFlightPlanLeg = "DWIND";
+        if (_downwindPoint.HasValue)
+        {
+            _targetLat = _downwindPoint.Value.Lat;
+            _targetLon = _downwindPoint.Value.Lon;
+        }
+        _logger.LogInformation("▶ State: Downwind (flight plan handover)");
+    }
+
     private void UpdateClimb(double dt)
     {
+        if (_flightPlanGuidance != null)
+        {
+            UpdateFlightPlanGuidance(dt);
+            return;
+        }
         // Climb straight ahead
         if (_currentAlt >= _targetAlt - 100)
         {
@@ -1224,6 +1360,11 @@ public class AircraftManager
     
     private void UpdateCruise(double dt)
     {
+        if (_flightPlanGuidance != null)
+        {
+            UpdateFlightPlanGuidance(dt);
+            return;
+        }
         // Fly straight for 30 seconds, then turn downwind
         var timeInState = (DateTime.UtcNow - _stateEntryTime).TotalSeconds;
         
@@ -1245,6 +1386,7 @@ public class AircraftManager
 
     private void UpdateDownwind(double dt)
     {
+        if (CurrentFlightPlan != null) ActiveFlightPlanLeg = "DWIND";
         if (_approach == null) { CalculatePatternWaypoints(); if (_approach == null) return; }
 
         // Leg-based guidance with fly-by sequencing (ApproachEngine):
@@ -1269,14 +1411,20 @@ public class AircraftManager
         var desired = _approach.DesiredHeadingForLeg(
             _currentLat, _currentLon,
             _approach.DownwindEntry, _approach.DownwindEnd);
+        // Capture pattern altitude faster when arriving high from an
+        // en-route descent; near the target this is the old gentle rate.
+        var downwindAltError = _groundAltitudeFt +
+            ApproachProcedure.PatternAltitudeAglFt - _currentAlt;
         _currentAlt = Approach(_currentAlt,
-            _groundAltitudeFt + ApproachProcedure.PatternAltitudeAglFt, 8.0 * dt);
+            _groundAltitudeFt + ApproachProcedure.PatternAltitudeAglFt,
+            Math.Clamp(Math.Abs(downwindAltError) * 0.04, 8.0, 22.0) * dt);
         _currentPitch = Approach(_currentPitch, 0, 2.0 * dt);
         MoveWithDesiredHeading(desired, 180.0, dt, onGround: false);
     }
 
     private void UpdateBase(double dt)
     {
+        if (CurrentFlightPlan != null) ActiveFlightPlanLeg = "BASE";
         if (_approach == null) { CalculatePatternWaypoints(); if (_approach == null) return; }
 
         // Start the turn to final one turn radius before the
@@ -1301,8 +1449,11 @@ public class AircraftManager
             _currentLat, _currentLon,
             _approach.DownwindEnd, _approach.FinalIntercept,
             lookaheadMeters: 1500.0);
+        var baseAltError = _groundAltitudeFt +
+            ApproachProcedure.BaseAltitudeAglFt - _currentAlt;
         _currentAlt = Approach(_currentAlt,
-            _groundAltitudeFt + ApproachProcedure.BaseAltitudeAglFt, 10.0 * dt);
+            _groundAltitudeFt + ApproachProcedure.BaseAltitudeAglFt,
+            Math.Clamp(Math.Abs(baseAltError) * 0.04, 10.0, 22.0) * dt);
         _currentPitch = Approach(_currentPitch, 0, 2.0 * dt);
         MoveWithDesiredHeading(desired, 160.0, dt, onGround: false);
     }
@@ -1335,6 +1486,7 @@ public class AircraftManager
     
     private void UpdateFinalApproach(double dt)
     {
+        if (CurrentFlightPlan != null) ActiveFlightPlanLeg = "FINAL";
         if (!_runwayThreshold.HasValue)
         {
             _state = AircraftState.Complete;
@@ -1485,13 +1637,21 @@ public class AircraftManager
         }
         if (_currentAlt > _groundAltitudeFt + 2000)
         {
-            if (FullPattern)
+            if (FullPattern || CurrentFlightPlan != null)
             {
                 // GATE->GATE: a go-around rejoins the circuit and tries
                 // again instead of ending the pattern hovering at
                 // 2000 ft. It keeps going around while the runway stays
-                // occupied, until it is free (or Jon resets).
+                // occupied, until it is free (or Jon resets). With a
+                // flight plan it rejoins at the missed-approach
+                // crosswind leg (local) or directly at DWIND.
                 CalculatePatternWaypoints();
+                if (_flightPlanGuidance != null &&
+                    !_flightPlanGuidance.SetActiveLegByName("XWIND"))
+                    _flightPlanGuidance.SetActiveLegByName("DWIND");
+                if (_flightPlanGuidance != null)
+                    ActiveFlightPlanLeg =
+                        _flightPlanGuidance.ActiveLeg.Name;
                 _state = AircraftState.Cruise;
                 _stateEntryTime = DateTime.UtcNow;
                 _logger.LogInformation("▶ Go-around: rejoining circuit for another approach");
@@ -1519,13 +1679,27 @@ public class AircraftManager
         }
         if (timeInState > 10.0 && _currentSpeedKts <= TAXI_SPEED_KTS + 1.0)
         {
-            if (_taxiPath != null && _taxiPath.Count > 0)
+            // Taxi in on the arrival route when one was supplied.
+            // Reversing the taxi-out path is only correct back at the
+            // origin airport (local circuit / no flight plan); on an
+            // airport-to-airport flight those nodes are on another
+            // airport, so the flight ends at rollout until the
+            // destination taxi graph is loaded by the caller.
+            var taxiInPath = ArrivalTaxiPath ??
+                (CurrentFlightPlan == null ||
+                 CurrentFlightPlan.Kind == FlightPlanKind.LocalCircuit
+                    ? _taxiPath
+                    : null);
+            if (taxiInPath != null && taxiInPath.Count > 0)
             {
                 _state = AircraftState.TaxiIn;
                 _stateEntryTime = DateTime.UtcNow;
                 _currentWaypointIndex = 0;
-                // Reverse taxi path for return
-                _taxiPath.Reverse();
+                if (ArrivalTaxiPath != null)
+                    _taxiPath = ArrivalTaxiPath;
+                else
+                    // Reverse taxi path for return
+                    _taxiPath!.Reverse();
                 _logger.LogInformation("▶ State: TaxiIn");
             }
             else
@@ -1609,7 +1783,13 @@ public class AircraftManager
         var speedMs = _currentSpeedKts * 0.514444;
         var maxYawRate = onGround
             ? Math.Clamp(Math.Max(speedMs, 1.0) / 25.0 * 180.0 / Math.PI, 2.5, 8.0)
-            : 3.0;
+            // Airborne: standard rate at pattern speed, bank-limited
+            // (25 deg) at en-route speed. A fixed 3 deg/s at 450 kt
+            // would need ~51 deg of bank and turn far tighter than a
+            // real airliner, which also breaks fly-by anticipation.
+            : Math.Min(3.0, Math.Max(0.5,
+                9.81 * Math.Tan(25.0 * Math.PI / 180.0) /
+                Math.Max(speedMs, 1.0) * 180.0 / Math.PI));
         var desiredYawRate = Math.Clamp(headingError * 0.8, -maxYawRate, maxYawRate);
         _yawRateDegSec = Approach(_yawRateDegSec, desiredYawRate,
                                   (onGround ? 5.0 : 3.0) * dt);
@@ -1885,6 +2065,14 @@ public class AircraftManager
             // next TAXI test would line up and take off by itself.
             _lastLightMask = -1;
             FullPattern = false;
+            CurrentFlightPlan = null;
+            _flightPlanGuidance = null;
+            ActiveFlightPlanLeg = "-";
+            ArrivalTaxiPath = null;
+            _approach = null;
+            _downwindPoint = null;
+            _basePoint = null;
+            _finalPoint = null;
             _currentSpeedKts = 0;
             _verticalSpeedFpm = 0;
             _yawRateDegSec = 0;

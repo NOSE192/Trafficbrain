@@ -42,7 +42,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 23;
+    private const int TestNumber = 24;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -73,6 +73,7 @@ public class ProgramH4
     private static Canvas? _worldLayer;
     private static Ellipse? _aircraftMarker;
     private static Polyline? _routeLine;
+    private static Polyline? _flightPlanLine;
     private static readonly List<Line> _mapLines = new();
     private static readonly List<Line> _runwayCentrelines = new();
     private static readonly List<Ellipse> _parkingMarkers = new();
@@ -85,7 +86,7 @@ public class ProgramH4
     private static bool _mapBuilt;
 
     // Runway ends derived from the Little Navmap DB at startup.
-    private static readonly List<(string Name, double Lat, double Lon, double Heading)> _runwayEnds = new();
+    private static readonly List<(string Name, double Lat, double Lon, double Heading, double Length)> _runwayEnds = new();
     private static double _groundAltitudeFt = 14.0;
 
     [STAThread]
@@ -167,10 +168,12 @@ public class ProgramH4
                 }
 
                 _runwayEnds.Add(($"RWY{runway.RunwayId} primary",
-                                 runway.PrimaryLatitude, runway.PrimaryLongitude, primaryHeading));
+                                 runway.PrimaryLatitude, runway.PrimaryLongitude, primaryHeading,
+                                 runway.Length));
                 _runwayEnds.Add(($"RWY{runway.RunwayId} secondary",
                                  runway.SecondaryLatitude, runway.SecondaryLongitude,
-                                 (primaryHeading + 180.0) % 360.0));
+                                 (primaryHeading + 180.0) % 360.0,
+                                 runway.Length));
             }
             Log.Information("Loaded {Count} runway ends, ground altitude {Alt:F0} ft",
                             _runwayEnds.Count, _groundAltitudeFt);
@@ -393,6 +396,12 @@ public class ProgramH4
                 var pos = m.GetCurrentPosition();
                 profileText.Text =
                     $"✈ {m.Callsign}  {m.RouteFrom} → {m.RouteTo}\n" +
+                    (m.CurrentFlightPlan == null
+                        ? ""
+                        : $"Plan: {m.CurrentFlightPlan.Route}\n" +
+                          $"Leg: {m.ActiveFlightPlanLeg}   " +
+                          $"FL{m.CurrentFlightPlan.CruiseAltitudeFt / 100:F0}   " +
+                          $"EET {m.CurrentFlightPlan.EstimatedEnrouteTime:hh\\:mm}\n") +
                     $"Stand: {m.OriginStand}   State: {m.GetState()}\n" +
                     $"Departure: {m.DepartureTime?.ToString("HH:mm") ?? "--:--"}   " +
                     $"Arrival: {m.ArrivalTime?.ToString("HH:mm") ?? "--:--"}\n" +
@@ -818,17 +827,36 @@ public class ProgramH4
                 m.Despawn();
                 m.FullPattern = true;
                 m.OriginStand = startNode.NodeId;
-                m.RouteFrom = _airport?.Ident ?? "LEBL";
-                m.RouteTo = m.RouteFrom;
+                // Flight plan for this flight: local circuit from the
+                // selected runway back to the same runway, built only
+                // from DB airport/runway data. Climb/Cruise follow its
+                // legs (DEP01 -> XWIND -> DWIND) and hand over to the
+                // approach states; taxi/takeoff/landing are unchanged.
+                var planAirport = new FlightPlanAirport(
+                    _airport?.Ident ?? "LEBL",
+                    _airport?.Latitude ?? rwy.Lat,
+                    _airport?.Longitude ?? rwy.Lon,
+                    _groundAltitudeFt);
+                var planRunway = new FlightPlanRunway(
+                    rwy.Name.Split(' ')[0], rwy.Lat, rwy.Lon,
+                    rwy.Heading, rwy.Length);
+                var flightPlan = FlightPlanEngine.Create(
+                    new FlightPlanRequest(
+                        planAirport, planAirport, planRunway, planRunway));
+                m.SetFlightPlan(flightPlan);
                 m.DepartureTime = DateTime.Now;
-                m.ArrivalTime = DateTime.Now.AddMinutes(25);
+                m.ArrivalTime = DateTime.Now +
+                    flightPlan.EstimatedEnrouteTime +
+                    TimeSpan.FromMinutes(15);
                 m.SetTaxiPath(path);
                 m.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading);
                 DrawRoute(path);
+                DrawFlightPlan(flightPlan);
                 CentreMapOn(path[0].Latitude, path[0].Longitude, pixelsPerMeter: 0.08);
                 m.SpawnAtParking(path[0].Latitude, path[0].Longitude, heading);
                 BeginPhase(Phase.Pattern,
-                    $"GATE→GATE: stand {startNode.NodeId} → taxi via {string.Join(", ", _taxiGraph.RouteTaxiwayNames(path))} → {rwy.Name} → circuit → land → stand");
+                    $"GATE→GATE: stand {startNode.NodeId} → taxi via {string.Join(", ", _taxiGraph.RouteTaxiwayNames(path))} → {rwy.Name} → circuit → land → stand\n" +
+                    $"Flight plan: {flightPlan.Summary()}");
                 ScheduleStart(() => m.StartTaxiOut());
                 RefreshProfile();
             };
@@ -1338,6 +1366,16 @@ public class ProgramH4
         };
         _worldLayer.Children.Add(_routeLine);
 
+        // Flight-plan legs in cyan, under the aircraft marker: the
+        // circuit the plan will fly, visible before takeoff.
+        _flightPlanLine = new Polyline
+        {
+            Stroke = Brushes.DeepSkyBlue,
+            StrokeThickness = 2.0 / _pixelsPerMeter,
+            StrokeLineJoin = PenLineJoin.Round
+        };
+        _worldLayer.Children.Add(_flightPlanLine);
+
         _aircraftMarker = new Ellipse
         {
             Fill = Brushes.Red,
@@ -1359,14 +1397,32 @@ public class ProgramH4
             }));
     }
 
+    private static void DrawFlightPlan(FlightPlan plan)
+    {
+        if (_flightPlanLine == null) return;
+        var points = new List<Point>();
+        var (tx, ty) = ToWorldMeters(
+            plan.DepartureRunway.ThresholdLatitude,
+            plan.DepartureRunway.ThresholdLongitude);
+        points.Add(new Point(tx, ty));
+        foreach (var leg in plan.Legs)
+        {
+            var (x, y) = ToWorldMeters(leg.Latitude, leg.Longitude);
+            points.Add(new Point(x, y));
+        }
+        _flightPlanLine.Points = new PointCollection(points);
+    }
+
     private static void ClearRoute()
     {
         if (_routeLine != null)
             _routeLine.Points = new PointCollection();
+        if (_flightPlanLine != null)
+            _flightPlanLine.Points = new PointCollection();
     }
 
     private static bool UserOnRunway(
-        (string Name, double Lat, double Lon, double Heading) rwy)
+        (string Name, double Lat, double Lon, double Heading, double Length) rwy)
     {
         if (!_userPosition.HasValue || rwy.Name == null) return false;
         var east = (_userPosition.Value.Lon - rwy.Lon) * 111320.0 *
@@ -1416,6 +1472,8 @@ public class ProgramH4
         }
         if (_routeLine != null)
             _routeLine.StrokeThickness = 2.5 / _pixelsPerMeter;
+        if (_flightPlanLine != null)
+            _flightPlanLine.StrokeThickness = 2.0 / _pixelsPerMeter;
         UpdateMarkerSize();
     }
 
