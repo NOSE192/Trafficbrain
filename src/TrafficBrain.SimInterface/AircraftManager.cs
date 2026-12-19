@@ -1792,7 +1792,7 @@ public class AircraftManager
         // Vacate the runway as soon as speed allows: ask the caller
         // for an exit path to a holding/await point ahead, instead
         // of stopping on the runway and leaving wherever.
-        if (!_exitRouteRequested && _currentSpeedKts <= 55.0 &&
+        if (!_exitRouteRequested && _currentSpeedKts <= 35.0 &&
             RunwayExitProvider != null)
         {
             _exitRouteRequested = true;
@@ -1853,7 +1853,7 @@ public class AircraftManager
             return;
         }
         
-        _currentSpeedKts = Approach(_currentSpeedKts, TAXI_SPEED_KTS, 6.0 * dt);
+        _currentSpeedKts = Approach(_currentSpeedKts, TAXI_SPEED_KTS, 3.5 * dt);
         _currentAlt = GroundPlaneAltitudeFt;
         _verticalSpeedFpm = 0;
         // Aerodynamic braking: hold the nose up after mains touchdown,

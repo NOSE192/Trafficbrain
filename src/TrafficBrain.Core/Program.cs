@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 56;
+    private const int TestNumber = 57;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -1884,8 +1884,27 @@ public class ProgramH4
                 startNode.NodeId, exit.Node.NodeId,
                 aircraft.Type.MinimumTaxiwayWidthMeters,
                 5.0 * aircraft.Type.WingspanMeters / 35.8);
-            if (path is { Count: >= 2 } &&
-                PathLengthMeters(path) < 1800)
+            // Monotonic exit route only: every node further along
+            // the runway than the previous, first node ahead of
+            // the aircraft. A route that goes backwards is what
+            // drew the loop after touchdown.
+            var monotonic = path is { Count: >= 2 } &&
+                Along(path[0].Latitude, path[0].Longitude) > -20.0;
+            if (monotonic)
+            {
+                var prevAlong = double.NegativeInfinity;
+                foreach (var node in path!)
+                {
+                    var nodeAlong = Along(node.Latitude, node.Longitude);
+                    if (nodeAlong < prevAlong - 5.0)
+                    {
+                        monotonic = false;
+                        break;
+                    }
+                    prevAlong = Math.Max(prevAlong, nodeAlong);
+                }
+            }
+            if (monotonic && PathLengthMeters(path!) < 1800)
             {
                 Log.Information(
                     "🛬 Runway exit via holding point {Node} " +
