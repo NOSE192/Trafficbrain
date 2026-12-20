@@ -219,7 +219,7 @@ public class AircraftManager
     private bool _pendingTouchdownInit;
     // A320: 3 deg glidepath crossing the threshold at ~50 ft aims at
     // ~300 m; the flare then touches down around 450-550 m, in the zone.
-    private const double TouchdownAimMeters = 400.0;
+    private const double TouchdownAimMeters = 300.0;
     // PLANE ALTITUDE is the aircraft reference point, roughly 12 ft above
     // the pavement on an A320-class model with the gear down. Internal
     // altitude must include it: writing airport elevation as plane
@@ -498,7 +498,7 @@ public class AircraftManager
             var measured = e.PlaneAltitudeFt - e.GroundAltitudeFt;
             if (measured is > 3.0 and < 30.0)
             {
-                _gearHeightFt = measured - 1.5; // settle on gear, not floating
+                _gearHeightFt = measured - 4.0; // wheels truly on ground: smoke on touchdown
                 _groundAltitudeFt = e.GroundAltitudeFt;
                 if (_state == AircraftState.Parked)
                     _currentAlt = GroundPlaneAltitudeFt;

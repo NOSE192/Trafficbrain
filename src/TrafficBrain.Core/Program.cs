@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 71;
+    private const int TestNumber = 72;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -2041,7 +2041,32 @@ public class ProgramH4
             StandAllocator.Describe(best.Value.Stand),
             string.Join(", ", _taxiGraph.RouteTaxiwayNames(best.Value.Path)),
             PathLengthMeters(best.Value.Path));
-        DrawArrivalRoute(best.Value.Path);
+        // Pull fully into the stand: extend 12 m past the parking
+        // node along the entry direction.
+        var arrivalPath = best.Value.Path;
+        if (arrivalPath.Count >= 2)
+        {
+            var last = arrivalPath[^1];
+            var prev = arrivalPath[^2];
+            var dLat = last.Latitude - prev.Latitude;
+            var dLon = last.Longitude - prev.Longitude;
+            var len = Math.Sqrt(dLat * dLat + dLon * dLon);
+            if (len > 0)
+            {
+                var scale = 12.0 / 111320.0 / len;
+                arrivalPath = arrivalPath.Concat(new[]
+                {
+                    new TaxiNode
+                    {
+                        NodeId = last.NodeId + "-IN",
+                        Latitude = last.Latitude + dLat * scale,
+                        Longitude = last.Longitude + dLon * scale,
+                        NodeType = "P"
+                    }
+                }).ToList();
+            }
+        }
+        DrawArrivalRoute(arrivalPath);
         return (best.Value.Path,
                 StandAllocator.Describe(best.Value.Stand),
                 best.Value.Stand.ParkingId);
