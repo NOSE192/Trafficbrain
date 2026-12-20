@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 80;
+    private const int TestNumber = 81;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -74,6 +74,9 @@ public class ProgramH4
     private static ComboBox? _runwayCombo;
     private static Canvas? _worldLayer;
     private static Ellipse? _aircraftMarker;
+    private static readonly Dictionary<AircraftManager, Ellipse> _fleetMarkers = new();
+    private static readonly Dictionary<uint, (double Lat, double Lon, DateTime Seen)> _simTraffic = new();
+    private static readonly Dictionary<uint, Ellipse> _trafficMarkers = new();
     private static Polyline? _routeLine;
     private static Polyline? _flightPlanLine;
     private static Polyline? _arrivalLine;
@@ -192,6 +195,11 @@ public class ProgramH4
                     _aircraftManager?.PublishBridgeHeartbeat();
             };
 
+            _simConnect.TrafficPositionReceived += (id, lat, lon) =>
+            {
+                lock (_simTraffic)
+                    _simTraffic[id] = (lat, lon, DateTime.UtcNow);
+            };
             _simConnect.AircraftSpawned += (s, e) =>
             {
                 Log.Information("Aircraft spawned: ObjectId={ObjectId}", e.ObjectId);
@@ -2723,6 +2731,53 @@ public class ProgramH4
                 $"{m.RouteFrom} → {m.RouteTo}\n" +
                 $"{m.GetSpeedKts():F0} kt · {m.GetAltitudeFt():F0} ft · " +
                 $"hdg {m.GetHeading():F0}°";
+        }
+
+        // Every fleet aircraft on the map: selected green, ours red.
+        if (_worldLayer != null)
+        {
+            var markerSize = 12.0 / _pixelsPerMeter;
+            foreach (var fm in _fleet.ToArray())
+            {
+                if (!_fleetMarkers.TryGetValue(fm, out var dot))
+                {
+                    dot = new Ellipse { Stroke = Brushes.White };
+                    _fleetMarkers[fm] = dot;
+                    _worldLayer.Children.Add(dot);
+                }
+                dot.Fill = fm == m ? Brushes.LimeGreen : Brushes.Red;
+                dot.Width = dot.Height = markerSize;
+                dot.StrokeThickness = 2.0 / _pixelsPerMeter;
+                var pos = fm.GetPosition();
+                var (fx, fy) = ToWorldMeters(pos.Lat, pos.Lon);
+                Canvas.SetLeft(dot, fx - markerSize / 2);
+                Canvas.SetTop(dot, fy - markerSize / 2);
+                dot.ToolTip = fm.Callsign;
+            }
+            // Other sim traffic: yellow dots.
+            List<KeyValuePair<uint, (double Lat, double Lon, DateTime Seen)>> traffic;
+            lock (_simTraffic)
+                traffic = _simTraffic.ToList();
+            foreach (var (id, t) in traffic)
+            {
+                if ((DateTime.UtcNow - t.Seen).TotalSeconds > 10)
+                    continue;
+                if (!_trafficMarkers.TryGetValue(id, out var dot))
+                {
+                    dot = new Ellipse
+                    {
+                        Fill = Brushes.Yellow,
+                        Stroke = Brushes.Black
+                    };
+                    _trafficMarkers[id] = dot;
+                    _worldLayer.Children.Add(dot);
+                }
+                dot.Width = dot.Height = markerSize * 0.8;
+                dot.StrokeThickness = 1.5 / _pixelsPerMeter;
+                var (tx, ty) = ToWorldMeters(t.Lat, t.Lon);
+                Canvas.SetLeft(dot, tx - markerSize * 0.4);
+                Canvas.SetTop(dot, ty - markerSize * 0.4);
+            }
         }
 
         var (x, y) = ToWorldMeters(lat, lon);

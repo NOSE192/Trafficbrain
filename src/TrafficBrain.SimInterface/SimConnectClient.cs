@@ -39,6 +39,7 @@ public class SimConnectClient : IDisposable
         UserPosition = 0,
         FrameTick = 1,
         ObjectInfo = 2,
+        Traffic = 3,
         FacilityAirport = 100
     }
 
@@ -47,6 +48,7 @@ public class SimConnectClient : IDisposable
         UserPosition = 0,
         FrameTick = 1,
         ObjectInfo = 2,
+        Traffic = 3,
         FacilityAirport = 100
     }
 
@@ -153,6 +155,14 @@ public class SimConnectClient : IDisposable
     public event EventHandler? Connected;
     public event EventHandler? Disconnected;
     public event EventHandler<UserPositionEventArgs>? UserPositionReceived;
+    public event Action<uint, double, double>? TrafficPositionReceived;
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct TrafficData
+    {
+        public double Latitude;
+        public double Longitude;
+    }
     public event EventHandler<AircraftSpawnedEventArgs>? AircraftSpawned;
     public event EventHandler<string>? ExceptionReceived;
 
@@ -427,6 +437,13 @@ public class SimConnectClient : IDisposable
         _simConnect.AddToDataDefinition(DataDefinition.ObjectInfo, "SIM ON GROUND", "bool", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
         _simConnect.RegisterDataDefineStruct<ObjectInfoData>(DataDefinition.ObjectInfo);
 
+        // All sim traffic within 50 km, for the map (yellow dots).
+        _simConnect.AddToDataDefinition(DataDefinition.Traffic, "PLANE LATITUDE", "degrees", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+        _simConnect.AddToDataDefinition(DataDefinition.Traffic, "PLANE LONGITUDE", "degrees", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+        _simConnect.RegisterDataDefineStruct<TrafficData>(DataDefinition.Traffic);
+        _simConnect.RequestDataOnSimObjectType(DataRequest.Traffic,
+            DataDefinition.Traffic, 50000, SIMCONNECT_SIMOBJECT_TYPE.AIRCRAFT);
+
         // Facility Data definition: airport with nested runways.
         foreach (var field in new[]
                  {
@@ -666,6 +683,14 @@ public class SimConnectClient : IDisposable
                 StaticCgToGroundFt = info.StaticCgToGroundFt,
                 SimOnGround = info.SimOnGround != 0
             });
+            return;
+        }
+
+        if (data.dwRequestID == (uint)DataRequest.Traffic)
+        {
+            var t = (TrafficData)data.dwData[0];
+            TrafficPositionReceived?.Invoke(
+                data.dwObjectID, t.Latitude, t.Longitude);
             return;
         }
 
