@@ -1943,6 +1943,8 @@ public class AircraftManager
                 _precomputedStand = null;
                 _taxiPath = pre.Path;
                 _currentWaypointIndex = 0;
+                _arrivalParkingId = pre.ParkingId;
+                _lastReplanWaypointIndex = -1;
                 OriginStand = pre.StandName;
                 _state = AircraftState.TaxiIn;
                 _stateEntryTime = DateTime.UtcNow;
