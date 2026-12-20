@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 77;
+    private const int TestNumber = 78;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -1903,7 +1903,13 @@ public class ProgramH4
                               runwayHeadingDeg))))
             .Where(c => c.Along is > 200 and < 3500 && c.Cross < 300)
             .OrderBy(c => c.Along + c.Cross * 2.0)
-            .Take(8)
+            // Wide pool: perpendicular crossing links are now
+            // rejected as exits, and the nearest holding points
+            // can all sit on those links (both sides of the
+            // runway). With only 8 candidates every one could be
+            // rejected while a real semi-horizontal exit sat
+            // further ahead, leaving no exit route at all.
+            .Take(24)
             .ToList();
         var startNode = _runwayGraph.Nodes
             .OrderBy(n => PreparedTaxiGraph.DistanceMeters(
@@ -1934,6 +1940,7 @@ public class ProgramH4
             // drew the loop after touchdown.
             var monotonic = path is { Count: >= 2 } &&
                 Along(path[0].Latitude, path[0].Longitude) > -20.0;
+            var exitAngleDeg = -1.0;
             if (monotonic)
             {
                 var prevAlong = double.NegativeInfinity;
@@ -1968,40 +1975,55 @@ public class ProgramH4
                 }
                 if (exitSide == 0) monotonic = false;
                 // Perpendicular links are for crossing the runway
-                // during taxi, never for vacating it: the segment
-                // that leaves the centreline must be semi-horizontal
-                // (within 60 deg of runway heading).
-                for (var i = 1; i < path!.Count; i++)
+                // during taxi, never for vacating it: the exit
+                // itself must be semi-horizontal (within 60 deg
+                // of runway heading). Measure the chord from the
+                // last centreline node to the first node clear of
+                // the runway (>= 60 m to the side, or the cut end
+                // of the route), not one graph segment: a curved
+                // angled exit can have a steep tangent where it
+                // crosses 25 m and still be a real exit, while a
+                // crossing link's chord stays near 90 deg.
+                var centrelineNode = path![0];
+                var clearNode = path[^1];
+                foreach (var node in path)
                 {
-                    var crossPrev = Math.Abs(RunwaySideMeters(
-                        path[i - 1].Latitude, path[i - 1].Longitude,
+                    var nodeCross = Math.Abs(RunwaySideMeters(
+                        node.Latitude, node.Longitude,
                         lat, lon, runwayHeadingDeg));
-                    var crossNow = Math.Abs(RunwaySideMeters(
-                        path[i].Latitude, path[i].Longitude,
-                        lat, lon, runwayHeadingDeg));
-                    if (crossPrev < 25.0 && crossNow >= 25.0)
+                    if (nodeCross < 15.0) centrelineNode = node;
+                    if (nodeCross >= 60.0)
                     {
-                        var segBearing = BearingDeg(
-                            path[i - 1].Latitude, path[i - 1].Longitude,
-                            path[i].Latitude, path[i].Longitude);
-                        var angle = Math.Abs(WrapDeg(
-                            segBearing - runwayHeadingDeg));
-                        if (angle > 60.0) monotonic = false;
+                        clearNode = node;
                         break;
                     }
+                }
+                if (!ReferenceEquals(centrelineNode, clearNode))
+                {
+                    exitAngleDeg = Math.Abs(WrapDeg(
+                        Bearing(centrelineNode.Latitude,
+                                centrelineNode.Longitude,
+                                clearNode.Latitude,
+                                clearNode.Longitude) -
+                        runwayHeadingDeg));
+                    if (exitAngleDeg > 60.0) monotonic = false;
                 }
             }
             if (!monotonic || PathLengthMeters(path!) >= 1800)
                 Log.Information(
                     "Runway exit candidate {Node} rejected: " +
-                    "monotonic={Monotonic}, nodes={Count}",
-                    exit.Node.NodeId, monotonic, path?.Count ?? 0);
+                    "monotonic={Monotonic}, exit angle={Angle:F0} deg, " +
+                    "nodes={Count}",
+                    exit.Node.NodeId, monotonic, exitAngleDeg,
+                    path?.Count ?? 0);
             if (monotonic && PathLengthMeters(path!) < 1800)
             {
                 Log.Information(
                     "🛬 Runway exit via holding point {Node} " +
-                    "({Along:F0} m ahead, {Count} nodes)",
-                    path[^1].NodeId, exit.Along, path.Count);
+                    "({Along:F0} m ahead, exit angle {Angle:F0} deg, " +
+                    "{Count} nodes)",
+                    path[^1].NodeId, exit.Along, exitAngleDeg,
+                    path.Count);
                 return path;
             }
         }
@@ -2065,7 +2087,7 @@ public class ProgramH4
             string.Join(", ", _taxiGraph.RouteTaxiwayNames(best.Value.Path)),
             PathLengthMeters(best.Value.Path));
         // Pull fully into the stand: extend 12 m past the parking
-        // node along the entry direction.
+        // node along the entry direction (20 m).
         var arrivalPath = best.Value.Path;
         if (arrivalPath.Count >= 2)
         {
@@ -2076,7 +2098,7 @@ public class ProgramH4
             var len = Math.Sqrt(dLat * dLat + dLon * dLon);
             if (len > 0)
             {
-                var scale = 12.0 / 111320.0 / len;
+                var scale = 20.0 / 111320.0 / len;
                 arrivalPath = arrivalPath.Concat(new[]
                 {
                     new TaxiNode
@@ -2276,20 +2298,6 @@ public class ProgramH4
                         : "");
     }
 
-    // Signed cross-track distance (metres) of a point from the runway
-    // axis through the threshold: the sign says which side it is on.
-    private static double BearingDeg(double lat1, double lon1,
-                                     double lat2, double lon2)
-    {
-        var dLon = (lon2 - lon1) * Math.PI / 180.0;
-        var y = Math.Sin(dLon) * Math.Cos(lat2 * Math.PI / 180.0);
-        var x = Math.Cos(lat1 * Math.PI / 180.0) *
-                Math.Sin(lat2 * Math.PI / 180.0) -
-                Math.Sin(lat1 * Math.PI / 180.0) *
-                Math.Cos(lat2 * Math.PI / 180.0) * Math.Cos(dLon);
-        return (Math.Atan2(y, x) * 180.0 / Math.PI + 360.0) % 360.0;
-    }
-
     private static double WrapDeg(double deg)
     {
         while (deg > 180.0) deg -= 360.0;
@@ -2297,6 +2305,8 @@ public class ProgramH4
         return deg;
     }
 
+    // Signed cross-track distance (metres) of a point from the runway
+    // axis through the threshold: the sign says which side it is on.
     private static double RunwaySideMeters(
         double lat, double lon,
         double thresholdLat, double thresholdLon, double headingDeg)
