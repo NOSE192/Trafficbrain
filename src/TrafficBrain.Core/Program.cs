@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 76;
+    private const int TestNumber = 77;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -1967,6 +1967,29 @@ public class ProgramH4
                     }
                 }
                 if (exitSide == 0) monotonic = false;
+                // Perpendicular links are for crossing the runway
+                // during taxi, never for vacating it: the segment
+                // that leaves the centreline must be semi-horizontal
+                // (within 60 deg of runway heading).
+                for (var i = 1; i < path!.Count; i++)
+                {
+                    var crossPrev = Math.Abs(RunwaySideMeters(
+                        path[i - 1].Latitude, path[i - 1].Longitude,
+                        lat, lon, runwayHeadingDeg));
+                    var crossNow = Math.Abs(RunwaySideMeters(
+                        path[i].Latitude, path[i].Longitude,
+                        lat, lon, runwayHeadingDeg));
+                    if (crossPrev < 25.0 && crossNow >= 25.0)
+                    {
+                        var segBearing = BearingDeg(
+                            path[i - 1].Latitude, path[i - 1].Longitude,
+                            path[i].Latitude, path[i].Longitude);
+                        var angle = Math.Abs(WrapDeg(
+                            segBearing - runwayHeadingDeg));
+                        if (angle > 60.0) monotonic = false;
+                        break;
+                    }
+                }
             }
             if (!monotonic || PathLengthMeters(path!) >= 1800)
                 Log.Information(
@@ -2255,6 +2278,25 @@ public class ProgramH4
 
     // Signed cross-track distance (metres) of a point from the runway
     // axis through the threshold: the sign says which side it is on.
+    private static double BearingDeg(double lat1, double lon1,
+                                     double lat2, double lon2)
+    {
+        var dLon = (lon2 - lon1) * Math.PI / 180.0;
+        var y = Math.Sin(dLon) * Math.Cos(lat2 * Math.PI / 180.0);
+        var x = Math.Cos(lat1 * Math.PI / 180.0) *
+                Math.Sin(lat2 * Math.PI / 180.0) -
+                Math.Sin(lat1 * Math.PI / 180.0) *
+                Math.Cos(lat2 * Math.PI / 180.0) * Math.Cos(dLon);
+        return (Math.Atan2(y, x) * 180.0 / Math.PI + 360.0) % 360.0;
+    }
+
+    private static double WrapDeg(double deg)
+    {
+        while (deg > 180.0) deg -= 360.0;
+        while (deg < -180.0) deg += 360.0;
+        return deg;
+    }
+
     private static double RunwaySideMeters(
         double lat, double lon,
         double thresholdLat, double thresholdLon, double headingDeg)
