@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 83;
+    private const int TestNumber = 84;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -64,9 +64,18 @@ public class ProgramH4
     private static volatile bool _phaseRunning;
     private static volatile bool _paused;
     private static bool _definitionsRegistered;
-    private static DateTime? _pendingStartAt;
-    private static Action? _pendingStart;
+    // One pending start per spawned aircraft: a single slot meant
+    // spawning a second aircraft before the first one's start fired
+    // silently cancelled the first (it sat parked / frozen forever).
+    private static readonly List<(DateTime At, Action Start,
+        AircraftManager? Manager)> _pendingStarts = new();
     private static DateTime? _completionAt;
+    // Sim environment, synced every second from MSFS.
+    private static bool _simEnvReceived;
+    private static double _simWindDirectionDeg;
+    private static double _simWindVelocityKt;
+    private static double _simTemperatureC;
+    private static double _simLocalTimeSeconds;
 
     // Map state: world coordinates are metres east/north of the airport
     // reference point, with Y negated so north is up on the canvas.
@@ -210,8 +219,13 @@ public class ProgramH4
             _simConnect.UserPositionReceived += (s, e) =>
             {
                 _userPosition = (e.Latitude, e.Longitude);
-                // Sync wind/temperature from the sim: runway in use
-                // and aircraft behaviour follow sim weather.
+                // Sync wind/temperature/time from the sim: runway in
+                // use and aircraft behaviour follow sim weather.
+                _simEnvReceived = true;
+                _simWindDirectionDeg = e.WindDirectionDeg;
+                _simWindVelocityKt = e.WindVelocityKt;
+                _simTemperatureC = e.TemperatureC;
+                _simLocalTimeSeconds = e.LocalTimeSeconds;
                 foreach (var m in _fleet.ToArray())
                 {
                     m.WindDirectionDeg = e.WindDirectionDeg;
@@ -641,21 +655,19 @@ public class ProgramH4
 
             void SetPhaseButtonsEnabled(bool enabled)
             {
-                // Unlimited spawn: GATE/LANDING stay enabled so Jon
-                // can launch as many aircraft as he wants.
+                // Spawn buttons stay enabled while aircraft are
+                // moving: Jon spawns as many as he wants, of every
+                // kind (gate, landing, taxi, takeoff, pattern), to
+                // watch the logic cope.
+                _ = enabled;
                 patternButton.IsEnabled = true;
                 landingGateButton.IsEnabled = true;
-                taxiButton.IsEnabled = enabled;
-                takeoffButton.IsEnabled = enabled;
-                landingButton.IsEnabled = enabled;
-                // Static spawn always available once connected, even
-                // while another aircraft is moving (surprise traffic).
-                if (enabled)
-                {
-                    spawnStandButton.IsEnabled = true;
-                    spawnTaxiwayButton.IsEnabled = true;
-                    spawnRunwayButton.IsEnabled = true;
-                }
+                taxiButton.IsEnabled = true;
+                takeoffButton.IsEnabled = true;
+                landingButton.IsEnabled = true;
+                spawnStandButton.IsEnabled = true;
+                spawnTaxiwayButton.IsEnabled = true;
+                spawnRunwayButton.IsEnabled = true;
             }
 
             void EnsureDefinitionsRegistered()
@@ -752,13 +764,11 @@ public class ProgramH4
                 _phase = phase;
                 _phaseRunning = true;
                 _paused = false;
-                _pendingStart = null;
-                _pendingStartAt = null;
                 _completionAt = null;
                 stopButton.Content = "Pause";
                 stopButton.IsEnabled = true;
-                resetButton.IsEnabled = false;
-                SetPhaseButtonsEnabled(false);
+                resetButton.IsEnabled = true;
+                SetPhaseButtonsEnabled(true);
                 statusText.Text += "\n\n" + statusLine;
             }
 
@@ -767,8 +777,6 @@ public class ProgramH4
                 if (!_phaseRunning) return;
                 _phaseRunning = false;
                 _phase = Phase.None;
-                _pendingStart = null;
-                _pendingStartAt = null;
                 _completionAt = null;
                 if (despawn) _aircraftManager?.Despawn();
                 statusText.Text += "\n\n" + message;
@@ -777,10 +785,11 @@ public class ProgramH4
                 Log.Information("Phase complete: {Message}", message);
             }
 
-            void ScheduleStart(Action start, double delaySeconds = 2.5)
+            void ScheduleStart(Action start, double delaySeconds = 2.5,
+                AircraftManager? manager = null)
             {
-                _pendingStart = start;
-                _pendingStartAt = DateTime.UtcNow.AddSeconds(delaySeconds);
+                _pendingStarts.Add((DateTime.UtcNow.AddSeconds(delaySeconds),
+                    start, manager));
             }
 
             // ------------------------------------------- STATIC SPAWN
@@ -1043,7 +1052,7 @@ public class ProgramH4
                     $"GATE→GATE: stand {m.OriginStand} → taxi via {string.Join(", ", _taxiGraph.RouteTaxiwayNames(path))} → RWY {RunwayDesignator(rwy)} → circuit → land → stand\n" +
                     $"Flight plan: {flightPlan.Summary()}\n" +
                     $"OFP navlog: {string.Join(" | ", flightPlan.Ofp!.NavLog.Select(n => $"{n.Fix} {n.Stage} {n.AltitudeFt:F0}ft {n.TrueAirspeedKts:F0}kt"))}");
-                ScheduleStart(() => m.StartTaxiOut());
+                ScheduleStart(() => m.StartTaxiOut(), manager: m);
                 RefreshProfile();
             };
 
@@ -1051,7 +1060,7 @@ public class ProgramH4
             // ------------------------------------------------------ TAXI
             taxiButton.Click += (s, e) =>
             {
-                if (_phaseRunning || _taxiGraph == null || _aircraftManager == null) return;
+                if (_taxiGraph == null || _aircraftManager == null) return;
 
                 var aircraft = new AircraftInstance(
                     AircraftTypeProfile.A320Neo,
@@ -1074,25 +1083,26 @@ public class ProgramH4
                 Log.Information("TAXI: {Start} ({StartType}) -> {End} ({EndType}), {Count} nodes",
                     startNode.NodeId, startNode.NodeType, endNode.NodeId, endNode.NodeType, path.Count);
 
-                _aircraftManager.Despawn();
-                _aircraftManager.Profile = aircraft;
-                _aircraftManager.OriginStand = stand == null
+                var m = NewFleetManager();
+                m.Profile = aircraft;
+                if (stand != null) _occupiedParkingIds.Add(stand.ParkingId);
+                m.OriginStand = stand == null
                     ? startNode.NodeId
                     : StandAllocator.Describe(stand);
-                _aircraftManager.SetTaxiPath(path);
+                m.SetTaxiPath(path);
                 DrawRoute(path);
                 CentreMapOn(path[0].Latitude, path[0].Longitude, pixelsPerMeter: 0.15);
-                _aircraftManager.SpawnAtParking(path[0].Latitude, path[0].Longitude, heading);
+                m.SpawnAtParking(path[0].Latitude, path[0].Longitude, heading);
 
                 BeginPhase(Phase.Taxi,
-                    $"TAXI Phase: {startNode.NodeId} -> {endNode.NodeId} ({path.Count} nodes, orange route)");
-                ScheduleStart(() => _aircraftManager.StartTaxiOut());
+                    $"TAXI Phase: {m.Callsign} {startNode.NodeId} -> {endNode.NodeId} ({path.Count} nodes, orange route)");
+                ScheduleStart(() => m.StartTaxiOut(), manager: m);
             };
 
             // --------------------------------------------------- TAKEOFF
             takeoffButton.Click += (s, e) =>
             {
-                if (_phaseRunning || _aircraftManager == null) return;
+                if (_aircraftManager == null) return;
 
                 if (_runwayEnds.Count == 0)
                 {
@@ -1107,20 +1117,34 @@ public class ProgramH4
                 Log.Information("TAKEOFF: runway {Name}, spawn {Lat:F6}, {Lon:F6}, hdg {Hdg:F1}",
                     rwy.Name, spawnLat, spawnLon, rwy.Heading);
 
-                _aircraftManager.Despawn();
-                ClearRoute();
-                _aircraftManager.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading);
+                var m = NewFleetManager();
+                m.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading);
                 CentreMapOn(spawnLat, spawnLon, pixelsPerMeter: 0.08);
-                _aircraftManager.SpawnAtParking(spawnLat, spawnLon, rwy.Heading);
+                m.SpawnAtParking(spawnLat, spawnLon, rwy.Heading);
 
-                BeginPhase(Phase.Takeoff, $"TAKEOFF Phase: runway {rwy.Name}");
-                ScheduleStart(() => _aircraftManager.StartTakeoff());
+                BeginPhase(Phase.Takeoff,
+                    $"TAKEOFF Phase: {m.Callsign} runway {rwy.Name}");
+                // Same rule as the line-up: no roll while another
+                // aircraft is taking off / landing / close on final.
+                void StartWhenClear()
+                {
+                    if (m.IsRunwayBusyForTakeoff())
+                    {
+                        Log.Information(
+                            "✋ {Callsign} holding for traffic before takeoff",
+                            m.Callsign);
+                        ScheduleStart(StartWhenClear, 5, m);
+                        return;
+                    }
+                    m.StartTakeoff();
+                }
+                ScheduleStart(StartWhenClear, manager: m);
             };
 
             // --------------------------------------------------- LANDING
             landingButton.Click += (s, e) =>
             {
-                if (_phaseRunning || _aircraftManager == null) return;
+                if (_aircraftManager == null) return;
 
                 if (_runwayEnds.Count == 0)
                 {
@@ -1129,7 +1153,13 @@ public class ProgramH4
                 }
 
                 var rwy = _runwayEnds[Math.Clamp(runwayCombo.SelectedIndex, 0, _runwayEnds.Count - 1)];
-                const double finalDistanceM = 5000;
+                var arrivalsAhead = _fleet.Count(o => o.GetState() is
+                    AircraftManager.AircraftState.FinalApproach or
+                    AircraftManager.AircraftState.Final or
+                    AircraftManager.AircraftState.Landing or
+                    AircraftManager.AircraftState.Rollout or
+                    AircraftManager.AircraftState.RunwayExit);
+                var finalDistanceM = 5000 + arrivalsAhead * 2500.0;
                 var (spawnLat, spawnLon) = OffsetMeters(rwy.Lat, rwy.Lon, rwy.Heading, -finalDistanceM);
                 var spawnAltFt = _groundAltitudeFt +
                                  finalDistanceM * Math.Tan(3.0 * Math.PI / 180.0) * 3.28084;
@@ -1137,16 +1167,17 @@ public class ProgramH4
                 Log.Information("LANDING: runway {Name}, spawn {Lat:F6}, {Lon:F6}, alt {Alt:F0} ft, hdg {Hdg:F1}",
                     rwy.Name, spawnLat, spawnLon, spawnAltFt, rwy.Heading);
 
-                _aircraftManager.Despawn();
-                ClearRoute();
+                var m = NewFleetManager();
+                m.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading);
                 CentreMapOn(spawnLat, spawnLon, pixelsPerMeter: 0.03);
-                _aircraftManager.Spawn(spawnLat, spawnLon, rwy.Heading,
-                                       spawnAltFt, onGround: false, speedKts: 140);
+                m.Spawn(spawnLat, spawnLon, rwy.Heading,
+                        spawnAltFt, onGround: false, speedKts: 140);
 
-                BeginPhase(Phase.Landing, $"LANDING Phase: runway {rwy.Name}, 5 km final");
+                BeginPhase(Phase.Landing,
+                    $"LANDING Phase: {m.Callsign} runway {rwy.Name}, {finalDistanceM / 1000:F1} km final");
                 ScheduleStart(() =>
-                    _aircraftManager.StartFinalApproach(rwy.Lat, rwy.Lon, rwy.Heading),
-                    delaySeconds: 1.0);
+                    m.StartFinalApproach(rwy.Lat, rwy.Lon, rwy.Heading),
+                    delaySeconds: 1.0, manager: m);
             };
 
             // ------------------------------------------ LANDING→GATE
@@ -1163,7 +1194,15 @@ public class ProgramH4
                     FlightLoad.Random(AircraftTypeProfile.A320Neo,
                                       new Random(), 800));
                 var rwy = SelectRunwayInUse(aircraft);
-                const double finalDistanceM = 8000;
+                // Queue behind arrivals already on final instead of
+                // spawning stacked on the same point.
+                var arrivalsAhead = _fleet.Count(o => o.GetState() is
+                    AircraftManager.AircraftState.FinalApproach or
+                    AircraftManager.AircraftState.Final or
+                    AircraftManager.AircraftState.Landing or
+                    AircraftManager.AircraftState.Rollout or
+                    AircraftManager.AircraftState.RunwayExit);
+                var finalDistanceM = 8000 + arrivalsAhead * 2500.0;
                 var (spawnLat, spawnLon) = OffsetMeters(
                     rwy.Lat, rwy.Lon, rwy.Heading, -finalDistanceM);
                 var spawnAltFt = _groundAltitudeFt +
@@ -1187,7 +1226,7 @@ public class ProgramH4
                     $"LANDING→GATE: RWY {RunwayDesignator(rwy)} → land → exit → await → stand");
                 ScheduleStart(() =>
                     m.StartFinalApproach(rwy.Lat, rwy.Lon, rwy.Heading),
-                    delaySeconds: 1.0);
+                    delaySeconds: 1.0, manager: m);
             };
 
             // ------------------------------------------------- STOP / RESET
@@ -1206,8 +1245,7 @@ public class ProgramH4
                 _phaseRunning = false;
                 _phase = Phase.None;
                 _paused = false;
-                _pendingStart = null;
-                _pendingStartAt = null;
+                _pendingStarts.Clear();
                 _completionAt = null;
                 ClearRoute();
                 CentreMapOn(_originLat, _originLon, pixelsPerMeter: 0.05);
@@ -1313,24 +1351,38 @@ public class ProgramH4
                     });
                 }
 
-                if (_phaseRunning && !_paused)
+                if (!_paused)
                 {
-                    if (_pendingStart != null && _pendingStartAt.HasValue &&
-                        DateTime.UtcNow >= _pendingStartAt.Value &&
-                        _aircraftManager.GetState() is AircraftManager.AircraftState.Parked
-                                                    or AircraftManager.AircraftState.Airborne)
+                    // Every spawned aircraft starts on its own clock,
+                    // even if another phase completed meanwhile.
+                    foreach (var pending in _pendingStarts.ToArray())
                     {
-                        var start = _pendingStart;
-                        _pendingStart = null;
-                        _pendingStartAt = null;
-                        start();
+                        if (DateTime.UtcNow < pending.At) continue;
+                        if (pending.Manager != null &&
+                            !_fleet.Contains(pending.Manager))
+                        {
+                            _pendingStarts.Remove(pending);
+                            continue;
+                        }
+                        if (pending.Manager != null &&
+                            pending.Manager.GetState() is not
+                                (AircraftManager.AircraftState.Parked or
+                                 AircraftManager.AircraftState.Airborne))
+                            continue;
+                        _pendingStarts.Remove(pending);
+                        pending.Start();
                     }
                 }
 
                 var state = _aircraftManager.GetState();
                 var pos = _aircraftManager.GetCurrentPosition();
 
-                stateText.Text = $"State: {state}";
+                stateText.Text = _simEnvReceived
+                    ? $"State: {state}  ·  Sim {Math.Floor(_simLocalTimeSeconds / 3600):F0}:" +
+                      $"{Math.Floor(_simLocalTimeSeconds % 3600 / 60):00}  ·  " +
+                      $"Wind {_simWindDirectionDeg:F0}°/{_simWindVelocityKt:F0} kt  ·  " +
+                      $"{_simTemperatureC:F0} °C  ·  Fleet {_fleet.Count}"
+                    : $"State: {state}";
                 if (pos.HasValue)
                 {
                     coordText.Text = string.Create(CultureInfo.InvariantCulture,
@@ -1354,11 +1406,11 @@ public class ProgramH4
                     case Phase.Takeoff when state == AircraftManager.AircraftState.Climb:
                         _completionAt ??= DateTime.UtcNow.AddSeconds(5);
                         if (DateTime.UtcNow >= _completionAt.Value)
-                            CompletePhase("TAKEOFF Phase complete!", despawn: true);
+                            CompletePhase("TAKEOFF Phase complete! Aircraft kept flying.", despawn: false);
                         break;
 
                     case Phase.Landing when state == AircraftManager.AircraftState.Complete:
-                        CompletePhase("LANDING Phase complete!", despawn: true);
+                        CompletePhase("LANDING Phase complete! Aircraft kept on runway.", despawn: false);
                         break;
 
                     case Phase.Pattern when state == AircraftManager.AircraftState.Complete:

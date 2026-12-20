@@ -960,6 +960,10 @@ public class AircraftManager
     public void SetTraffic(List<TrafficSnapshot> traffic)
     { lock (_sync) _traffic = traffic; }
 
+    // For the TAKEOFF button: same clearance rule as the line-up.
+    public bool IsRunwayBusyForTakeoff()
+    { lock (_sync) return RunwayBusy(); }
+
     private bool RunwayBusy()
     {
         // Another aircraft taking off, landing or on final close
