@@ -457,9 +457,9 @@ public sealed class PreparedTaxiGraph
                     var turnDeg = Math.Abs(
                         (outBearing - inBearing) * 180.0 / Math.PI);
                     if (turnDeg > 180) turnDeg = 360 - turnDeg;
-                    if (turnDeg > 120) step += 250.0;
-                    else if (turnDeg > 75) step += 80.0;
-                    else if (turnDeg > 45) step += 25.0;
+                    if (turnDeg > 120) step += 600.0;
+                    else if (turnDeg > 75) step += 300.0;
+                    else if (turnDeg > 45) step += 100.0;
                     else if (turnDeg > 45) step += 5.0;
                 }
 
