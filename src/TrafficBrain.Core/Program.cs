@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 63;
+    private const int TestNumber = 64;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -1927,6 +1927,26 @@ public class ProgramH4
                     }
                     prevAlong = Math.Max(prevAlong, nodeAlong);
                 }
+                // Real exit, not a crossing link: the route must
+                // leave the centreline to ONE side and never cross
+                // it. Crossing links take the aircraft across the
+                // runway instead of vacating it.
+                var exitSide = 0;
+                foreach (var node in path!)
+                {
+                    var nodeCross = RunwaySideMeters(
+                        node.Latitude, node.Longitude, lat, lon,
+                        runwayHeadingDeg);
+                    if (Math.Abs(nodeCross) < 25.0) continue;
+                    var side = Math.Sign(nodeCross);
+                    if (exitSide == 0) exitSide = side;
+                    else if (side != exitSide)
+                    {
+                        monotonic = false;
+                        break;
+                    }
+                }
+                if (exitSide == 0) monotonic = false;
             }
             if (!monotonic || PathLengthMeters(path!) >= 1800)
                 Log.Information(
