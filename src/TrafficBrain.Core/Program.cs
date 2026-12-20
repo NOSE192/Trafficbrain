@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 79;
+    private const int TestNumber = 80;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -286,6 +286,12 @@ public class ProgramH4
             phaseRow.Children.Add(taxiButton);
             phaseRow.Children.Add(takeoffButton);
             phaseRow.Children.Add(landingButton);
+            var sit1Button = MakeButton("SIT1: 2× GATE");
+            var sit2Button = MakeButton("SIT2: GATE+LAND");
+            var sit3Button = MakeButton("SIT3: FOLLOW");
+            phaseRow.Children.Add(sit1Button);
+            phaseRow.Children.Add(sit2Button);
+            phaseRow.Children.Add(sit3Button);
 
             var controlRow = new WrapPanel();
             controlRow.Children.Add(stopButton);
@@ -836,6 +842,26 @@ public class ProgramH4
             };
 
             // --------------------------------------------- GATE TO GATE
+            void Click(Button b) => b.RaiseEvent(
+                new RoutedEventArgs(Button.ClickEvent));
+            sit1Button.Click += (s, e) =>
+            {
+                // Two departures: second must hold for the first.
+                Click(patternButton);
+                ScheduleStart(() => Click(patternButton), 20);
+            };
+            sit2Button.Click += (s, e) =>
+            {
+                // Departure + arrival: no takeoff with arrival close.
+                Click(patternButton);
+                ScheduleStart(() => Click(landingGateButton), 30);
+            };
+            sit3Button.Click += (s, e) =>
+            {
+                // Two taxiing out: follower keeps distance / stops.
+                Click(patternButton);
+                ScheduleStart(() => Click(patternButton), 45);
+            };
             patternButton.Click += (s, e) =>
             {
                 if (_phaseRunning || _taxiGraph == null || _aircraftManager == null) return;
