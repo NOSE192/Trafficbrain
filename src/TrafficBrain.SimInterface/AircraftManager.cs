@@ -1936,6 +1936,21 @@ public class AircraftManager
         }
         if (_taxiPath == null || _currentWaypointIndex >= _taxiPath.Count)
         {
+            // Stand already assigned while vacating: go straight
+            // there without stopping at the await point.
+            if (_precomputedStand is { } pre && pre.Path.Count >= 2)
+            {
+                _precomputedStand = null;
+                _taxiPath = pre.Path;
+                _currentWaypointIndex = 0;
+                OriginStand = pre.StandName;
+                _state = AircraftState.TaxiIn;
+                _stateEntryTime = DateTime.UtcNow;
+                _logger.LogInformation(
+                    "🅿 Stand assigned: {Stand} ({Count} taxi nodes)",
+                    pre.StandName, pre.Path.Count);
+                return;
+            }
             _state = AircraftState.AwaitingStand;
             _stateEntryTime = DateTime.UtcNow;
             _awaitingStandSince = DateTime.UtcNow;
