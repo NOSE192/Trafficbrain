@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 81;
+    private const int TestNumber = 82;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -208,7 +208,16 @@ public class ProgramH4
             };
 
             _simConnect.UserPositionReceived += (s, e) =>
+            {
                 _userPosition = (e.Latitude, e.Longitude);
+                // Sync wind/temperature from the sim: runway in use
+                // and aircraft behaviour follow sim weather.
+                foreach (var m in _fleet.ToArray())
+                {
+                    m.WindDirectionDeg = e.WindDirectionDeg;
+                    m.WindSpeedKt = e.WindVelocityKt;
+                }
+            };
 
             _simConnect.ExceptionReceived += (s, msg) =>
             {
@@ -870,14 +879,35 @@ public class ProgramH4
                 Click(patternButton);
                 ScheduleStart(() => Click(patternButton), 45);
             };
+            AircraftManager NewFleetManager()
+            {
+                var manager = new AircraftManager(
+                    loggerFactory.CreateLogger<AircraftManager>(),
+                    _simConnect, _nextRequestOffset);
+                _nextRequestOffset += 10;
+                manager.Callsign = $"TBR{_fleet.Count + 1:D3}";
+                manager.SetGroundAltitudeFt(_groundAltitudeFt);
+                if (_fleet.Count > 0)
+                {
+                    manager.WindDirectionDeg = _fleet[0].WindDirectionDeg;
+                    manager.WindSpeedKt = _fleet[0].WindSpeedKt;
+                    manager.WindGustKt = _fleet[0].WindGustKt;
+                }
+                manager.RegisterDataDefinitions();
+                _fleet.Add(manager);
+                _selectedAircraft = _fleet.Count - 1;
+                fleetList.Items.Add(manager.Callsign);
+                fleetList.SelectedIndex = _selectedAircraft;
+                return manager;
+            }
+
             patternButton.Click += (s, e) =>
             {
-                if (_phaseRunning || _taxiGraph == null || _aircraftManager == null) return;
+                if (_taxiGraph == null || _aircraftManager == null) return;
                 if (_runwayEnds.Count == 0) return;
                 // New cycle, new occupancy: without this, stands
                 // reserved by earlier GATE->GATE runs stayed occupied
                 // forever and the allocator ran out of gates.
-                _occupiedParkingIds.Clear();
                 // This flight's aircraft and load: every GATE->GATE
                 // weighs different, so VR, VAPP, acceleration, climb
                 // and gust response differ too.
@@ -965,8 +995,7 @@ public class ProgramH4
                 var heading = Bearing(path[0].Latitude, path[0].Longitude,
                                       path[Math.Min(2, path.Count - 1)].Latitude,
                                       path[Math.Min(2, path.Count - 1)].Longitude);
-                var m = _aircraftManager;
-                m.Despawn();
+                var m = NewFleetManager();
                 m.FullPattern = true;
                 m.Profile = aircraft;
                 if (stand != null) _occupiedParkingIds.Add(stand.ParkingId);
@@ -1121,7 +1150,7 @@ public class ProgramH4
             // ------------------------------------------ LANDING→GATE
             landingGateButton.Click += (s, e) =>
             {
-                if (_phaseRunning || _aircraftManager == null) return;
+                if (_aircraftManager == null) return;
                 if (_runwayEnds.Count == 0)
                 {
                     statusText.Text += "\n\nNo runways from MSFS yet; wait for the facility layout.";
@@ -1137,10 +1166,7 @@ public class ProgramH4
                     rwy.Lat, rwy.Lon, rwy.Heading, -finalDistanceM);
                 var spawnAltFt = _groundAltitudeFt +
                     finalDistanceM * Math.Tan(3.0 * Math.PI / 180.0) * 3.28084;
-                var m = _aircraftManager;
-                m.Despawn();
-                ClearRoute();
-                _occupiedParkingIds.Clear();
+                var m = NewFleetManager();
                 m.Profile = aircraft;
                 m.FullPattern = true;
                 m.RunwayExitProvider = (lat, lon, heading) =>

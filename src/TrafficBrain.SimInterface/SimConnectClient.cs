@@ -144,6 +144,9 @@ public class SimConnectClient : IDisposable
         public double Heading;        // degrees
         public double SimulationTime; // seconds since sim started
         public int SimulationRate;
+        public double WindDirectionDeg;
+        public double WindVelocityKt;
+        public double TemperatureC;
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
@@ -417,6 +420,9 @@ public class SimConnectClient : IDisposable
         _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "PLANE HEADING DEGREES TRUE", "degrees", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
         _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "SIMULATION TIME", "seconds", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
         _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "SIMULATION RATE", "number", SIMCONNECT_DATATYPE.INT32, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+        _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "AMBIENT WIND DIRECTION", "degrees", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+        _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "AMBIENT WIND VELOCITY", "knots", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+        _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "AMBIENT TEMPERATURE", "celsius", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
         _simConnect.RegisterDataDefineStruct<UserPositionData>(DataDefinition.UserPosition);
         _simConnect.RequestDataOnSimObject(DataRequest.UserPosition, DataDefinition.UserPosition,
             SimConnect.SIMCONNECT_OBJECT_ID_USER, SIMCONNECT_PERIOD.SECOND,
@@ -704,7 +710,10 @@ public class SimConnectClient : IDisposable
                 AltitudeMeters = position.Altitude,
                 HeadingDegrees = position.Heading,
                 SimulationTimeSeconds = position.SimulationTime,
-                SimulationRate = position.SimulationRate
+                SimulationRate = position.SimulationRate,
+                WindDirectionDeg = position.WindDirectionDeg,
+                WindVelocityKt = position.WindVelocityKt,
+                TemperatureC = position.TemperatureC
             });
         }
     }
@@ -762,6 +771,9 @@ public class UserPositionEventArgs : EventArgs
     public double HeadingDegrees { get; init; }
     public double SimulationTimeSeconds { get; init; }
     public int SimulationRate { get; init; }
+    public double WindDirectionDeg { get; init; }
+    public double WindVelocityKt { get; init; }
+    public double TemperatureC { get; init; }
 }
 
 public class AircraftSpawnedEventArgs : EventArgs
