@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 82;
+    private const int TestNumber = 83;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -641,8 +641,10 @@ public class ProgramH4
 
             void SetPhaseButtonsEnabled(bool enabled)
             {
-                patternButton.IsEnabled = enabled;
-                landingGateButton.IsEnabled = enabled;
+                // Unlimited spawn: GATE/LANDING stay enabled so Jon
+                // can launch as many aircraft as he wants.
+                patternButton.IsEnabled = true;
+                landingGateButton.IsEnabled = true;
                 taxiButton.IsEnabled = enabled;
                 takeoffButton.IsEnabled = enabled;
                 landingButton.IsEnabled = enabled;
@@ -1407,6 +1409,10 @@ public class ProgramH4
         if (layout.Runways.Count > 0)
         {
             _runwayEnds.Clear();
+            _runwayCombo?.Dispatcher.Invoke(() =>
+            {
+                _runwayCombo.Items.Clear();
+            });
             foreach (var rwy in layout.Runways)
             {
                 var (pLat, pLon) = OffsetMeters(
@@ -1544,6 +1550,15 @@ public class ProgramH4
             CentreMapOn(_originLat, _originLon, pixelsPerMeter: 0.05);
             RefreshStrokeThicknesses();
             ApplyMapTransform();
+        });
+        _runwayCombo?.Dispatcher.Invoke(() =>
+        {
+            _runwayCombo.Items.Clear();
+            foreach (var r in _runwayEnds)
+                _runwayCombo.Items.Add(
+                    $"RWY {RunwayDesignator(r)}  hdg {r.Heading:F0}");
+            if (_runwayCombo.Items.Count > 0)
+                _runwayCombo.SelectedIndex = 0;
         });
         Log.Information(
             "🏢 Facility taxi graph active: {Nodes} nodes, {Edges} " +
