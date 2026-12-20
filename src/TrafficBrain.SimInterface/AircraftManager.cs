@@ -230,7 +230,7 @@ public class AircraftManager
     // while it rests on its gear), like the fork's gearOffset. The
     // assumed 12 ft fought the gear compression: magnet down after
     // liftoff, then a sudden release nose-up.
-    private double _gearHeightFt = 12.0;
+    private double _gearHeightFt = 5.0;
     private double GearHeightFt => _gearHeightFt;
     private double GroundPlaneAltitudeFt => _groundAltitudeFt + _gearHeightFt;
     private bool _takenOver;
