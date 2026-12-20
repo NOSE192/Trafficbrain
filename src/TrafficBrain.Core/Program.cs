@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 68;
+    private const int TestNumber = 69;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -931,6 +931,10 @@ public class ProgramH4
                     FindRunwayExitRoute(lat, lon, heading, aircraft);
                 m.StandRouteProvider = (lat, lon) =>
                     AssignArrivalStand(lat, lon, aircraft);
+                m.ArrivalReplanProvider =
+                    (lat, lon, heading, remaining, parkingId) =>
+                        ReplanArrivalRoute(lat, lon, heading,
+                            remaining, parkingId, aircraft);
                 m.OriginStand = stand == null
                     ? startNode.NodeId
                     : StandAllocator.Describe(stand);
@@ -1100,6 +1104,10 @@ public class ProgramH4
                     FindRunwayExitRoute(lat, lon, heading, aircraft);
                 m.StandRouteProvider = (lat, lon) =>
                     AssignArrivalStand(lat, lon, aircraft);
+                m.ArrivalReplanProvider =
+                    (lat, lon, heading, remaining, parkingId) =>
+                        ReplanArrivalRoute(lat, lon, heading,
+                            remaining, parkingId, aircraft);
                 m.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading);
                 CentreMapOn(spawnLat, spawnLon, pixelsPerMeter: 0.03);
                 m.Spawn(spawnLat, spawnLon, rwy.Heading,
@@ -1967,8 +1975,8 @@ public class ProgramH4
 
     // Arrival stand assignment from the await point: suitable for
     // the aircraft, free, and reachable by a coherent taxi route.
-    private static (List<TaxiNode> Path, string StandName)?
-        AssignArrivalStand(
+    private static (List<TaxiNode> Path, string StandName,
+        int ParkingId)? AssignArrivalStand(
             double lat, double lon, AircraftInstance aircraft)
     {
         if (_taxiGraph == null || _parkings == null) return null;
@@ -1983,8 +1991,22 @@ public class ProgramH4
             .Where(n => n.ParkingId.HasValue)
             .GroupBy(n => n.ParkingId!.Value)
             .ToDictionary(g => g.Key, g => g.First());
+        // Candidate stands: best size fit AND nearest compatible.
+        // Ranking only by size fit meant the 12 candidates could
+        // all be across the apron while a suitable stand sat next
+        // to the exit, drawing the long grey loop Jon keeps
+        // seeing. Route cost below still decides, so a nearer
+        // stand only wins when its coherent route is better.
+        var candidates = ranked.Take(12)
+            .Concat(ranked
+                .OrderBy(p => PreparedTaxiGraph.DistanceMeters(
+                    p.Latitude, p.Longitude, lat, lon))
+                .Take(24))
+            .GroupBy(p => p.ParkingId)
+            .Select(g => g.First())
+            .ToList();
         (List<TaxiNode> Path, Parking Stand, double Cost)? best = null;
-        foreach (var stand in ranked.Take(12))
+        foreach (var stand in candidates)
         {
             if (!nodeByParking.TryGetValue(stand.ParkingId, out var node))
                 continue;
@@ -2008,7 +2030,95 @@ public class ProgramH4
             string.Join(", ", _taxiGraph.RouteTaxiwayNames(best.Value.Path)),
             PathLengthMeters(best.Value.Path));
         DrawArrivalRoute(best.Value.Path);
-        return (best.Value.Path, StandAllocator.Describe(best.Value.Stand));
+        return (best.Value.Path,
+                StandAllocator.Describe(best.Value.Stand),
+                best.Value.Stand.ParkingId);
+    }
+
+    // Jon's rule (2026-12-20): after vacating, if a pathfinding
+    // point nearer than the start the app created gives a route
+    // to the assigned stand sooner, recalculate -- counting
+    // traffic and airport conditions. Same stand (never switches
+    // or double-books), same coherence costs as assignment
+    // (named streets via the A* change penalty, sharp turns,
+    // runway crossings at 4000 m), no U-turn back toward a point
+    // behind the nose, and only adopted when clearly better
+    // (>15% and >50 m) so it cannot flip-flop. Occupied stands
+    // and the runway-in-use crossing charge are the traffic /
+    // airport-condition terms available today; plane-awareness
+    // separation plugs into this same cost when it lands.
+    private static (List<TaxiNode> Path, string StandName,
+        int ParkingId)? ReplanArrivalRoute(
+            double lat, double lon, double headingDeg,
+            List<TaxiNode> remaining, int parkingId,
+            AircraftInstance aircraft)
+    {
+        if (_taxiGraph == null || _parkings == null ||
+            remaining.Count < 2)
+            return null;
+        var stand = _parkings.FirstOrDefault(
+            p => p.ParkingId == parkingId);
+        var standNode = _taxiGraph.Nodes.FirstOrDefault(
+            n => n.ParkingId == parkingId);
+        // Only a real taxiway point close to the aircraft: a
+        // parking/runway node, or one far away, would make the
+        // follower cut straight across grass/apron to reach it --
+        // exactly the incoherent shortcut Jon keeps rejecting.
+        var nearest = _taxiGraph.Nodes
+            .Where(n => !n.ParkingId.HasValue &&
+                n.NodeType != "RUNWAY" && n.NodeType != "PARKING")
+            .OrderBy(n => PreparedTaxiGraph.DistanceMeters(
+                n.Latitude, n.Longitude, lat, lon))
+            .FirstOrDefault();
+        if (stand == null || standNode == null || nearest == null)
+            return null;
+        // Already on the remaining route: nothing nearer to gain.
+        if (remaining.Any(n => n.NodeId == nearest.NodeId))
+            return null;
+        var toNearest = PreparedTaxiGraph.DistanceMeters(
+            nearest.Latitude, nearest.Longitude, lat, lon);
+        if (toNearest > 40.0) return null;
+        if (toNearest > 5.0)
+        {
+            var bearing = Bearing(lat, lon,
+                nearest.Latitude, nearest.Longitude);
+            var turn = Math.Abs(
+                (bearing - headingDeg + 540.0) % 360.0 - 180.0);
+            if (turn > 100.0) return null;
+        }
+        var path = _taxiGraph.FindPathNodes(
+            nearest.NodeId, standNode.NodeId,
+            aircraft.Type.MinimumTaxiwayWidthMeters,
+            120.0 * aircraft.Type.WingspanMeters / 35.8);
+        if (path is not { Count: >= 2 }) return null;
+        // The new route's first leg must not demand a U-turn
+        // either: a node ahead whose only route doubles back
+        // is the same incoherence in disguise.
+        var firstLeg = Bearing(path[0].Latitude, path[0].Longitude,
+            path[1].Latitude, path[1].Longitude);
+        var legTurn = Math.Abs(
+            (firstLeg - headingDeg + 540.0) % 360.0 - 180.0);
+        if (legTurn > 120.0) return null;
+        double RouteCost(List<TaxiNode> route) =>
+            PathLengthMeters(route) +
+            RouteTurnPenaltyMeters(route) +
+            CountRunwayCrossings(route) * 4000.0;
+        var remainingCost =
+            PreparedTaxiGraph.DistanceMeters(
+                lat, lon,
+                remaining[0].Latitude, remaining[0].Longitude) +
+            RouteCost(remaining);
+        var newCost = toNearest + RouteCost(path);
+        if (newCost >= remainingCost * 0.85 ||
+            remainingCost - newCost <= 50.0)
+            return null;
+        Log.Information(
+            "🅿 Arrival replan via {Node}: {New:F0} m vs " +
+            "{Old:F0} m remaining to {Stand}",
+            nearest.NodeId, newCost, remainingCost,
+            StandAllocator.Describe(stand));
+        DrawArrivalRoute(path);
+        return (path, StandAllocator.Describe(stand), parkingId);
     }
 
     // Real designator (06R, 24L...) from navdata when available;

@@ -71,10 +71,22 @@ public class AircraftManager
     public Func<double, double, double, List<TaxiNode>?>? RunwayExitProvider
     { get; set; }
     public Func<double, double,
-        (List<TaxiNode> Path, string StandName)?>? StandRouteProvider
+        (List<TaxiNode> Path, string StandName, int ParkingId)?>?
+        StandRouteProvider
+    { get; set; }
+    // Jon's replan rule: after vacating, if a graph point nearer
+    // than the start of the route the app created offers a clearly
+    // shorter coherent route to the SAME assigned stand, take it.
+    // Args: lat, lon, heading, remaining route nodes, parking id.
+    public Func<double, double, double, List<TaxiNode>, int,
+        (List<TaxiNode> Path, string StandName, int ParkingId)?>?
+        ArrivalReplanProvider
     { get; set; }
     private DateTime _awaitingStandSince;
-    private (List<TaxiNode> Path, string StandName)? _precomputedStand;
+    private (List<TaxiNode> Path, string StandName, int ParkingId)?
+        _precomputedStand;
+    private int _arrivalParkingId = -1;
+    private int _lastReplanWaypointIndex = -1;
     private bool _exitRouteRequested;
     private DateTime _exitRouteRetryAt = DateTime.MinValue;
 
@@ -1962,6 +1974,8 @@ public class AircraftManager
         {
             _taxiPath = route.Path;
             _currentWaypointIndex = 0;
+            _arrivalParkingId = route.ParkingId;
+            _lastReplanWaypointIndex = -1;
             OriginStand = route.StandName;
             _state = AircraftState.TaxiIn;
             _stateEntryTime = DateTime.UtcNow;
@@ -1991,6 +2005,37 @@ public class AircraftManager
         // the final stand node stays precise so it parks on it.
         AdvancePastReachedWaypoints(passFinalWhenBehind: false);
         if (_currentWaypointIndex >= _taxiPath.Count) return;
+
+        // Replan once per waypoint reached, never on the final
+        // stand node: the provider only returns a route when it
+        // is clearly shorter and still coherent (named streets,
+        // no extra runway crossing, no U-turn), so this cannot
+        // oscillate between two similar routes.
+        if (ArrivalReplanProvider != null &&
+            _arrivalParkingId >= 0 &&
+            _currentWaypointIndex != _lastReplanWaypointIndex &&
+            _currentWaypointIndex < _taxiPath.Count - 1)
+        {
+            _lastReplanWaypointIndex = _currentWaypointIndex;
+            var remaining = _taxiPath
+                .Skip(_currentWaypointIndex).ToList();
+            var replanned = ArrivalReplanProvider(
+                _currentLat, _currentLon, _currentHeading,
+                remaining, _arrivalParkingId);
+            if (replanned is { } route && route.Path.Count >= 2)
+            {
+                _taxiPath = route.Path;
+                _currentWaypointIndex = 0;
+                _lastReplanWaypointIndex = -1;
+                OriginStand = route.StandName;
+                _logger.LogInformation(
+                    "🅿 Arrival route replanned to {Stand} " +
+                    "({Count} taxi nodes)",
+                    route.StandName, route.Path.Count);
+                return;
+            }
+        }
+
         var waypoint = _taxiPath[_currentWaypointIndex];
 
         var bearing = Bearing(_currentLat, _currentLon, waypoint.Latitude, waypoint.Longitude);
@@ -2359,6 +2404,8 @@ public class AircraftManager
             ActiveFlightPlanLeg = "-";
             ArrivalTaxiPath = null;
             _precomputedStand = null;
+            _arrivalParkingId = -1;
+            _lastReplanWaypointIndex = -1;
             _approach = null;
             _downwindPoint = null;
             _basePoint = null;
