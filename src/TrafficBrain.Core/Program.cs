@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 64;
+    private const int TestNumber = 65;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -1994,7 +1994,9 @@ public class ProgramH4
                 5.0 * aircraft.Type.WingspanMeters / 35.8);
             if (path is not { Count: >= 2 }) continue;
             var cost = StandAllocator.Score(stand, aircraft) * 20.0 +
-                       PathLengthMeters(path);
+                       PathLengthMeters(path) +
+                       RouteTurnPenaltyMeters(path) +
+                       CountRunwayCrossings(path) * 4000.0;
             if (best == null || cost < best.Value.Cost)
                 best = (path, stand, cost);
         }
