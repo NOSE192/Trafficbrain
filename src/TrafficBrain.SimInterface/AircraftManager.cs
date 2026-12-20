@@ -949,6 +949,37 @@ public class AircraftManager
     }
 
     public AircraftState GetState() { lock (_sync) return _state; }
+    public (double Lat, double Lon) GetPosition()
+    { lock (_sync) return (_currentLat, _currentLon); }
+
+    // Plane awareness: snapshots of the other fleet aircraft,
+    // refreshed by Program every frame.
+    public sealed record TrafficSnapshot(
+        double Lat, double Lon, AircraftState State, double SpeedKts);
+    private List<TrafficSnapshot> _traffic = new();
+    public void SetTraffic(List<TrafficSnapshot> traffic)
+    { lock (_sync) _traffic = traffic; }
+
+    private bool RunwayBusy()
+    {
+        // Another aircraft taking off, landing or on final close
+        // in: do not enter / do not start takeoff (Jon's rules,
+        // ICAO: departure clear before arrival crosses threshold).
+        foreach (var t in _traffic)
+        {
+            if (t.State is AircraftState.TakingOff or
+                AircraftState.Takeoff or AircraftState.Rollout or
+                AircraftState.RunwayExit or AircraftState.Landing)
+                return true;
+            if (t.State is AircraftState.FinalApproach or
+                AircraftState.Final or AircraftState.Base)
+            {
+                var d = Distance(_currentLat, _currentLon, t.Lat, t.Lon);
+                if (d < 8000) return true;
+            }
+        }
+        return false;
+    }
 
     public void SetGroundAltitudeFt(double altitudeFt)
     {
@@ -1214,7 +1245,15 @@ public class AircraftManager
             _currentHeading = NormalizeHeading(_currentHeading +
                 Math.Clamp(WrapAngle(_runwayHeading - _currentHeading), -8 * dt, 8 * dt));
             if (Math.Abs(WrapAngle(_runwayHeading - _currentHeading)) < 2)
+            {
+                if (RunwayBusy())
+                {
+                    _logger.LogInformation(
+                        "✋ Holding for traffic: runway busy / arrival close");
+                    return;
+                }
                 StartTakeoff();
+            }
             return;
         }
         var bearing = Bearing(_currentLat, _currentLon, targetLat, targetLon);
@@ -2083,6 +2122,22 @@ public class AircraftManager
     private void MoveWithDesiredHeading(double desiredHeading, double speedKts,
                                         double dt, bool onGround)
     {
+        // Follow the aircraft ahead: keep ~80 m, stop if it stops.
+        if (onGround && _state is AircraftState.TaxiOut or
+            AircraftState.TaxiIn or AircraftState.RunwayExit)
+        {
+            foreach (var t in _traffic)
+            {
+                var d = Distance(_currentLat, _currentLon, t.Lat, t.Lon);
+                if (d > 120) continue;
+                var bearingTo = Bearing(_currentLat, _currentLon, t.Lat, t.Lon);
+                if (Math.Abs(WrapAngle(bearingTo - _currentHeading)) > 35)
+                    continue;
+                speedKts = d < 60 ? 0
+                    : Math.Min(speedKts, Math.Max(t.SpeedKts,
+                        (d - 60) / 10.0));
+            }
+        }
         _currentSpeedKts = Approach(_currentSpeedKts, speedKts,
                                     (_currentSpeedKts < speedKts ? 2.0 : 3.5) * dt);
         var headingError = WrapAngle(desiredHeading - _currentHeading);

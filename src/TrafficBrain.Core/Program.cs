@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 78;
+    private const int TestNumber = 79;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -174,7 +174,16 @@ public class ProgramH4
                 // stops it.
                 if (!_paused)
                 {
-                    foreach (var m in _fleet.ToArray())
+                    var fleet = _fleet.ToArray();
+                    foreach (var m in fleet)
+                        m.SetTraffic(fleet.Where(o => o != m).Select(o =>
+                        {
+                            var pos = o.GetPosition();
+                            return new AircraftManager.TrafficSnapshot(
+                                pos.Lat, pos.Lon, o.GetState(),
+                                o.GetSpeedKts());
+                        }).ToList());
+                    foreach (var m in fleet)
                         m.UpdateKinematics(simTime);
                 }
                 else
