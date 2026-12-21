@@ -330,6 +330,16 @@ public class SimConnectClient : IDisposable
     /// Re-dispatch removes the previous pair first, so pressing
     /// EMERG again never stacks duplicate trucks. Runs on the
     /// SimConnect pump thread via Enqueue, never the UI thread.
+    public void SetWaterSalute(bool on)
+    {
+        // Potato mod listens to L:POTATO_WS_CMD (1=start, 0=cancel)
+        // set from its EFB app or a hardware binding; TrafficBrain
+        // logs the request until LVar write is wired.
+        _logger.LogInformation(
+            "💦 Water salute {State}: set L:POTATO_WS_CMD={Value} " +
+            "in EFB > Water Salute", on ? "start" : "cancel", on ? 1 : 0);
+    }
+
     public void DispatchFireTrucks(
         double lat, double lon, double altFt, double heading, int level,
         double targetLat = 0, double targetLon = 0)

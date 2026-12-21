@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 113;
+    private const int TestNumber = 114;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -383,7 +383,11 @@ public class ProgramH4
 
             var waterButton = MakeButton("💦 AGUA");
             waterButton.Click += (s, e) =>
-                Log.Information("💦 Water on (Potato VFX)");
+            {
+                // Potato mod: L:POTATO_WS_CMD 1=start, 0=cancel.
+                _simConnect?.SetWaterSalute(true);
+                Log.Information("💦 Water on via L:POTATO_WS_CMD=1");
+            };
             phaseRow.Children.Add(waterButton);
             foreach (var truck in new[] { 1, 2 })
             {
