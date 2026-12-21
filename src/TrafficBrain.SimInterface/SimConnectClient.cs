@@ -294,7 +294,7 @@ public class SimConnectClient : IDisposable
         double lat, double lon, double altFt, double heading, int level)
     {
         if (_simConnect == null) return;
-        var titles = new[] { "ASO_Firetruck01", "ASO_Firetruck02" };
+        var titles = new[] { "ASO_Firetruck02", "Truck Fire Airport Medium" };
         for (var i = 0; i < titles.Length; i++)
         {
             var pos = new SIMCONNECT_DATA_INITPOSITION
@@ -306,7 +306,7 @@ public class SimConnectClient : IDisposable
                 OnGround = 1, Airspeed = 0
             };
             _simConnect.AICreateSimulatedObject(
-                titles[i], pos, (DataDefinition)(900 + i));
+                titles[i], pos, (DataDefinition)(1900 + i));
             _logger.LogInformation(
                 "🚒 Dispatch {Title} level {Level} to runway", titles[i], level);
         }

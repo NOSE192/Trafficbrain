@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 104;
+    private const int TestNumber = 105;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -346,6 +346,9 @@ public class ProgramH4
                     _simConnect?.DispatchFireTrucks(
                         rwy.Lat, rwy.Lon, _groundAltitudeFt,
                         rwy.Heading, captured);
+                    // Mark both trucks on the minimap (red squares);
+                    // if they were not spawned, the app just did.
+                    DrawFireTruckMarkers(rwy.Lat, rwy.Lon);
                 };
                 phaseRow.Children.Add(emergButton);
             }
@@ -2853,6 +2856,34 @@ public class ProgramH4
         ToolTipService.SetInitialShowDelay(_aircraftMarker, 100);
         _worldLayer.Children.Add(_aircraftMarker);
         UpdateMarkerSize();
+    }
+
+    private static readonly List<System.Windows.Shapes.Rectangle>
+        _fireTruckMarkers = new();
+
+    private static void DrawFireTruckMarkers(double lat, double lon)
+    {
+        if (_worldLayer == null) return;
+        foreach (var old in _fireTruckMarkers)
+            _worldLayer.Children.Remove(old);
+        _fireTruckMarkers.Clear();
+        for (var i = 0; i < 2; i++)
+        {
+            var (x, y) = ToWorldMeters(lat + i * 0.0002, lon);
+            var size = 14 / _pixelsPerMeter;
+            var marker = new System.Windows.Shapes.Rectangle
+            {
+                Width = size, Height = size,
+                Fill = Brushes.Red, Stroke = Brushes.White,
+                StrokeThickness = 1.5 / _pixelsPerMeter,
+                ToolTip = i == 0 ? "🚒 ASO_Firetruck01"
+                                 : "🚒 ASO_Firetruck02"
+            };
+            Canvas.SetLeft(marker, x - size / 2);
+            Canvas.SetTop(marker, y - size / 2);
+            _worldLayer.Children.Add(marker);
+            _fireTruckMarkers.Add(marker);
+        }
     }
 
     private static void DrawRoute(List<TaxiNode> path)
