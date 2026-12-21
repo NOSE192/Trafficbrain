@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 95;
+    private const int TestNumber = 96;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -1160,9 +1160,16 @@ public class ProgramH4
                     new string(RunwayDesignator(rwy)
                         .TakeWhile(char.IsDigit).ToArray()),
                     out var rn) ? rn : 0;
-                var sid = _procedures.FirstOrDefault(pr =>
-                    pr.IsDeparture && pr.RunwayNumber == rwyNumber &&
-                    pr.Legs.Count >= 2);
+                // SID of this runway with least detour (Claude
+                // RoutePlanner criterion), not just the first.
+                var sid = _procedures
+                    .Where(pr => pr.IsDeparture &&
+                        pr.RunwayNumber == rwyNumber &&
+                        pr.Legs.Count >= 2)
+                    .OrderBy(pr => PreparedTaxiGraph.DistanceMeters(
+                        pr.Legs[^1].Latitude, pr.Legs[^1].Longitude,
+                        _originLat, _originLon))
+                    .FirstOrDefault();
                 var sidLegs = sid?.Legs.Where(l =>
                     PreparedTaxiGraph.DistanceMeters(
                         l.Latitude, l.Longitude,
