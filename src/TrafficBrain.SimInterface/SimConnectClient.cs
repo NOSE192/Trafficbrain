@@ -127,7 +127,6 @@ public class SimConnectClient : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
     private struct FacilityApproachData
     {
         public int Type;
@@ -141,6 +140,7 @@ public class SimConnectClient : IDisposable
         public int MissedLegs;
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
     private struct FacilityProcedureData
     {
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 8)]
