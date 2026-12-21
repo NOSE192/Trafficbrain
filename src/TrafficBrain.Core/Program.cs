@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 91;
+    private const int TestNumber = 92;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -1162,10 +1162,15 @@ public class ProgramH4
                 var sid = _procedures.FirstOrDefault(pr =>
                     pr.IsDeparture && pr.RunwayNumber == rwyNumber &&
                     pr.Legs.Count >= 2);
-                var sidPlan = sid == null ? null : new ProcedurePlan(
-                    sid.Name,
-                    sid.Legs.Select(l => new ProcedureLeg(
-                        l.Fix, l.Latitude, l.Longitude)).ToList());
+                var sidLegs = sid?.Legs.Where(l =>
+                    PreparedTaxiGraph.DistanceMeters(
+                        l.Latitude, l.Longitude,
+                        _originLat, _originLon) < 20000).ToList();
+                var sidPlan = sid == null || sidLegs!.Count < 2
+                    ? null : new ProcedurePlan(
+                        sid.Name,
+                        sidLegs.Select(l => new ProcedureLeg(
+                            l.Fix, l.Latitude, l.Longitude)).ToList());
                 if (sidPlan != null)
                     Log.Information("🧭 Flying real SID {Sid} RWY {Rwy}",
                         sidPlan.Name, RunwayDesignator(rwy));
@@ -1945,7 +1950,10 @@ public class ProgramH4
         var lastNorth = (lastNode.Latitude - rwy.Lat) * 111320.0;
         var lastAlong = lastEast * Math.Sin(hdgRad) +
                         lastNorth * Math.Cos(hdgRad);
-        if (lastAlong < 130.0)
+        var lastCross = Math.Abs(RunwaySideMeters(
+            lastNode.Latitude, lastNode.Longitude,
+            rwy.Lat, rwy.Lon, rwy.Heading));
+        if (lastAlong < 130.0 || lastCross > 30.0)
         {
             var (clLat, clLon) = OffsetMeters(
                 rwy.Lat, rwy.Lon, rwy.Heading, 150.0);
