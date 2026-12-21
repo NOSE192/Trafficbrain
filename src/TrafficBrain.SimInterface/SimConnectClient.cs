@@ -296,7 +296,8 @@ public class SimConnectClient : IDisposable
     /// EMERG again never stacks duplicate trucks. Runs on the
     /// SimConnect pump thread via Enqueue, never the UI thread.
     public void DispatchFireTrucks(
-        double lat, double lon, double altFt, double heading, int level)
+        double lat, double lon, double altFt, double heading, int level,
+        double targetLat = 0, double targetLon = 0)
     {
         Enqueue(sc =>
         {

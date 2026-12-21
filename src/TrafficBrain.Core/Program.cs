@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 107;
+    private const int TestNumber = 108;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -345,9 +345,13 @@ public class ProgramH4
                 {
                     if (_runwayEnds.Count == 0) return;
                     var rwy = _runwayEnds[0];
+                    // Spawn on the apron, drive to the runway.
+                    var (spawnLat, spawnLon) = OffsetMeters(
+                        rwy.Lat, rwy.Lon, rwy.Heading + 180, 400);
                     _simConnect?.DispatchFireTrucks(
-                        rwy.Lat, rwy.Lon, _groundAltitudeFt,
-                        rwy.Heading, captured);
+                        spawnLat, spawnLon, _groundAltitudeFt,
+                        rwy.Heading, captured,
+                        rwy.Lat, rwy.Lon);
                     // Mark both trucks on the minimap (red squares);
                     // if they were not spawned, the app just did.
                     DrawFireTruckMarkers(rwy.Lat, rwy.Lon);
