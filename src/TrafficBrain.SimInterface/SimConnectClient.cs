@@ -146,6 +146,22 @@ public class SimConnectClient : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
+    private struct FacilityRunwayTransitionData
+    {
+        public int RunwayNumber;
+        public int RunwayDesignator;
+        public int ApproachLegs;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
+    private struct FacilityEnrouteTransitionData
+    {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 8)]
+        public string Name;
+        public int ApproachLegs;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
     private struct ObjectInfoData
     {
         public double PlaneAltitudeFt;
@@ -492,11 +508,29 @@ public class SimConnectClient : IDisposable
                      "OPEN TAXI_NAME", "NAME", "CLOSE TAXI_NAME",
                      "OPEN DEPARTURE", "NAME", "N_RUNWAY_TRANSITIONS",
                      "N_ENROUTE_TRANSITIONS", "N_APPROACH_LEGS",
+                     "OPEN RUNWAY_TRANSITION", "RUNWAY_NUMBER",
+                     "RUNWAY_DESIGNATOR", "N_APPROACH_LEGS",
+                     "OPEN APPROACH_LEG", "FIX_ICAO", "FIX_LATITUDE",
+                     "FIX_LONGITUDE", "CLOSE APPROACH_LEG",
+                     "CLOSE RUNWAY_TRANSITION",
+                     "OPEN ENROUTE_TRANSITION", "NAME", "N_APPROACH_LEGS",
+                     "OPEN APPROACH_LEG", "FIX_ICAO", "FIX_LATITUDE",
+                     "FIX_LONGITUDE", "CLOSE APPROACH_LEG",
+                     "CLOSE ENROUTE_TRANSITION",
                      "OPEN APPROACH_LEG", "FIX_ICAO", "FIX_LATITUDE",
                      "FIX_LONGITUDE", "CLOSE APPROACH_LEG",
                      "CLOSE DEPARTURE",
                      "OPEN ARRIVAL", "NAME", "N_RUNWAY_TRANSITIONS",
                      "N_ENROUTE_TRANSITIONS", "N_APPROACH_LEGS",
+                     "OPEN RUNWAY_TRANSITION", "RUNWAY_NUMBER",
+                     "RUNWAY_DESIGNATOR", "N_APPROACH_LEGS",
+                     "OPEN APPROACH_LEG", "FIX_ICAO", "FIX_LATITUDE",
+                     "FIX_LONGITUDE", "CLOSE APPROACH_LEG",
+                     "CLOSE RUNWAY_TRANSITION",
+                     "OPEN ENROUTE_TRANSITION", "NAME", "N_APPROACH_LEGS",
+                     "OPEN APPROACH_LEG", "FIX_ICAO", "FIX_LATITUDE",
+                     "FIX_LONGITUDE", "CLOSE APPROACH_LEG",
+                     "CLOSE ENROUTE_TRANSITION",
                      "OPEN APPROACH_LEG", "FIX_ICAO", "FIX_LATITUDE",
                      "FIX_LONGITUDE", "CLOSE APPROACH_LEG",
                      "CLOSE ARRIVAL",
@@ -522,6 +556,10 @@ public class SimConnectClient : IDisposable
             SIMCONNECT_FACILITY_DATA_TYPE.ARRIVAL);
         _simConnect.RegisterFacilityDataDefineStruct<FacilityLegData>(
             SIMCONNECT_FACILITY_DATA_TYPE.APPROACH_LEG);
+        _simConnect.RegisterFacilityDataDefineStruct<FacilityRunwayTransitionData>(
+            SIMCONNECT_FACILITY_DATA_TYPE.RUNWAY_TRANSITION);
+        _simConnect.RegisterFacilityDataDefineStruct<FacilityEnrouteTransitionData>(
+            SIMCONNECT_FACILITY_DATA_TYPE.ENROUTE_TRANSITION);
 
         _logger.LogInformation("Data definitions registered + user position and visual-frame tick requested");
     }
@@ -629,6 +667,18 @@ public class SimConnectClient : IDisposable
                     _logger.LogInformation(
                         "🧭 Procedure leg {Fix} ({Lat:F4}, {Lon:F4})",
                         leg.FixIcao, leg.FixLatitude, leg.FixLongitude);
+                    break;
+                case SIMCONNECT_FACILITY_DATA_TYPE.RUNWAY_TRANSITION:
+                    var rt = (FacilityRunwayTransitionData)data.Data[0];
+                    _logger.LogInformation(
+                        "🧭 Runway transition RWY {Number} desig {Desig}: {Legs} legs",
+                        rt.RunwayNumber, rt.RunwayDesignator, rt.ApproachLegs);
+                    break;
+                case SIMCONNECT_FACILITY_DATA_TYPE.ENROUTE_TRANSITION:
+                    var et = (FacilityEnrouteTransitionData)data.Data[0];
+                    _logger.LogInformation(
+                        "🧭 Enroute transition {Name}: {Legs} legs",
+                        et.Name, et.ApproachLegs);
                     break;
                 case SIMCONNECT_FACILITY_DATA_TYPE.TAXI_NAME:
                     var taxiName = (FacilityTaxiNameData)data.Data[0];
