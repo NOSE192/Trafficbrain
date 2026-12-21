@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 118;
+    private const int TestNumber = 119;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -166,7 +166,8 @@ public class ProgramH4
             _airportIdent =
                 configuration["AirportData:TestAirport"] ?? "LOWI";
             Log.Information(
-                "Airport {Ident}: waiting for MSFS Facility Data layout",
+                "Airport {Ident}: waiting for MSFS Facility Data layout " +
+                "(auto-detect from user position on connect)",
                 _airportIdent);
 
             _simConnect = new SimConnectClient(loggerFactory.CreateLogger<SimConnectClient>(), "TrafficBrain-H4");
