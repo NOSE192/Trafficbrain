@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 97;
+    private const int TestNumber = 98;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -1205,10 +1205,12 @@ public class ProgramH4
                         backtrack ? -80.0 : 60.0);
                     var hold = path[^1];
                     var (hx, hy) = ToWorldMeters(hold.Latitude, hold.Longitude);
+                    var (tx, ty) = ToWorldMeters(rwy.Lat, rwy.Lon);
                     var (lx, ly) = ToWorldMeters(luLat, luLon);
                     _lineupLine.Points = new PointCollection
                     {
-                        new Point(hx, hy), new Point(lx, ly)
+                        new Point(hx, hy), new Point(tx, ty),
+                        new Point(lx, ly)
                     };
                 }
                 DrawFlightPlan(flightPlan);
@@ -2798,7 +2800,7 @@ public class ProgramH4
         _lineupLine = new Polyline
         {
             Stroke = Brushes.Yellow,
-            StrokeThickness = 2.0 / _pixelsPerMeter,
+            StrokeThickness = 2.5 / _pixelsPerMeter,
             StrokeLineJoin = PenLineJoin.Round
         };
         _worldLayer.Children.Add(_lineupLine);
