@@ -294,10 +294,23 @@ public static class FlightPlanEngine
             // 6 km past the threshold so the fly-by turn to crosswind
             // starts around 1,000 ft AGL instead of cutting the corner
             // at 300 ft (checked by simulation of the guidance).
-            var dep = departureFrame.Offset(DepartureFixAlongMeters, 0);
-            legs.Add(new FlightPlanLeg(
-                "DEP01", FlightPlanLegType.Departure, dep.Lat, dep.Lon,
-                origin.ElevationFt + 1500, perf.InitialClimbSpeedKts));
+            if (request.DepartureProcedure is { Legs.Count: > 0 } localSid)
+            {
+                // Real SID of this airport/runway, then circuit.
+                foreach (var leg in localSid.Legs)
+                    legs.Add(new FlightPlanLeg(
+                        leg.Name, FlightPlanLegType.Departure,
+                        leg.Latitude, leg.Longitude,
+                        origin.ElevationFt + 3000,
+                        perf.InitialClimbSpeedKts));
+            }
+            else
+            {
+                var dep = departureFrame.Offset(DepartureFixAlongMeters, 0);
+                legs.Add(new FlightPlanLeg(
+                    "DEP01", FlightPlanLegType.Departure, dep.Lat, dep.Lon,
+                    origin.ElevationFt + 1500, perf.InitialClimbSpeedKts));
+            }
             var xwind = departureFrame.Offset(
                 DepartureFixAlongMeters,
                 -ApproachProcedure.DownwindOffsetMeters);

@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 89;
+    private const int TestNumber = 90;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -54,6 +54,7 @@ public class ProgramH4
     private static string _airportIdent = "LEBL";
     private static string _airportName = "";
     private static List<Parking>? _parkings;
+    private static List<SimConnectClient.FacilityProcedure> _procedures = new();
     private static Dictionary<string, TaxiNode>? _taxiNodes;
     private static List<TaxiEdge>? _taxiEdges;
     private static PreparedTaxiGraph? _taxiGraph;
@@ -1152,9 +1153,26 @@ public class ProgramH4
                 var planRunway = new FlightPlanRunway(
                     RunwayDesignator(rwy),
                     rwy.Lat, rwy.Lon, rwy.Heading, rwy.Length);
+                // Real SID from the sim for this runway, when the
+                // airport publishes one.
+                var rwyNumber = int.TryParse(
+                    new string(RunwayDesignator(rwy)
+                        .TakeWhile(char.IsDigit).ToArray()),
+                    out var rn) ? rn : 0;
+                var sid = _procedures.FirstOrDefault(pr =>
+                    pr.IsDeparture && pr.RunwayNumber == rwyNumber &&
+                    pr.Legs.Count >= 2);
+                var sidPlan = sid == null ? null : new ProcedurePlan(
+                    sid.Name,
+                    sid.Legs.Select(l => new ProcedureLeg(
+                        l.Fix, l.Latitude, l.Longitude)).ToList());
+                if (sidPlan != null)
+                    Log.Information("🧭 Flying real SID {Sid} RWY {Rwy}",
+                        sidPlan.Name, RunwayDesignator(rwy));
                 var flightPlan = FlightPlanEngine.Create(
                     new FlightPlanRequest(
-                        planAirport, planAirport, planRunway, planRunway));
+                        planAirport, planAirport, planRunway, planRunway,
+                        DepartureProcedure: sidPlan));
                 m.SetFlightPlan(flightPlan);
                 m.DepartureTime = DateTime.Now;
                 m.ArrivalTime = DateTime.Now +
@@ -1641,6 +1659,7 @@ public class ProgramH4
             }
         }
         _airportName = layout.Name;
+        _procedures = layout.Procedures;
         try
         {
             System.IO.Directory.CreateDirectory("fixtures");

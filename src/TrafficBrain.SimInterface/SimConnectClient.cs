@@ -231,12 +231,18 @@ public class SimConnectClient : IDisposable
         string PrimaryName, string SecondaryName,
         double CenterLatitude, double CenterLongitude,
         double Heading, double LengthMeters, double WidthMeters);
+    public sealed record FacilityProcedureLeg(
+        string Fix, double Latitude, double Longitude);
+    public sealed record FacilityProcedure(
+        bool IsDeparture, string Name, int RunwayNumber,
+        List<FacilityProcedureLeg> Legs);
     public sealed record FacilityAirportLayout(
         string Name, double Latitude, double Longitude,
         double AltitudeMeters,
         List<FacilityRunway> Runways,
         List<FacilityTaxiPoint> Points, List<FacilityTaxiPath> Paths,
-        List<FacilityParking> Parkings, List<string> TaxiNames);
+        List<FacilityParking> Parkings, List<string> TaxiNames,
+        List<FacilityProcedure> Procedures);
     public event Action<FacilityAirportLayout>? FacilityLayoutReceived;
 
     private string _facilityName = "";
@@ -246,6 +252,8 @@ public class SimConnectClient : IDisposable
     private readonly List<FacilityTaxiPath> _facilityPaths = new();
     private readonly List<FacilityParking> _facilityParkings = new();
     private readonly List<string> _facilityNames = new();
+    private readonly List<FacilityProcedure> _facilityProcedures = new();
+    private FacilityProcedure? _currentProcedure;
     // One layout request at a time: a second request with the same
     // request ID interleaves its records into the same lists, and
     // taxi points are indexed by arrival order while paths refer
@@ -618,6 +626,8 @@ public class SimConnectClient : IDisposable
                     _facilityPaths.Clear();
                     _facilityParkings.Clear();
                     _facilityNames.Clear();
+                    _facilityProcedures.Clear();
+                    _currentProcedure = null;
                     _expectedRunways = airport.RunwayCount;
                     _expectedPoints = airport.TaxiPointCount;
                     _expectedPaths = airport.TaxiPathCount;
@@ -658,18 +668,34 @@ public class SimConnectClient : IDisposable
                 case SIMCONNECT_FACILITY_DATA_TYPE.DEPARTURE:
                 case SIMCONNECT_FACILITY_DATA_TYPE.ARRIVAL:
                     var proc = (FacilityProcedureData)data.Data[0];
+                    _currentProcedure = new FacilityProcedure(
+                        data.Type == SIMCONNECT_FACILITY_DATA_TYPE.DEPARTURE,
+                        proc.Name?.Trim() ?? "", 0, new());
+                    _facilityProcedures.Add(_currentProcedure);
                     _logger.LogInformation(
                         "🧭 Facility {Kind} {Name}: {Legs} legs",
                         data.Type, proc.Name, proc.ApproachLegs);
                     break;
                 case SIMCONNECT_FACILITY_DATA_TYPE.APPROACH_LEG:
                     var leg = (FacilityLegData)data.Data[0];
+                    if (_currentProcedure != null &&
+                        Math.Abs(leg.FixLatitude) > 0.01)
+                        _currentProcedure.Legs.Add(new FacilityProcedureLeg(
+                            leg.FixIcao?.Trim() ?? "",
+                            leg.FixLatitude, leg.FixLongitude));
                     _logger.LogInformation(
                         "🧭 Procedure leg {Fix} ({Lat:F4}, {Lon:F4})",
                         leg.FixIcao, leg.FixLatitude, leg.FixLongitude);
                     break;
                 case SIMCONNECT_FACILITY_DATA_TYPE.RUNWAY_TRANSITION:
                     var rt = (FacilityRunwayTransitionData)data.Data[0];
+                    if (_currentProcedure != null)
+                        _currentProcedure = _currentProcedure with
+                        {
+                            RunwayNumber = rt.RunwayNumber
+                        };
+                    if (_facilityProcedures.Count > 0)
+                        _facilityProcedures[^1] = _currentProcedure!;
                     _logger.LogInformation(
                         "🧭 Runway transition RWY {Number} desig {Desig}: {Legs} legs",
                         rt.RunwayNumber, rt.RunwayDesignator, rt.ApproachLegs);
@@ -745,7 +771,8 @@ public class SimConnectClient : IDisposable
                 new List<FacilityTaxiPoint>(_facilityPoints),
                 new List<FacilityTaxiPath>(_facilityPaths),
                 new List<FacilityParking>(_facilityParkings),
-                new List<string>(_facilityNames)));
+                new List<string>(_facilityNames),
+                new List<FacilityProcedure>(_facilityProcedures)));
         }
     }
 
