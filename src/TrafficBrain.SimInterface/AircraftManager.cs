@@ -1131,7 +1131,9 @@ public class AircraftManager
             _ => 0
         };
         if (mask == _lastLightMask) return;
-        var changed = mask ^ _lastLightMask;
+        // Nav/beacon/logo events behave as toggles on some AI
+        // models: always send the full mask, not only changes.
+        var changed = mask | _lastLightMask;
         _lastLightMask = mask;
         void Set(int bit, AircraftLight light)
         {
