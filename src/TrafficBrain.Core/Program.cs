@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 86;
+    private const int TestNumber = 87;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -1623,6 +1623,10 @@ public class ProgramH4
             });
             foreach (var rwy in layout.Runways)
             {
+                // Skip grass strips / ultralight runways the sim
+                // also reports (LOWI shows three): airliners use
+                // paved runways of real length.
+                if (rwy.LengthMeters < 1200) continue;
                 var (pLat, pLon) = OffsetMeters(
                     rwy.CenterLatitude, rwy.CenterLongitude,
                     rwy.Heading + 180.0, rwy.LengthMeters / 2.0);
