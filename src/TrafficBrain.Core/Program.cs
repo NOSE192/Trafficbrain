@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 115;
+    private const int TestNumber = 116;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -120,6 +120,8 @@ public class ProgramH4
     // Facility layout arrives) does not erase the orange route the
     // user is looking at.
     private static List<TaxiNode>? _lastRoutePath;
+    private static List<TaxiNode>? _lastLineUpPath;
+    private static readonly Dictionary<string, double> _runwayWidthM = new();
     private static FlightPlan? _lastFlightPlan;
     private static DateTime _lastToolTipUpdate = DateTime.MinValue;
 
@@ -1267,33 +1269,35 @@ public class ProgramH4
                 m.ArrivalTime = DateTime.Now +
                     flightPlan.EstimatedEnrouteTime +
                     TimeSpan.FromMinutes(15);
-                m.SetTaxiPath(path);
+                // `path` may already carry a runway entry from
+                // AppendRunwayEntry (kept for scoring): the aircraft
+                // is driven only to the hold-short, and the entry
+                // lives in the line-up route, driven in LineUp state
+                // once the runway is free. Before Test 116 the yellow
+                // line was only drawn and UpdateLineUp drove its own
+                // straight chord to threshold + 60 m.
+                var holdIdx = path.FindIndex(
+                    n => n.NodeId == endNode.NodeId);
+                var taxiPath = holdIdx >= 0
+                    ? path.GetRange(0, holdIdx + 1) : path;
+                var lineUp = BuildLineUpRoute(taxiPath, rwy, aircraft);
+                Log.Information(
+                    "🟨 Line-up {Mode} ({Reason}): requerido {Req:F0} m, " +
+                    "directo {Dir:F0} m, completo {Full:F0} m, {Count} nodos",
+                    lineUp.Decision.Backtrack ? "BACKTRACK" : "DIRECTO",
+                    lineUp.Decision.Reason, lineUp.Decision.RequiredM,
+                    lineUp.Decision.DirectM, lineUp.Decision.FullM,
+                    lineUp.Route.Count);
+                m.SetTaxiPath(taxiPath);
+                m.SetLineUpPath(lineUp.Route);
                 m.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading, rwy.Length);
-                DrawRoute(path);
-                // Yellow: holding point -> line-up point. Large
-                // aircraft backtrack to the runway end pad to use
-                // full length; small/medium line up direct.
-                if (_lineupLine != null && path.Count > 0)
-                {
-                    var backtrack = aircraft.Type.WingspanMeters > 36;
-                    var (luLat, luLon) = OffsetMeters(
-                        rwy.Lat, rwy.Lon, rwy.Heading,
-                        backtrack ? -80.0 : 60.0);
-                    var hold = path[^1];
-                    var (hx, hy) = ToWorldMeters(hold.Latitude, hold.Longitude);
-                    var (tx, ty) = ToWorldMeters(rwy.Lat, rwy.Lon);
-                    var (lx, ly) = ToWorldMeters(luLat, luLon);
-                    _lineupLine.Points = new PointCollection
-                    {
-                        new Point(hx, hy), new Point(tx, ty),
-                        new Point(lx, ly)
-                    };
-                }
+                DrawRoute(taxiPath);
+                DrawLineUp(lineUp.Route);
                 DrawFlightPlan(flightPlan);
                 CentreMapOn(path[0].Latitude, path[0].Longitude, pixelsPerMeter: 0.08);
                 m.SpawnAtParking(path[0].Latitude, path[0].Longitude, heading);
                 BeginPhase(Phase.Pattern,
-                    $"GATE→GATE: stand {m.OriginStand} → taxi via {string.Join(", ", _taxiGraph.RouteTaxiwayNames(path))} → RWY {RunwayDesignator(rwy)} → circuit → land → stand\n" +
+                    $"GATE→GATE: stand {m.OriginStand} → taxi via {string.Join(", ", _taxiGraph.RouteTaxiwayNames(taxiPath))} → RWY {RunwayDesignator(rwy)} → circuit → land → stand\n" +
                     $"Flight plan: {flightPlan.Summary()}\n" +
                     $"OFP navlog: {string.Join(" | ", flightPlan.Ofp!.NavLog.Select(n => $"{n.Fix} {n.Stage} {n.AltitudeFt:F0}ft {n.TrueAirspeedKts:F0}kt"))}");
                 ScheduleStart(() => m.StartTaxiOut(), manager: m);
@@ -1743,6 +1747,7 @@ public class ProgramH4
         if (layout.Runways.Count > 0)
         {
             _runwayEnds.Clear();
+            _runwayWidthM.Clear();
             _runwayCombo?.Dispatcher.Invoke(() =>
             {
                 _runwayCombo.Items.Clear();
@@ -1764,6 +1769,8 @@ public class ProgramH4
                 _runwayEnds.Add((rwy.SecondaryName, sLat, sLon,
                                  (rwy.Heading + 180.0) % 360.0,
                                  rwy.LengthMeters));
+                _runwayWidthM[rwy.PrimaryName] = rwy.WidthMeters;
+                _runwayWidthM[rwy.SecondaryName] = rwy.WidthMeters;
             }
         }
         _airportName = layout.Name;
@@ -1974,6 +1981,228 @@ public class ProgramH4
     // edges, ending inside the runway past the threshold. Runs for
     // every candidate during joint selection so the entry turn is
     // part of the score, not an afterthought on the winner.
+
+    // ======================= LINE-UP / BACKTRACK =======================
+    // Claude's runway-entry engine (2026-12-21), wired in Test 116:
+    // Test 115 added the follower in AircraftManager but nothing ever
+    // called SetLineUpPath, so the aircraft kept driving the old
+    // straight chord and the yellow line stayed a drawing.
+
+    private readonly record struct LineUpDecision(
+        bool Backtrack, double RequiredM, double DirectM, double FullM,
+        string Reason);
+
+    // Along: m from the runway origin towards the takeoff end.
+    // Cross: m to the right of the runway heading.
+    private static (double Along, double Cross) RunwayCoords(
+        double lat, double lon,
+        (string Name, double Lat, double Lon, double Heading,
+            double Length) rwy)
+    {
+        var east = (lon - rwy.Lon) * 111320.0 *
+            Math.Cos(rwy.Lat * Math.PI / 180.0);
+        var north = (lat - rwy.Lat) * 111320.0;
+        var h = rwy.Heading * Math.PI / 180.0;
+        return (east * Math.Sin(h) + north * Math.Cos(h),
+                east * Math.Cos(h) - north * Math.Sin(h));
+    }
+
+    private static TaxiNode RwyNode(
+        string id,
+        (string Name, double Lat, double Lon, double Heading,
+            double Length) rwy,
+        double along, double rightMeters = 0.0)
+    {
+        var (lat, lon) = OffsetMeters(rwy.Lat, rwy.Lon, rwy.Heading, along);
+        if (rightMeters != 0.0)
+            (lat, lon) = OffsetMeters(lat, lon, rwy.Heading + 90.0,
+                rightMeters);
+        return new TaxiNode
+        {
+            NodeId = id, Latitude = lat, Longitude = lon,
+            NodeType = "RUNWAY"
+        };
+    }
+
+    private static double TurnRadiusMeters(AircraftTypeProfile t) =>
+        0.55 * t.LengthMeters; // heuristic
+
+    // Runway "lost" aligning after a turn of turnDeg (180 = U-turn).
+    private static double LineUpLossMeters(
+        AircraftTypeProfile t, double turnDeg)
+    {
+        var r = TurnRadiusMeters(t);
+        var half = Math.Clamp(turnDeg, 0.0, 179.0) * Math.PI / 360.0;
+        return Math.Min(r * Math.Tan(half),
+            2.0 * r + 0.5 * t.LengthMeters);
+    }
+
+    private static LineUpDecision DecideLineUp(
+        AircraftInstance ac, double runwayLengthM, double runwayWidthM,
+        double joinAlongM, double turnForwardDeg)
+    {
+        var t = ac.Type;
+        var required = ac.RequiredTakeoffDistanceMeters * 1.15;
+        var direct = runwayLengthM - Math.Max(joinAlongM, 0.0)
+            - LineUpLossMeters(t, turnForwardDeg);
+        var full = runwayLengthM - LineUpLossMeters(t, 180.0);
+        var uTurnFits = runwayWidthM >= 2.0 * TurnRadiusMeters(t) + 4.0;
+        if (full - direct < 60.0)
+            return new LineUpDecision(false, required, direct, full,
+                "entrada junto al origen: backtrack no aporta");
+        if (direct < required)
+            return new LineUpDecision(true, required, direct, full,
+                uTurnFits ? "desde la entrada no llega: backtrack"
+                    : "no llega y la vuelta en U no cabe: hace falta zona de giro");
+        if (t.WingspanMeters >= 52.0 && uTurnFits)
+            return new LineUpDecision(true, required, direct, full,
+                "envergadura >= 52 m: pista completa");
+        return new LineUpDecision(false, required, direct, full,
+            "desde la entrada llega con margen: directo");
+    }
+
+    // Hold-short -> centreline node over real graph edges; without a
+    // graph path, extend the last taxi leg to the axis, or a short
+    // perpendicular when that leg runs parallel to the runway.
+    private static List<TaxiNode> BuildRunwayEntry(
+        List<TaxiNode> taxiPath,
+        (string Name, double Lat, double Lon, double Heading,
+            double Length) rwy,
+        AircraftInstance ac)
+    {
+        var hold = taxiPath[^1];
+        var (holdAlong, holdCross) = RunwayCoords(
+            hold.Latitude, hold.Longitude, rwy);
+        if (Math.Abs(holdCross) < 30.0)
+            return new List<TaxiNode> { hold };
+
+        List<TaxiNode>? best = null;
+        var bestCost = double.MaxValue;
+        if (_runwayGraph != null)
+        {
+            var targets = _runwayGraph.Nodes
+                .Where(n =>
+                {
+                    var (a0, c0) = RunwayCoords(n.Latitude, n.Longitude, rwy);
+                    return Math.Abs(c0) < 30.0 && a0 > -50.0 &&
+                        a0 < rwy.Length * 0.6;
+                })
+                .OrderBy(n => PreparedTaxiGraph.DistanceMeters(n, hold))
+                .Take(8)
+                .ToList();
+            foreach (var target in targets)
+            {
+                var straight = PreparedTaxiGraph.DistanceMeters(target, hold);
+                var p = _runwayGraph.FindPathNodes(hold.NodeId, target.NodeId,
+                    ac.Type.MinimumTaxiwayWidthMeters,
+                    5.0 * ac.Type.WingspanMeters / 35.8);
+                if (p is not { Count: >= 2 } ||
+                    CountRunwayCrossings(p) > 1) continue;
+                var plen = PathLengthMeters(p);
+                if (plen > 2.5 * straight + 60.0) continue; // detour
+                var (a1, _) = RunwayCoords(
+                    target.Latitude, target.Longitude, rwy);
+                var cost = plen + RouteTurnPenaltyMeters(p) +
+                    0.5 * Math.Max(a1, 0.0);
+                if (cost < bestCost) { bestCost = cost; best = p; }
+            }
+        }
+        if (best != null) return best;
+
+        var joinAlong = holdAlong;
+        var how = "perpendicular al eje";
+        if (taxiPath.Count >= 2)
+        {
+            var prev = taxiPath[^2];
+            var d = (Bearing(prev.Latitude, prev.Longitude,
+                        hold.Latitude, hold.Longitude)
+                     - rwy.Heading) * Math.PI / 180.0;
+            var sinD = Math.Sin(d);
+            if (Math.Abs(sinD) > 0.26)
+            {
+                var rlen = -holdCross / sinD;
+                var ral = holdAlong + rlen * Math.Cos(d);
+                if (rlen > 0 && rlen <= 150.0 && ral > -50.0 &&
+                    ral < rwy.Length * 0.6)
+                { joinAlong = ral; how = "prolongación del último tramo"; }
+            }
+        }
+        if (how.StartsWith("perp") && Math.Abs(holdCross) > 120.0)
+        {
+            Log.Warning(
+                "Runway entry: {Hold} a {Cross:F0} m del eje y sin " +
+                "camino; sin entrada fiable",
+                hold.NodeId, Math.Abs(holdCross));
+            return new List<TaxiNode> { hold };
+        }
+        Log.Warning(
+            "Runway entry: sin camino en el grafo desde {Hold}; " +
+            "tramo sintético ({How})", hold.NodeId, how);
+        return new List<TaxiNode>
+            { hold, RwyNode("RWY-ENTRY", rwy, joinAlong) };
+    }
+
+    private static (List<TaxiNode> Route, LineUpDecision Decision)
+        BuildLineUpRoute(
+            List<TaxiNode> taxiPath,
+            (string Name, double Lat, double Lon, double Heading,
+                double Length) rwy,
+            AircraftInstance ac)
+    {
+        var t = ac.Type;
+        var entry = BuildRunwayEntry(taxiPath, rwy, ac);
+        var join = entry[^1];
+        var (joinAlong, joinCross) = RunwayCoords(
+            join.Latitude, join.Longitude, rwy);
+        if (Math.Abs(joinCross) > 30.0)
+        {
+            Log.Error(
+                "Line-up: sin entrada fiable a pista desde {Hold}; " +
+                "no se inventa ruta", join.NodeId);
+            return (entry,
+                new LineUpDecision(false, 0, 0, 0, "sin entrada"));
+        }
+
+        var approach = entry.Count >= 2 ? entry : taxiPath;
+        var legHdg = approach.Count >= 2
+            ? Bearing(approach[^2].Latitude, approach[^2].Longitude,
+                      approach[^1].Latitude, approach[^1].Longitude)
+            : rwy.Heading;
+        var turnFwd = Math.Abs(WrapDeg(legHdg - rwy.Heading));
+        var width = _runwayWidthM.TryGetValue(rwy.Name ?? "", out var w) &&
+            w > 0 ? w : 45.0;
+        var decision = DecideLineUp(
+            ac, rwy.Length, width, joinAlong, turnFwd);
+
+        var route = new List<TaxiNode>(entry);
+        if (Math.Abs(joinCross) > 3.0)
+            route.Add(RwyNode("RWY-JOIN", rwy, joinAlong));
+        if (decision.Backtrack)
+        {
+            var loss180 = LineUpLossMeters(t, 180.0);
+            route.Add(RwyNode("RWY-UTURN", rwy, 0.5 * loss180));
+            route.Add(RwyNode("RWY-LINEUP", rwy, loss180));
+        }
+        else
+        {
+            route.Add(RwyNode("RWY-LINEUP", rwy,
+                Math.Max(joinAlong, 0.0) +
+                LineUpLossMeters(t, turnFwd)));
+        }
+        return (route, decision);
+    }
+
+    private static void DrawLineUp(List<TaxiNode> nodes)
+    {
+        _lastLineUpPath = nodes;
+        if (_lineupLine == null) return;
+        _lineupLine.Points = new PointCollection(nodes.Select(n =>
+        {
+            var (x, y) = ToWorldMeters(n.Latitude, n.Longitude);
+            return new Point(x, y);
+        }));
+    }
+
     private static List<TaxiNode> AppendRunwayEntry(
         List<TaxiNode> taxiPath, TaxiNode endNode,
         (string Name, double Lat, double Lon, double Heading,
@@ -2883,6 +3112,7 @@ public class ProgramH4
         };
         _worldLayer.Children.Add(_lineupLine);
         if (_lastRoutePath != null) DrawRoute(_lastRoutePath);
+        if (_lastLineUpPath != null) DrawLineUp(_lastLineUpPath);
 
         // Flight-plan legs in cyan, under the aircraft marker: the
         // circuit the plan will fly, visible before takeoff.
@@ -3071,6 +3301,7 @@ public class ProgramH4
 
     private static void ClearRoute()
     {
+        _lastLineUpPath = null;
         if (_lineupLine != null)
             _lineupLine.Points = new PointCollection();
         _lastRoutePath = null;
