@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 116;
+    private const int TestNumber = 117;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -2180,7 +2180,20 @@ public class ProgramH4
         if (decision.Backtrack)
         {
             var loss180 = LineUpLossMeters(t, 180.0);
-            route.Add(RwyNode("RWY-UTURN", rwy, 0.5 * loss180));
+            // Smooth U-turn arc like the painted turning pad,
+            // offset to the side instead of pivoting on the spot.
+            var side = joinCross >= 0 ? 1.0 : -1.0;
+            var radius = Math.Min(width / 2.0 - 4.0,
+                TurnRadiusMeters(t));
+            for (var i = 1; i <= 6; i++)
+            {
+                var frac = i / 6.0;
+                var along = 0.5 * loss180 *
+                    (1.0 - Math.Cos(frac * Math.PI));
+                var cross = side * radius *
+                    Math.Sin(frac * Math.PI);
+                route.Add(RwyNode($"RWY-ARC{i}", rwy, along, cross));
+            }
             route.Add(RwyNode("RWY-LINEUP", rwy, loss180));
         }
         else
