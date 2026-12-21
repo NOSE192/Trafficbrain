@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 84;
+    private const int TestNumber = 85;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -59,6 +59,16 @@ public class ProgramH4
     private static PreparedTaxiGraph? _taxiGraph;
     private static PreparedTaxiGraph? _runwayGraph;
     private static readonly HashSet<int> _occupiedParkingIds = new();
+    // Who holds each occupied stand and where it is, so the stand
+    // is freed when its aircraft actually leaves it (or is
+    // deleted/despawned). Without this every spawn and every
+    // arrival leaked a stand forever: in a chaos test the
+    // compatible gates ran out and spawning fell back to any
+    // parking node, occupied or cargo/GA included.
+    private static readonly Dictionary<int,
+        (AircraftManager Owner, double Lat, double Lon, bool AtStand,
+         bool SeenSpawned)>
+        _standReservations = new();
 
     private static Phase _phase = Phase.None;
     private static volatile bool _phaseRunning;
@@ -792,10 +802,100 @@ public class ProgramH4
                     start, manager));
             }
 
-            // ------------------------------------------- STATIC SPAWN
-            void SpawnStatic(double lat, double lon, double heading, string where)
+            // Arrivals already coming: final/rollout states plus
+            // just-spawned ones still NotSpawned/Airborne (rapid
+            // clicks stacked them on the same point before the
+            // first one's state became FinalApproach).
+            int ArrivalsAhead() => _fleet.Count(o =>
+                o.GetState() is
+                    AircraftManager.AircraftState.FinalApproach or
+                    AircraftManager.AircraftState.Final or
+                    AircraftManager.AircraftState.Base or
+                    AircraftManager.AircraftState.Downwind or
+                    AircraftManager.AircraftState.GoAround or
+                    AircraftManager.AircraftState.Landing or
+                    AircraftManager.AircraftState.Rollout or
+                    AircraftManager.AircraftState.RunwayExit ||
+                (o.GetState() is AircraftManager.AircraftState.NotSpawned
+                    or AircraftManager.AircraftState.Airborne) &&
+                o.GetAltitudeFt() > _groundAltitudeFt + 500);
+
+            void ReserveStand(AircraftManager owner, Parking? stand,
+                bool atStand)
             {
-                if (_simConnect == null) return;
+                if (stand == null) return;
+                _standReservations[stand.ParkingId] =
+                    (owner, stand.Latitude, stand.Longitude, atStand, false);
+                _occupiedParkingIds.Add(stand.ParkingId);
+            }
+
+            // Free stands whose aircraft left, was deleted or was
+            // despawned; adopt arrival reservations (made inside
+            // AssignArrivalStand, which does not know the owner)
+            // from the fleet. An arrival stand is held from
+            // assignment until the aircraft has been at it and
+            // leaves again, never freed just for being far away
+            // while still taxiing in.
+            void UpdateStandReservations()
+            {
+                foreach (var m in _fleet)
+                {
+                    var pid = m.ArrivalParkingId;
+                    if (pid < 0 || _standReservations.ContainsKey(pid))
+                        continue;
+                    var stand = _parkings?.FirstOrDefault(
+                        pk => pk.ParkingId == pid);
+                    if (stand != null) ReserveStand(m, stand, false);
+                }
+                foreach (var (pid, res) in
+                         _standReservations.ToArray())
+                {
+                    // NotSpawned alone is not "gone": Spawn() leaves
+                    // the state NotSpawned until SimConnect creates
+                    // the object, so a fresh reservation would free
+                    // itself before the aircraft appears and the
+                    // next spawn could stack on the same stand.
+                    // Only a reservation whose aircraft was seen
+                    // spawned and is NotSpawned again was despawned.
+                    var state = res.Owner.GetState();
+                    var seen = res.SeenSpawned ||
+                        state != AircraftManager.AircraftState.NotSpawned;
+                    var gone = !_fleet.Contains(res.Owner) ||
+                        (seen && state ==
+                            AircraftManager.AircraftState.NotSpawned);
+                    var pos = res.Owner.GetCurrentPosition();
+                    var dist = pos.HasValue
+                        ? PreparedTaxiGraph.DistanceMeters(
+                            res.Lat, res.Lon, pos.Value.Lat, pos.Value.Lon)
+                        : double.NaN;
+                    // An arrival only counts as at its stand once it
+                    // has actually parked there: passing within
+                    // 80 m on the way in must not arm the
+                    // freed-when-it-leaves rule.
+                    var parkedAtStand = dist <= 80 && state is
+                        AircraftManager.AircraftState.Complete or
+                        AircraftManager.AircraftState.Parked;
+                    if (!gone && parkedAtStand && !res.AtStand)
+                        _standReservations[pid] =
+                            (res.Owner, res.Lat, res.Lon, true, seen);
+                    else if (!gone && seen != res.SeenSpawned)
+                        _standReservations[pid] =
+                            (res.Owner, res.Lat, res.Lon, res.AtStand, seen);
+                    else if (gone || (res.AtStand && dist > 80))
+                    {
+                        _standReservations.Remove(pid);
+                        _occupiedParkingIds.Remove(pid);
+                        Log.Information(
+                            "Stand parking {ParkingId} freed ({Reason})",
+                            pid, gone ? "aircraft gone" : "aircraft left");
+                    }
+                }
+            }
+
+            // ------------------------------------------- STATIC SPAWN
+            AircraftManager? SpawnStatic(double lat, double lon, double heading, string where)
+            {
+                if (_simConnect == null) return null;
                 var manager = new AircraftManager(
                     loggerFactory.CreateLogger<AircraftManager>(), _simConnect,
                     _nextRequestOffset);
@@ -819,6 +919,7 @@ public class ProgramH4
                 statusText.Text += $"\n\n{manager.Callsign} spawned: {where}. " +
                                    "It stays parked; test lights/systems.";
                 resetButton.IsEnabled = true;
+                return manager;
             }
 
             deleteAircraftButton.Click += (s, e) =>
@@ -826,6 +927,11 @@ public class ProgramH4
                 var idx = fleetList.SelectedIndex;
                 if (idx < 0 || idx >= _fleet.Count) return;
                 _fleet[idx].Despawn();
+                if (_fleetMarkers.TryGetValue(_fleet[idx], out var dot))
+                {
+                    _worldLayer?.Children.Remove(dot);
+                    _fleetMarkers.Remove(_fleet[idx]);
+                }
                 statusText.Text += $"\n\n{_fleet[idx].Callsign} deleted.";
                 _fleet.RemoveAt(idx);
                 fleetList.Items.RemoveAt(idx);
@@ -839,16 +945,28 @@ public class ProgramH4
                     ? new List<Parking>()
                     : StandAllocator.RankedStands(
                         _parkings, AircraftInstance.DefaultA320);
-                var stand = ranked.FirstOrDefault();
+                var stand = ranked.FirstOrDefault(
+                    st => !_occupiedParkingIds.Contains(st.ParkingId));
                 var node = stand == null
                     ? _taxiGraph?.Nodes.FirstOrDefault(n => n.ParkingId.HasValue)
                     : _taxiGraph?.Nodes.FirstOrDefault(
                         n => n.ParkingId == stand.ParkingId);
+                if (node != null && stand == null &&
+                    node.ParkingId.HasValue &&
+                    _occupiedParkingIds.Contains(node.ParkingId.Value))
+                {
+                    statusText.Text +=
+                        "\n\nNo free compatible stand for static spawn.";
+                    return;
+                }
                 if (node != null)
-                    SpawnStatic(node.Latitude, node.Longitude,
+                {
+                    var spawned = SpawnStatic(node.Latitude, node.Longitude,
                         stand?.Heading ?? 90,
                         stand == null ? $"stand {node.NodeId}"
                                       : $"stand {StandAllocator.Describe(stand)}");
+                    if (spawned != null) ReserveStand(spawned, stand, true);
+                }
             };
 
             spawnTaxiwayButton.Click += (s, e) =>
@@ -1009,7 +1127,7 @@ public class ProgramH4
                 var m = NewFleetManager();
                 m.FullPattern = true;
                 m.Profile = aircraft;
-                if (stand != null) _occupiedParkingIds.Add(stand.ParkingId);
+                ReserveStand(m, stand, atStand: true);
                 m.RunwayExitProvider = (lat, lon, heading) =>
                     FindRunwayExitRoute(lat, lon, heading, aircraft);
                 m.StandRouteProvider = (lat, lon) =>
@@ -1085,7 +1203,7 @@ public class ProgramH4
 
                 var m = NewFleetManager();
                 m.Profile = aircraft;
-                if (stand != null) _occupiedParkingIds.Add(stand.ParkingId);
+                ReserveStand(m, stand, atStand: true);
                 m.OriginStand = stand == null
                     ? startNode.NodeId
                     : StandAllocator.Describe(stand);
@@ -1111,6 +1229,37 @@ public class ProgramH4
                 }
 
                 var rwy = _runwayEnds[Math.Clamp(runwayCombo.SelectedIndex, 0, _runwayEnds.Count - 1)];
+                // Queue the spawn itself while the runway is busy:
+                // spawning first and holding meant the second
+                // aircraft sat ON the threshold, stacked on the
+                // first / in the way of a landing one (Parked is
+                // invisible to RunwayBusy).
+                bool RunwayOccupied() => _fleet.Any(o =>
+                    o.GetState() is
+                        AircraftManager.AircraftState.TakingOff or
+                        AircraftManager.AircraftState.Takeoff or
+                        AircraftManager.AircraftState.LineUp or
+                        AircraftManager.AircraftState.Rollout or
+                        AircraftManager.AircraftState.RunwayExit or
+                        AircraftManager.AircraftState.Landing ||
+                    (o.GetState() is
+                        AircraftManager.AircraftState.FinalApproach or
+                        AircraftManager.AircraftState.Final or
+                        AircraftManager.AircraftState.Base ||
+                     (o.GetState() is
+                        AircraftManager.AircraftState.NotSpawned or
+                        AircraftManager.AircraftState.Airborne) &&
+                     o.GetAltitudeFt() > _groundAltitudeFt + 500) &&
+                    PreparedTaxiGraph.DistanceMeters(
+                        rwy.Lat, rwy.Lon,
+                        o.GetPosition().Lat, o.GetPosition().Lon) < 8000);
+                if (RunwayOccupied())
+                {
+                    statusText.Text += "\n\nTAKEOFF queued: runway busy, " +
+                        "spawning when clear.";
+                    ScheduleStart(() => Click(takeoffButton), 5);
+                    return;
+                }
                 // Spawn 60 m inside the physical runway end, on the centreline.
                 var (spawnLat, spawnLon) = OffsetMeters(rwy.Lat, rwy.Lon, rwy.Heading, 60);
 
@@ -1153,12 +1302,7 @@ public class ProgramH4
                 }
 
                 var rwy = _runwayEnds[Math.Clamp(runwayCombo.SelectedIndex, 0, _runwayEnds.Count - 1)];
-                var arrivalsAhead = _fleet.Count(o => o.GetState() is
-                    AircraftManager.AircraftState.FinalApproach or
-                    AircraftManager.AircraftState.Final or
-                    AircraftManager.AircraftState.Landing or
-                    AircraftManager.AircraftState.Rollout or
-                    AircraftManager.AircraftState.RunwayExit);
+                var arrivalsAhead = ArrivalsAhead();
                 var finalDistanceM = 5000 + arrivalsAhead * 2500.0;
                 var (spawnLat, spawnLon) = OffsetMeters(rwy.Lat, rwy.Lon, rwy.Heading, -finalDistanceM);
                 var spawnAltFt = _groundAltitudeFt +
@@ -1196,12 +1340,7 @@ public class ProgramH4
                 var rwy = SelectRunwayInUse(aircraft);
                 // Queue behind arrivals already on final instead of
                 // spawning stacked on the same point.
-                var arrivalsAhead = _fleet.Count(o => o.GetState() is
-                    AircraftManager.AircraftState.FinalApproach or
-                    AircraftManager.AircraftState.Final or
-                    AircraftManager.AircraftState.Landing or
-                    AircraftManager.AircraftState.Rollout or
-                    AircraftManager.AircraftState.RunwayExit);
+                var arrivalsAhead = ArrivalsAhead();
                 var finalDistanceM = 8000 + arrivalsAhead * 2500.0;
                 var (spawnLat, spawnLon) = OffsetMeters(
                     rwy.Lat, rwy.Lon, rwy.Heading, -finalDistanceM);
@@ -1241,7 +1380,20 @@ public class ProgramH4
 
             resetButton.Click += (s, e) =>
             {
-                _aircraftManager?.Despawn();
+                // Whole fleet, not just the selected one: with
+                // unlimited spawn Reset left the rest alive and
+                // moving, stands occupied forever.
+                foreach (var m in _fleet.ToArray()) m.Despawn();
+                if (_fleet.Count > 1) _fleet.RemoveRange(1, _fleet.Count - 1);
+                _selectedAircraft = 0;
+                fleetList.Items.Clear();
+                fleetList.Items.Add("TBR001");
+                fleetList.SelectedIndex = 0;
+                _occupiedParkingIds.Clear();
+                _standReservations.Clear();
+                foreach (var dot in _fleetMarkers.Values)
+                    _worldLayer?.Children.Remove(dot);
+                _fleetMarkers.Clear();
                 _phaseRunning = false;
                 _phase = Phase.None;
                 _paused = false;
@@ -1264,13 +1416,13 @@ public class ProgramH4
 
             closeButton.Click += (s, e) =>
             {
-                _aircraftManager?.Despawn();
+                foreach (var m in _fleet.ToArray()) m.Despawn();
                 window.Close();
             };
 
             window.Closed += (s, e) =>
             {
-                _aircraftManager?.Despawn();
+                foreach (var m in _fleet.ToArray()) m.Despawn();
                 _simConnect?.Stop();
             };
 
@@ -1324,7 +1476,11 @@ public class ProgramH4
                 if (_aircraftManager == null) return;
                 // Keep the aircraft profile live (~2 Hz), not only on
                 // selection clicks.
-                if (++profileTick % 15 == 0) RefreshProfile();
+                if (++profileTick % 15 == 0)
+                {
+                    RefreshProfile();
+                    UpdateStandReservations();
+                }
 
                 // Runway occupancy: another fleet aircraft near the
                 // selected runway threshold/centreline blocks landing.
@@ -1879,10 +2035,28 @@ public class ProgramH4
             string.Join(", ", ranked.Take(5).Select(StandAllocator.Describe)));
         if (starts.Count == 0)
         {
+            // Compatible stands exist but all are taken: wait for
+            // one to free instead of spawning on cargo/GA or on
+            // top of another aircraft. The any-parking fallback
+            // stays only for scenery whose stand types classify
+            // as unknown, where no stand is ever "compatible".
+            var compatibleIgnoringOccupied = _parkings == null
+                ? 0
+                : StandAllocator.RankedStands(_parkings, aircraft).Count;
+            if (compatibleIgnoringOccupied > 0)
+            {
+                Log.Warning(
+                    "All {Count} compatible stands occupied; " +
+                    "not spawning {Type} on an incompatible stand",
+                    compatibleIgnoringOccupied, aircraft.Type.IcaoType);
+                return null;
+            }
             Log.Warning("No compatible stand for {Type}; falling back to " +
-                        "any parking node", aircraft.Type.IcaoType);
+                        "any free parking node", aircraft.Type.IcaoType);
             starts = graph.Nodes
-                .Where(n => n.NodeType == "P" || n.ParkingId.HasValue)
+                .Where(n => (n.NodeType == "P" || n.ParkingId.HasValue) &&
+                    !(n.ParkingId.HasValue &&
+                      _occupiedParkingIds.Contains(n.ParkingId.Value)))
                 .OrderBy(_ => random.Next())
                 .ToList();
         }

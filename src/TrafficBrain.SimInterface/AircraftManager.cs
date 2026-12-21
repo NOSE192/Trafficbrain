@@ -38,6 +38,10 @@ public class AircraftManager
     public bool RunwayOccupied { get; set; }
     public bool FullPattern { get; set; }
     public string OriginStand { get; set; } = "-";
+    /// Arrival stand reserved for this aircraft, -1 when none.
+    /// The UI owns stand bookkeeping and reads this to know who
+    /// holds the stand and when it can be freed.
+    public int ArrivalParkingId => _arrivalParkingId;
     public string RouteFrom { get; set; } = "LEBL";
     public string RouteTo { get; set; } = "LEBL";
     public DateTime? DepartureTime { get; set; }
@@ -2468,6 +2472,10 @@ public class AircraftManager
         {
             _aircraftObjectId = null;
             _state = AircraftState.NotSpawned;
+            // So a despawned arrival is not counted as still
+            // coming by the spawn-stagger check.
+            _currentAlt = 0;
+            _currentSpeedKts = 0;
             // A fresh object starts with lights off and no pattern:
             // forget the sent light mask or the automatic sequence
             // would skip re-sending it, and clear FullPattern or the
