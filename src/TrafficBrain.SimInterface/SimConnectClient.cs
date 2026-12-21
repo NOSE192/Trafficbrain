@@ -669,7 +669,7 @@ public class SimConnectClient : IDisposable
                 case SIMCONNECT_FACILITY_DATA_TYPE.ARRIVAL:
                     var proc = (FacilityProcedureData)data.Data[0];
                     _currentProcedure = new FacilityProcedure(
-                        data.Type == SIMCONNECT_FACILITY_DATA_TYPE.DEPARTURE,
+                        (SIMCONNECT_FACILITY_DATA_TYPE)data.Type == SIMCONNECT_FACILITY_DATA_TYPE.DEPARTURE,
                         proc.Name?.Trim() ?? "", 0, new());
                     _facilityProcedures.Add(_currentProcedure);
                     _logger.LogInformation(
