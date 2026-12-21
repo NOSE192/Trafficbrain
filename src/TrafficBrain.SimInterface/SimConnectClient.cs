@@ -127,6 +127,20 @@ public class SimConnectClient : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
+    private struct FacilityApproachData
+    {
+        public int Type;
+        public int Suffix;
+        public int RunwayNumber;
+        public int RunwayDesignator;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 8)]
+        public string FafIcao;
+        public double FafAltitude;
+        public int FinalLegs;
+        public int MissedLegs;
+    }
+
     private struct FacilityProcedureData
     {
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 8)]
@@ -542,6 +556,16 @@ public class SimConnectClient : IDisposable
                      "OPEN APPROACH_LEG", "FIX_ICAO", "FIX_LATITUDE",
                      "FIX_LONGITUDE", "CLOSE APPROACH_LEG",
                      "CLOSE ARRIVAL",
+                     "OPEN APPROACH", "TYPE", "SUFFIX", "RUNWAY_NUMBER",
+                     "RUNWAY_DESIGNATOR", "FAF_ICAO", "FAF_ALTITUDE",
+                     "N_FINAL_APPROACH_LEGS", "N_MISSED_APPROACH_LEGS",
+                     "OPEN FINAL_APPROACH_LEG", "FIX_ICAO",
+                     "FIX_LATITUDE", "FIX_LONGITUDE",
+                     "CLOSE FINAL_APPROACH_LEG",
+                     "OPEN MISSED_APPROACH_LEG", "FIX_ICAO",
+                     "FIX_LATITUDE", "FIX_LONGITUDE",
+                     "CLOSE MISSED_APPROACH_LEG",
+                     "CLOSE APPROACH",
                      "CLOSE AIRPORT"
                  })
             _simConnect.AddToFacilityDefinition(
@@ -568,6 +592,12 @@ public class SimConnectClient : IDisposable
             SIMCONNECT_FACILITY_DATA_TYPE.RUNWAY_TRANSITION);
         _simConnect.RegisterFacilityDataDefineStruct<FacilityEnrouteTransitionData>(
             SIMCONNECT_FACILITY_DATA_TYPE.ENROUTE_TRANSITION);
+        _simConnect.RegisterFacilityDataDefineStruct<FacilityApproachData>(
+            SIMCONNECT_FACILITY_DATA_TYPE.APPROACH);
+        _simConnect.RegisterFacilityDataDefineStruct<FacilityLegData>(
+            SIMCONNECT_FACILITY_DATA_TYPE.FINAL_APPROACH_LEG);
+        _simConnect.RegisterFacilityDataDefineStruct<FacilityLegData>(
+            SIMCONNECT_FACILITY_DATA_TYPE.MISSED_APPROACH_LEG);
 
         _logger.LogInformation("Data definitions registered + user position and visual-frame tick requested");
     }
@@ -705,6 +735,22 @@ public class SimConnectClient : IDisposable
                     _logger.LogInformation(
                         "🧭 Enroute transition {Name}: {Legs} legs",
                         et.Name, et.ApproachLegs);
+                    break;
+                case SIMCONNECT_FACILITY_DATA_TYPE.APPROACH:
+                    var app = (FacilityApproachData)data.Data[0];
+                    _logger.LogInformation(
+                        "🧭 Approach type {Type} RWY {Rwy} FAF {Faf} " +
+                        "final {Final} missed {Missed}",
+                        app.Type, app.RunwayNumber, app.FafIcao,
+                        app.FinalLegs, app.MissedLegs);
+                    break;
+                case SIMCONNECT_FACILITY_DATA_TYPE.FINAL_APPROACH_LEG:
+                case SIMCONNECT_FACILITY_DATA_TYPE.MISSED_APPROACH_LEG:
+                    var aleg = (FacilityLegData)data.Data[0];
+                    _logger.LogInformation(
+                        "🧭 {Kind} leg {Fix} ({Lat:F4}, {Lon:F4})",
+                        data.Type, aleg.FixIcao,
+                        aleg.FixLatitude, aleg.FixLongitude);
                     break;
                 case SIMCONNECT_FACILITY_DATA_TYPE.TAXI_NAME:
                     var taxiName = (FacilityTaxiNameData)data.Data[0];
