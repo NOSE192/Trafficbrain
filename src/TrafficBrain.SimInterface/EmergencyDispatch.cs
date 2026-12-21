@@ -22,6 +22,27 @@ public sealed record EmergencyPlan(
 
 public static class EmergencyDispatch
 {
+    /// Water aim points: both engines, offset from aircraft centre
+    /// by wingspan fraction, for fire suppression (not salute).
+    public static (double Lat, double Lon)[] EngineAimPoints(
+        double lat, double lon, double headingDeg, double wingspanM)
+    {
+        var offset = wingspanM * 0.28;
+        var points = new (double, double)[2];
+        for (var i = 0; i < 2; i++)
+        {
+            var side = i == 0 ? -offset : offset;
+            var h = (headingDeg + 90) * Math.PI / 180.0;
+            var east = side * Math.Sin(h);
+            var north = side * Math.Cos(h);
+            points[i] = (
+                lat + north / 111320.0,
+                lon + east / (111320.0 *
+                    Math.Cos(lat * Math.PI / 180.0)));
+        }
+        return points;
+    }
+
     public static EmergencyPlan Plan(
         EmergencyKind kind, double wingspanMeters)
     {
