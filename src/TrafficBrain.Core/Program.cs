@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 93;
+    private const int TestNumber = 94;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -1184,7 +1184,7 @@ public class ProgramH4
                     flightPlan.EstimatedEnrouteTime +
                     TimeSpan.FromMinutes(15);
                 m.SetTaxiPath(path);
-                m.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading);
+                m.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading, rwy.Length);
                 DrawRoute(path);
                 DrawFlightPlan(flightPlan);
                 CentreMapOn(path[0].Latitude, path[0].Longitude, pixelsPerMeter: 0.08);
@@ -1290,7 +1290,7 @@ public class ProgramH4
                     rwy.Name, spawnLat, spawnLon, rwy.Heading);
 
                 var m = NewFleetManager();
-                m.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading);
+                m.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading, rwy.Length);
                 CentreMapOn(spawnLat, spawnLon, pixelsPerMeter: 0.08);
                 m.SpawnAtParking(spawnLat, spawnLon, rwy.Heading);
 
@@ -1335,7 +1335,7 @@ public class ProgramH4
                     rwy.Name, spawnLat, spawnLon, spawnAltFt, rwy.Heading);
 
                 var m = NewFleetManager();
-                m.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading);
+                m.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading, rwy.Length);
                 CentreMapOn(spawnLat, spawnLon, pixelsPerMeter: 0.03);
                 m.Spawn(spawnLat, spawnLon, rwy.Heading,
                         spawnAltFt, onGround: false, speedKts: 140);
@@ -1380,7 +1380,7 @@ public class ProgramH4
                     (lat, lon, heading, remaining, parkingId) =>
                         ReplanArrivalRoute(lat, lon, heading,
                             remaining, parkingId, aircraft);
-                m.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading);
+                m.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading, rwy.Length);
                 CentreMapOn(spawnLat, spawnLon, pixelsPerMeter: 0.03);
                 m.Spawn(spawnLat, spawnLon, rwy.Heading,
                         spawnAltFt, onGround: false, speedKts: 160);

@@ -240,6 +240,7 @@ public class AircraftManager
     private bool _takenOver;
     private DateTime _spawnedAtUtc = DateTime.MinValue;
     private double _runwayHeading = 0;
+    private double _runwayLengthM = 3000;
     
     // Aircraft state
     private uint? _aircraftObjectId;
@@ -888,7 +889,7 @@ public class AircraftManager
         }
     }
 
-    public void SetRunwayAxis(double thresholdLat, double thresholdLon, double heading)
+    public void SetRunwayAxis(double thresholdLat, double thresholdLon, double heading, double lengthM = 3000)
     {
         lock (_sync)
         {
@@ -1798,10 +1799,28 @@ public class AircraftManager
             SetSpoilers(2);
             if (!_reverseOn) ToggleReverseThrust();
             _exitRouteRequested = false;
+            var tdDist = AlongTrackFromThreshold();
             _logger.LogInformation(
                 "🛬 Touchdown {Dist:F0} m past threshold at {Speed:F0} kt, " +
-                "bank {Bank:F1}°", AlongTrackFromThreshold(),
+                "bank {Bank:F1}°", tdDist,
                 _currentSpeedKts, _currentBank + _windBankDeg);
+            // Long touchdown / cannot stop in remaining runway:
+            // go around from the runway instead of overrunning.
+            var remainingM = _runwayLengthM - tdDist;
+            var speedMs = _currentSpeedKts * 0.514444;
+            var stoppingM = speedMs * speedMs / (2 * 1.8);
+            if (tdDist > 900 || stoppingM > remainingM * 0.9)
+            {
+                _state = AircraftState.GoAround;
+                _stateEntryTime = DateTime.UtcNow;
+                SetSpoilers(0);
+                if (_reverseOn) ToggleReverseThrust();
+                SetFlaps(3);
+                _logger.LogWarning(
+                    "🛫 GO AROUND from runway: touchdown {Dist:F0} m, " +
+                    "remaining {Rem:F0} m, stopping needs {Stop:F0} m",
+                    tdDist, remainingM, stoppingM);
+            }
         }
     }
 
