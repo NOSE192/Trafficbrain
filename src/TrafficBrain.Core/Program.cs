@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 119;
+    private const int TestNumber = 120;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -384,6 +384,20 @@ public class ProgramH4
                 phaseRow.Children.Add(emergButton);
             }
 
+            var icaoBox = new TextBox
+            {
+                Text = _airportIdent, Width = 70,
+                Margin = new Thickness(4)
+            };
+            var icaoButton = MakeButton("✈ Cargar aeropuerto");
+            icaoButton.Click += (s, e) =>
+            {
+                _airportIdent = icaoBox.Text.Trim().ToUpperInvariant();
+                Log.Information("✈ Manual airport {Ident}", _airportIdent);
+                _simConnect?.RequestAirportFacilityData(_airportIdent);
+            };
+            phaseRow.Children.Add(icaoBox);
+            phaseRow.Children.Add(icaoButton);
             var waterButton = MakeButton("💦 AGUA");
             waterButton.Click += (s, e) =>
             {
