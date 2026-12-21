@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 85;
+    private const int TestNumber = 86;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -159,7 +159,7 @@ public class ProgramH4
             // installed scenery. Until it arrives there is no
             // graph and GATE-to-GATE waits.
             _airportIdent =
-                configuration["AirportData:TestAirport"] ?? "LEBL";
+                configuration["AirportData:TestAirport"] ?? "LOWI";
             Log.Information(
                 "Airport {Ident}: waiting for MSFS Facility Data layout",
                 _airportIdent);
