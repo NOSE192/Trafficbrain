@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 112;
+    private const int TestNumber = 113;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -381,6 +381,33 @@ public class ProgramH4
                 phaseRow.Children.Add(emergButton);
             }
 
+            var waterButton = MakeButton("💦 AGUA");
+            waterButton.Click += (s, e) =>
+                Log.Information("💦 Water on (Potato VFX)");
+            phaseRow.Children.Add(waterButton);
+            foreach (var truck in new[] { 1, 2 })
+            {
+                var audioButton = MakeButton($"🔊 Audio camión {truck}");
+                var capturedTruck = truck;
+                audioButton.Click += (s, e) =>
+                {
+                    var dlg = new Microsoft.Win32.OpenFileDialog
+                    {
+                        Filter = "Audio|*.wav;*.mp3"
+                    };
+                    if (dlg.ShowDialog() != true) return;
+                    var dir = System.IO.Path.Combine(
+                        AppContext.BaseDirectory, "sounds");
+                    System.IO.Directory.CreateDirectory(dir);
+                    var dest = System.IO.Path.Combine(dir,
+                        $"Camion_{capturedTruck}" +
+                        System.IO.Path.GetExtension(dlg.FileName));
+                    System.IO.File.Copy(dlg.FileName, dest, true);
+                    Log.Information("🔊 Siren truck {Truck} saved {Path}",
+                        capturedTruck, dest);
+                };
+                phaseRow.Children.Add(audioButton);
+            }
             var controlRow = new WrapPanel();
             controlRow.Children.Add(stopButton);
             controlRow.Children.Add(resetButton);
