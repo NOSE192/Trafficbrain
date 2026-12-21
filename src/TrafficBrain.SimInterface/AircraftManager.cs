@@ -1237,9 +1237,38 @@ public class AircraftManager
             return;  // Will transition next frame
         var waypoint = _taxiPath[_currentWaypointIndex];
 
-        // Move toward waypoint, slowing for turns
-        var bearing = Bearing(_currentLat, _currentLon, waypoint.Latitude, waypoint.Longitude);
-        MoveToward(waypoint.Latitude, waypoint.Longitude, bearing, TaxiSpeedForTurn(bearing), dt, onGround: true);
+        // Turn anticipation: look at the NEXT segment; if it
+        // turns hard, slow down BEFORE the corner and start
+        // steering into it early so the aircraft stays on the
+        // taxiway instead of overshooting the turn.
+        var targetLat = waypoint.Latitude;
+        var targetLon = waypoint.Longitude;
+        var speedCap = double.MaxValue;
+        if (_currentWaypointIndex + 1 < _taxiPath.Count)
+        {
+            var next = _taxiPath[_currentWaypointIndex + 1];
+            var inBrg = Bearing(_currentLat, _currentLon,
+                waypoint.Latitude, waypoint.Longitude);
+            var outBrg = Bearing(waypoint.Latitude, waypoint.Longitude,
+                next.Latitude, next.Longitude);
+            var turn = Math.Abs(WrapAngle(outBrg - inBrg));
+            var distToCorner = Distance(_currentLat, _currentLon,
+                waypoint.Latitude, waypoint.Longitude);
+            if (turn > 35 && distToCorner < 70)
+            {
+                speedCap = Profile.Type.TaxiTurnSpeedKts;
+                // Aim partway into the next segment: the nose
+                // leads the turn like a real taxiing aircraft.
+                var lead = Math.Clamp((70 - distToCorner) / 70, 0, 0.6);
+                targetLat = waypoint.Latitude +
+                    (next.Latitude - waypoint.Latitude) * lead * 0.3;
+                targetLon = waypoint.Longitude +
+                    (next.Longitude - waypoint.Longitude) * lead * 0.3;
+            }
+        }
+        var bearing = Bearing(_currentLat, _currentLon, targetLat, targetLon);
+        MoveToward(targetLat, targetLon, bearing,
+            Math.Min(TaxiSpeedForTurn(bearing), speedCap), dt, onGround: true);
     }
 
     private void UpdateLineUp(double dt)
