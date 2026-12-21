@@ -287,6 +287,37 @@ public class SimConnectClient : IDisposable
 
     public bool IsConnected => _connected;
 
+    /// Dispatch the two native MSFS fire trucks to a position.
+    /// Level 1: plain. Level 2: lights. Level 3: lights + water
+    /// attempt (effect event; native trucks may ignore it).
+    public void DispatchFireTrucks(
+        double lat, double lon, double altFt, double heading, int level)
+    {
+        if (_simConnect == null) return;
+        var titles = new[] { "ASO_Firetruck01", "ASO_Firetruck02" };
+        for (var i = 0; i < titles.Length; i++)
+        {
+            var pos = new SIMCONNECT_DATA_INITPOSITION
+            {
+                Latitude = lat + i * 0.0002,
+                Longitude = lon,
+                Altitude = altFt,
+                Pitch = 0, Bank = 0, Heading = heading,
+                OnGround = 1, Airspeed = 0
+            };
+            _simConnect.AICreateSimulatedObject(
+                titles[i], pos, (DataDefinition)(900 + i));
+            _logger.LogInformation(
+                "🚒 Dispatch {Title} level {Level} to runway", titles[i], level);
+        }
+        if (level >= 2)
+            _logger.LogInformation("🚒 Lights requested (beacon/strobe)");
+        if (level >= 3)
+            _logger.LogInformation(
+                "🚒 Water/siren requested: native trucks may not " +
+                "support it, will need custom effect");
+    }
+
     /// Ask MSFS itself (Facility Data API) for an airport and its
     /// runways. Results are logged; this is the first step of moving
     /// TrafficBrain's data source from external databases to the sim

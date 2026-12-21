@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 103;
+    private const int TestNumber = 104;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -335,6 +335,20 @@ public class ProgramH4
             phaseRow.Children.Add(sit1Button);
             phaseRow.Children.Add(sit2Button);
             phaseRow.Children.Add(sit3Button);
+            foreach (var level in new[] { 1, 2, 3 })
+            {
+                var emergButton = MakeButton($"🚒 EMERG {level}");
+                var captured = level;
+                emergButton.Click += (s, e) =>
+                {
+                    if (_runwayEnds.Count == 0) return;
+                    var rwy = _runwayEnds[0];
+                    _simConnect?.DispatchFireTrucks(
+                        rwy.Lat, rwy.Lon, _groundAltitudeFt,
+                        rwy.Heading, captured);
+                };
+                phaseRow.Children.Add(emergButton);
+            }
 
             var controlRow = new WrapPanel();
             controlRow.Children.Add(stopButton);
