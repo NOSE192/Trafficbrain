@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 102;
+    private const int TestNumber = 103;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -985,7 +985,7 @@ public class ProgramH4
                 if (idx >= _runwayEnds.Count) return;
                 var rwy = _runwayEnds[idx];
                 var (lat, lon) = OffsetMeters(rwy.Lat, rwy.Lon, rwy.Heading, 60);
-                _aircraftManager?.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading);
+                _aircraftManager?.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading, rwy.Length);
                 SpawnStatic(lat, lon, rwy.Heading, $"runway {rwy.Name} start");
             };
 

@@ -149,6 +149,7 @@ public class AircraftManager
     }
     private int _lastLightMask = -1;
     private bool _rolloutSystemsSent;
+    private double _rolloutDecelKtS = 3.5; // autobrake LOW; raised on short runways
     private double _groundAltitudeFt = 14.0;
     private double _currentSpeedKts = 0;
     private double _verticalSpeedFpm = 0;
@@ -895,6 +896,7 @@ public class AircraftManager
         {
             _runwayThreshold = (thresholdLat, thresholdLon);
             _runwayHeading = NormalizeHeading(heading);
+            _runwayLengthM = lengthM > 0 ? lengthM : 3000;
             _departureEnd = (thresholdLat, thresholdLon);
         }
         _logger.LogInformation("Runway axis set: threshold ({Lat:F6}, {Lon:F6}), hdg {Hdg:F1}",
@@ -978,7 +980,8 @@ public class AircraftManager
         {
             if (t.State is AircraftState.TakingOff or
                 AircraftState.Takeoff or AircraftState.Rollout or
-                AircraftState.RunwayExit or AircraftState.Landing)
+                AircraftState.RunwayExit or AircraftState.Landing or
+                AircraftState.LineUp)
                 return true;
             if (t.State is AircraftState.FinalApproach or
                 AircraftState.Final or AircraftState.Base)
@@ -1535,6 +1538,9 @@ public class AircraftManager
                 CurrentFlightPlan.ArrivalRunway.ThresholdLongitude);
             _runwayHeading = NormalizeHeading(
                 CurrentFlightPlan.ArrivalRunway.HeadingDeg);
+            if (CurrentFlightPlan.ArrivalRunway.LengthMeters > 0)
+                _runwayLengthM =
+                    CurrentFlightPlan.ArrivalRunway.LengthMeters;
         }
         CalculatePatternWaypoints();
         _missedApproachRejoin = false;
@@ -1822,11 +1828,6 @@ public class AircraftManager
         {
             _currentAlt = GroundPlaneAltitudeFt;
             _verticalSpeedFpm = 0;
-            _state = AircraftState.Rollout;
-            _stateEntryTime = DateTime.UtcNow;
-            _rolloutSystemsSent = false;
-            SetSpoilers(2);
-            if (!_reverseOn) ToggleReverseThrust();
             _exitRouteRequested = false;
             var tdDist = AlongTrackFromThreshold();
             _logger.LogInformation(
@@ -1835,20 +1836,36 @@ public class AircraftManager
                 _currentSpeedKts, _currentBank + _windBankDeg);
             // Long touchdown / cannot stop in remaining runway:
             // go around from the runway instead of overrunning.
+            // Decided before spoilers/reverse deploy. Stopping
+            // capability is autobrake MEDIUM (~3.0 m/s2); on a
+            // short runway the rollout brakes that hard too.
             var remainingM = _runwayLengthM - tdDist;
             var speedMs = _currentSpeedKts * 0.514444;
-            var stoppingM = speedMs * speedMs / (2 * 1.8);
+            var stoppingM = speedMs * speedMs / (2 * 3.0);
             if (tdDist > 900 || stoppingM > remainingM * 0.9)
             {
                 _state = AircraftState.GoAround;
                 _stateEntryTime = DateTime.UtcNow;
-                SetSpoilers(0);
-                if (_reverseOn) ToggleReverseThrust();
+                _goAroundGearUpSent = false;
+                _goAroundFlapsUpSent = false;
                 SetFlaps(3);
                 _logger.LogWarning(
                     "🛫 GO AROUND from runway: touchdown {Dist:F0} m, " +
                     "remaining {Rem:F0} m, stopping needs {Stop:F0} m",
                     tdDist, remainingM, stoppingM);
+            }
+            else
+            {
+                _state = AircraftState.Rollout;
+                _stateEntryTime = DateTime.UtcNow;
+                _rolloutSystemsSent = false;
+                var neededMs2 = remainingM > 0
+                    ? speedMs * speedMs / (2 * remainingM * 0.9)
+                    : 3.0;
+                _rolloutDecelKtS = Math.Clamp(
+                    Math.Max(1.8, neededMs2) / 0.514444, 3.5, 6.0);
+                SetSpoilers(2);
+                if (!_reverseOn) ToggleReverseThrust();
             }
         }
     }
@@ -2021,7 +2038,7 @@ public class AircraftManager
             return;
         }
         
-        _currentSpeedKts = Approach(_currentSpeedKts, TAXI_SPEED_KTS, 3.5 * dt);
+        _currentSpeedKts = Approach(_currentSpeedKts, TAXI_SPEED_KTS, _rolloutDecelKtS * dt);
         _currentAlt = GroundPlaneAltitudeFt;
         _verticalSpeedFpm = 0;
         // Aerodynamic braking: hold the nose up after mains touchdown,
