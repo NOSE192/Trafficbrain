@@ -272,6 +272,8 @@ public class AircraftManager
     
     // Taxi path
     private List<TaxiNode>? _taxiPath;
+    private List<TaxiNode>? _lineUpPath;
+    private int _lineUpIndex;
     private int _currentWaypointIndex = 0;
     
     // Spawn parameters
@@ -880,6 +882,43 @@ public class AircraftManager
         _logger.LogInformation("Taxi path set: {Count} waypoints", path.Count);
     }
     
+    public void SetLineUpPath(List<TaxiNode>? path)
+    {
+        lock (_sync)
+        {
+            _lineUpPath = path is { Count: >= 2 } ? path : null;
+            _lineUpIndex = 1;
+        }
+    }
+
+    private void FollowLineUpPath(double dt)
+    {
+        var path = _lineUpPath!;
+        while (_lineUpIndex < path.Count &&
+               Distance(_currentLat, _currentLon,
+                        path[_lineUpIndex].Latitude,
+                        path[_lineUpIndex].Longitude) < 8.0)
+            _lineUpIndex++;
+        if (_lineUpIndex >= path.Count) return;
+        var wp = path[_lineUpIndex];
+        var bearing = Bearing(_currentLat, _currentLon,
+            wp.Latitude, wp.Longitude);
+        var err = WrapAngle(bearing - _currentHeading);
+        var dist = Distance(_currentLat, _currentLon,
+            wp.Latitude, wp.Longitude);
+        if (Math.Abs(err) > 60)
+        {
+            _currentSpeedKts = Approach(_currentSpeedKts, 0, 5.0 * dt);
+            _currentHeading = NormalizeHeading(_currentHeading +
+                Math.Clamp(err, -8 * dt, 8 * dt));
+            return;
+        }
+        var speed = dist < 40 ? 5.0
+            : Math.Min(Profile.Type.TaxiSpeedKts, 10.0);
+        MoveToward(wp.Latitude, wp.Longitude, bearing, speed, dt,
+            onGround: true);
+    }
+
     public void SetRunwayEnd(double lat, double lon)
     {
         _departureEnd = (lat, lon);
@@ -1284,6 +1323,22 @@ public class AircraftManager
     private void UpdateLineUp(double dt)
     {
         if (!_runwayThreshold.HasValue) { StartTakeoff(); return; }
+        if (_lineUpPath != null)
+        {
+            if (_lineUpIndex < _lineUpPath.Count)
+            { FollowLineUpPath(dt); return; }
+            _currentSpeedKts = Approach(_currentSpeedKts, 0, 5.0 * dt);
+            _currentHeading = NormalizeHeading(_currentHeading +
+                Math.Clamp(WrapAngle(_runwayHeading - _currentHeading),
+                    -8 * dt, 8 * dt));
+            if (Math.Abs(WrapAngle(_runwayHeading - _currentHeading)) < 2)
+            {
+                if (RunwayBusy()) return;
+                _lineUpPath = null;
+                StartTakeoff();
+            }
+            return;
+        }
         var (tLat, tLon) = _runwayThreshold.Value;
         var hdgRad = _runwayHeading * Math.PI / 180.0;
         var targetLat = tLat + 60 / 111320.0 * Math.Cos(hdgRad);
