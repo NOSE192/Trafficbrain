@@ -218,6 +218,7 @@ public class AircraftManager
     private double? _lastSimulationTimeSeconds;
     private bool _spawnOnGround = true;
     private (double Lat, double Lon, double Heading, double AltFt, bool OnGround, int SpeedKts)? _lastSpawn;
+    private bool _spawnPending;
     private (double Lat, double Lon)? _runwayThreshold;
     private bool _liftoffSent;
     private bool _pendingLiftoffInit;
@@ -656,6 +657,7 @@ public class AircraftManager
 
             title = AIRCRAFT_TITLES[Math.Min(_spawnAttemptIndex, AIRCRAFT_TITLES.Length - 1)];
             _lastSpawn = (lat, lon, heading, altitudeFt, onGround, speedKts);
+            _spawnPending = !UseLiveTrafficBridge;
             _spawnOnGround = onGround;
             _currentLat = lat;
             _currentLon = lon;
@@ -732,6 +734,7 @@ public class AircraftManager
         {
             lock (_sync)
             {
+                _spawnPending = false;
                 _aircraftObjectId = objectId;
                 _state = _spawnOnGround ? AircraftState.Parked : AircraftState.Airborne;
                 _stateEntryTime = DateTime.UtcNow;
@@ -763,9 +766,13 @@ public class AircraftManager
         (double Lat, double Lon, double Heading, double AltFt, bool OnGround, int SpeedKts)? retry;
         lock (_sync)
         {
-            if (_aircraftObjectId.HasValue) return;
+            // CREATE_OBJECT_FAILED is not attributed to a request:
+            // a failed fire truck must not retry an aircraft spawn
+            // (or burn a title) when no aircraft spawn is pending.
+            if (!_spawnPending || _aircraftObjectId.HasValue) return;
             if (_spawnAttemptIndex + 1 >= AIRCRAFT_TITLES.Length)
             {
+                _spawnPending = false;
                 _logger.LogError("Spawn failed with all {Count} titles", AIRCRAFT_TITLES.Length);
                 return;
             }
@@ -2555,6 +2562,8 @@ public class AircraftManager
         lock (_sync)
         {
             _aircraftObjectId = null;
+            _spawnPending = false;
+            _lastSpawn = null;
             _state = AircraftState.NotSpawned;
             // So a despawned arrival is not counted as still
             // coming by the spawn-stagger check.

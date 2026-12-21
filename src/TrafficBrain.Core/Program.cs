@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 106;
+    private const int TestNumber = 107;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -353,6 +353,8 @@ public class ProgramH4
                     DrawFireTruckMarkers(rwy.Lat, rwy.Lon);
                     if (captured >= 3)
                         PlaySirenAt(rwy.Lat, rwy.Lon);
+                    else
+                        StopSiren();
                 };
                 phaseRow.Children.Add(emergButton);
             }
@@ -2880,8 +2882,9 @@ public class ProgramH4
                 Width = size, Height = size,
                 Fill = Brushes.Red, Stroke = Brushes.White,
                 StrokeThickness = 1.5 / _pixelsPerMeter,
-                ToolTip = i == 0 ? "🚒 ASO_Firetruck01"
-                                 : "🚒 ASO_Firetruck02"
+                ToolTip = i == 0 ? "🚒 ASO_Firetruck02"
+                                 : "🚒 Truck Fire Airport Medium",
+                Tag = (x, y)
             };
             Canvas.SetLeft(marker, x - size / 2);
             Canvas.SetTop(marker, y - size / 2);
@@ -2892,6 +2895,10 @@ public class ProgramH4
 
     // Positional siren: volume falls with distance from the
     // user aircraft to the trucks; generated tone, no assets.
+    // SoundPlayer has no volume knob, so the distance volume is
+    // baked into the samples; it loops until EMERG 1/2 stops it.
+    private static System.Media.SoundPlayer? _sirenPlayer;
+
     private static void PlaySirenAt(double lat, double lon)
     {
         try
@@ -2900,12 +2907,10 @@ public class ProgramH4
                 : PreparedTaxiGraph.DistanceMeters(
                     _userLat, _userLon, lat, lon);
             var volume = Math.Clamp(1.0 - dist / 1500.0, 0.05, 1.0);
-            var path = System.IO.Path.Combine(
-                System.IO.Path.GetTempPath(), "trafficbrain-siren.wav");
-            if (!System.IO.File.Exists(path))
-                WriteSirenWav(path);
-            var player = new System.Media.SoundPlayer(path);
-            player.Play();
+            StopSiren();
+            _sirenPlayer = new System.Media.SoundPlayer(
+                new System.IO.MemoryStream(BuildSirenWav(volume)));
+            _sirenPlayer.PlayLooping();
             Log.Information(
                 "🚨 Siren at trucks, {Dist:F0} m from user, vol {Vol:P0}",
                 dist, volume);
@@ -2916,11 +2921,18 @@ public class ProgramH4
         }
     }
 
-    private static void WriteSirenWav(string path)
+    private static void StopSiren()
+    {
+        _sirenPlayer?.Stop();
+        _sirenPlayer?.Dispose();
+        _sirenPlayer = null;
+    }
+
+    private static byte[] BuildSirenWav(double volume)
     {
         const int rate = 22050, seconds = 4;
-        using var fs = System.IO.File.Create(path);
-        using var bw = new System.IO.BinaryWriter(fs);
+        using var ms = new System.IO.MemoryStream();
+        using var bw = new System.IO.BinaryWriter(ms);
         var samples = rate * seconds;
         bw.Write(System.Text.Encoding.ASCII.GetBytes("RIFF"));
         bw.Write(36 + samples * 2);
@@ -2930,13 +2942,19 @@ public class ProgramH4
         bw.Write((short)2); bw.Write((short)16);
         bw.Write(System.Text.Encoding.ASCII.GetBytes("data"));
         bw.Write(samples * 2);
+        var phase = 0.0;
         for (var i = 0; i < samples; i++)
         {
             var t = i / (double)rate;
             var freq = 700 + 400 * Math.Sin(2 * Math.PI * 0.5 * t);
-            var v = (short)(Math.Sin(2 * Math.PI * freq * t) * 12000);
+            // Integrate phase: sin(2*pi*freq*t) with a moving freq
+            // clicks and warps; the integral loops seamlessly.
+            phase += 2 * Math.PI * freq / rate;
+            var v = (short)(Math.Sin(phase) * 12000 * volume);
             bw.Write(v);
         }
+        bw.Flush();
+        return ms.ToArray();
     }
 
     private static void DrawRoute(List<TaxiNode> path)
@@ -3052,6 +3070,16 @@ public class ProgramH4
             _lineupLine.StrokeThickness = 2.5 / _pixelsPerMeter;
         if (_flightPlanLine != null)
             _flightPlanLine.StrokeThickness = 2.0 / _pixelsPerMeter;
+        foreach (var marker in _fireTruckMarkers)
+        {
+            if (marker.Tag is not (double x, double y)) continue;
+            var size = 14.0 / _pixelsPerMeter;
+            marker.Width = size;
+            marker.Height = size;
+            marker.StrokeThickness = 1.5 / _pixelsPerMeter;
+            Canvas.SetLeft(marker, x - size / 2);
+            Canvas.SetTop(marker, y - size / 2);
+        }
         UpdateMarkerSize();
     }
 

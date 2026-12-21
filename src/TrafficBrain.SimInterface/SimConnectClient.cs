@@ -287,35 +287,45 @@ public class SimConnectClient : IDisposable
 
     public bool IsConnected => _connected;
 
+    private readonly Dictionary<int, uint> _fireTruckObjectIds = new();
+
     /// Dispatch the two native MSFS fire trucks to a position.
     /// Level 1: plain. Level 2: lights. Level 3: lights + water
     /// attempt (effect event; native trucks may ignore it).
+    /// Re-dispatch removes the previous pair first, so pressing
+    /// EMERG again never stacks duplicate trucks. Runs on the
+    /// SimConnect pump thread via Enqueue, never the UI thread.
     public void DispatchFireTrucks(
         double lat, double lon, double altFt, double heading, int level)
     {
-        if (_simConnect == null) return;
-        var titles = new[] { "ASO_Firetruck02", "Truck Fire Airport Medium" };
-        for (var i = 0; i < titles.Length; i++)
+        Enqueue(sc =>
         {
-            var pos = new SIMCONNECT_DATA_INITPOSITION
+            foreach (var oldId in _fireTruckObjectIds.Values)
+                sc.AIRemoveObject(oldId, (DataRequest)1905);
+            _fireTruckObjectIds.Clear();
+            var titles = new[] { "ASO_Firetruck02", "Truck Fire Airport Medium" };
+            for (var i = 0; i < titles.Length; i++)
             {
-                Latitude = lat + i * 0.0002,
-                Longitude = lon,
-                Altitude = altFt,
-                Pitch = 0, Bank = 0, Heading = heading,
-                OnGround = 1, Airspeed = 0
-            };
-            _simConnect.AICreateSimulatedObject(
-                titles[i], pos, (DataDefinition)(1900 + i));
-            _logger.LogInformation(
-                "🚒 Dispatch {Title} level {Level} to runway", titles[i], level);
-        }
-        if (level >= 2)
-            _logger.LogInformation("🚒 Lights requested (beacon/strobe)");
-        if (level >= 3)
-            _logger.LogInformation(
-                "🚒 Water/siren requested: native trucks may not " +
-                "support it, will need custom effect");
+                var pos = new SIMCONNECT_DATA_INITPOSITION
+                {
+                    Latitude = lat + i * 0.0002,
+                    Longitude = lon,
+                    Altitude = altFt,
+                    Pitch = 0, Bank = 0, Heading = heading,
+                    OnGround = 1, Airspeed = 0
+                };
+                sc.AICreateSimulatedObject(
+                    titles[i], pos, (DataDefinition)(1900 + i));
+                _logger.LogInformation(
+                    "🚒 Dispatch {Title} level {Level} to runway", titles[i], level);
+            }
+            if (level >= 2)
+                _logger.LogInformation("🚒 Lights requested (beacon/strobe)");
+            if (level >= 3)
+                _logger.LogInformation(
+                    "🚒 Water/siren requested: native trucks may not " +
+                    "support it, will need custom effect");
+        });
     }
 
     /// Ask MSFS itself (Facility Data API) for an airport and its
@@ -662,6 +672,14 @@ public class SimConnectClient : IDisposable
     {
         _logger.LogDebug("Object assigned: ID={ObjectId}, RequestID={RequestId}",
             data.dwObjectID, data.dwRequestID);
+        // Fire trucks are not aircraft: keep their ids for removal
+        // on re-dispatch and never report them as aircraft spawns.
+        if (data.dwRequestID is 1900 or 1901)
+        {
+            _fireTruckObjectIds[(int)data.dwRequestID - 1900] =
+                data.dwObjectID;
+            return;
+        }
         AircraftSpawned?.Invoke(this, new AircraftSpawnedEventArgs
         {
             ObjectId = data.dwObjectID,
