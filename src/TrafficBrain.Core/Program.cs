@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 98;
+    private const int TestNumber = 99;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -2950,6 +2950,8 @@ public class ProgramH4
         }
         if (_routeLine != null)
             _routeLine.StrokeThickness = 2.5 / _pixelsPerMeter;
+        if (_lineupLine != null)
+            _lineupLine.StrokeThickness = 2.5 / _pixelsPerMeter;
         if (_flightPlanLine != null)
             _flightPlanLine.StrokeThickness = 2.0 / _pixelsPerMeter;
         UpdateMarkerSize();
