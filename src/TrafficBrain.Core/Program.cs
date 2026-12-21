@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 109;
+    private const int TestNumber = 110;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -2004,8 +2004,10 @@ public class ProgramH4
             }
             else
             {
-                Log.Warning("No runway entry path from {End}; line-up will drive direct",
-                            endNode.NodeId);
+                Log.Warning("No runway entry path from {End}: entryNode={Entry}, nodes={Count}, crossings={Cross}",
+                    endNode.NodeId, entryNode?.NodeId ?? "none",
+                    entryPath?.Count ?? 0,
+                    entryPath == null ? -1 : CountRunwayCrossings(entryPath));
             }
         }
         // The taxi route must end INSIDE the runway, on the
@@ -3038,6 +3040,8 @@ public class ProgramH4
 
     private static void ClearRoute()
     {
+        if (_lineupLine != null)
+            _lineupLine.Points = new PointCollection();
         _lastRoutePath = null;
         _lastFlightPlan = null;
         _lastArrivalPath = null;
