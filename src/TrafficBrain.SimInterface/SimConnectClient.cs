@@ -289,6 +289,41 @@ public class SimConnectClient : IDisposable
 
     private readonly Dictionary<int, uint> _fireTruckObjectIds = new();
 
+    // Fire trucks actually drive: state integrated on the pump
+    // thread in UpdateFireTrucks (VisualFrame), position written
+    // every frame like the aircraft, frozen so the sim AI does
+    // not fight us. Test 108 only spawned them 400 m behind the
+    // threshold and never used the target.
+    private sealed class FireTruckState
+    {
+        public uint ObjectId;
+        public double Lat, Lon, HeadingDeg;
+        public double TargetLat, TargetLon;
+        public double SpeedMps;
+        public bool Arrived;
+    }
+    private readonly List<FireTruckState> _fireTrucks = new();
+    private enum TruckEvent
+    {
+        FreezeLatLon = 1920, FreezeAlt = 1921, FreezeAtt = 1922
+    }
+    private enum TruckGroup { Highest = 1 }
+    private double _lastTruckSimTime = -1;
+    private bool _truckDefsRegistered;
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct TruckPositionData
+    {
+        public double Latitude;
+        public double Longitude;
+        public double Pitch;
+        public double Heading;
+    }
+
+    /// Current truck positions for minimap markers / siren.
+    public (double Lat, double Lon)[] FireTruckPositions =>
+        _fireTrucks.Select(t => (t.Lat, t.Lon)).ToArray();
+
     /// Dispatch the two native MSFS fire trucks to a position.
     /// Level 1: plain. Level 2: lights. Level 3: lights + water
     /// attempt (effect event; native trucks may ignore it).
@@ -304,6 +339,36 @@ public class SimConnectClient : IDisposable
             foreach (var oldId in _fireTruckObjectIds.Values)
                 sc.AIRemoveObject(oldId, (DataRequest)1905);
             _fireTruckObjectIds.Clear();
+            _fireTrucks.Clear();
+            _lastTruckSimTime = -1;
+            if (!_truckDefsRegistered)
+            {
+                _truckDefsRegistered = true;
+                sc.AddToDataDefinition((DataDefinition)1910,
+                    "PLANE LATITUDE", "degrees",
+                    SIMCONNECT_DATATYPE.FLOAT64, 0.0f,
+                    SimConnect.SIMCONNECT_UNUSED);
+                sc.AddToDataDefinition((DataDefinition)1910,
+                    "PLANE LONGITUDE", "degrees",
+                    SIMCONNECT_DATATYPE.FLOAT64, 0.0f,
+                    SimConnect.SIMCONNECT_UNUSED);
+                sc.AddToDataDefinition((DataDefinition)1910,
+                    "PLANE PITCH DEGREES", "degrees",
+                    SIMCONNECT_DATATYPE.FLOAT64, 0.0f,
+                    SimConnect.SIMCONNECT_UNUSED);
+                sc.AddToDataDefinition((DataDefinition)1910,
+                    "PLANE HEADING DEGREES TRUE", "degrees",
+                    SIMCONNECT_DATATYPE.FLOAT64, 0.0f,
+                    SimConnect.SIMCONNECT_UNUSED);
+                sc.RegisterDataDefineStruct<TruckPositionData>(
+                    (DataDefinition)1910);
+                sc.MapClientEventToSimEvent(TruckEvent.FreezeLatLon,
+                    "FREEZE_LATITUDE_LONGITUDE_SET");
+                sc.MapClientEventToSimEvent(TruckEvent.FreezeAlt,
+                    "FREEZE_ALTITUDE_SET");
+                sc.MapClientEventToSimEvent(TruckEvent.FreezeAtt,
+                    "FREEZE_ATTITUDE_SET");
+            }
             var titles = new[] { "ASO_Firetruck02", "Truck Fire Airport Medium" };
             for (var i = 0; i < titles.Length; i++)
             {
@@ -317,6 +382,21 @@ public class SimConnectClient : IDisposable
                 };
                 sc.AICreateSimulatedObject(
                     titles[i], pos, (DataDefinition)(1900 + i));
+                // Park beside the threshold, not on the centreline
+                // and not on top of each other: +/-30 m sideways.
+                var side = i == 0 ? -30.0 : 30.0;
+                var sideRad = (heading + 90) * Math.PI / 180.0;
+                var tLat = (targetLat == 0 ? lat : targetLat)
+                    + side * Math.Cos(sideRad) / 111320.0;
+                var tLon = (targetLon == 0 ? lon : targetLon)
+                    + side * Math.Sin(sideRad)
+                    / (111320.0 * Math.Cos(lat * Math.PI / 180.0));
+                _fireTrucks.Add(new FireTruckState
+                {
+                    Lat = pos.Latitude, Lon = pos.Longitude,
+                    HeadingDeg = heading,
+                    TargetLat = tLat, TargetLon = tLon
+                });
                 _logger.LogInformation(
                     "🚒 Dispatch {Title} level {Level} to runway", titles[i], level);
             }
@@ -327,6 +407,54 @@ public class SimConnectClient : IDisposable
                     "🚒 Water/siren requested: native trucks may not " +
                     "support it, will need custom effect");
         });
+    }
+
+    /// Drive the trucks to their target. Pump thread only
+    /// (called from the VisualFrame handler). ~12 m/s cruise,
+    /// gentle accel/braking, heading turns towards the target;
+    /// straight-line for now, taxi-graph routing is next.
+    public void UpdateFireTrucks(double simTime)
+    {
+        if (_fireTrucks.Count == 0 || _simConnect == null) return;
+        var dt = _lastTruckSimTime < 0
+            ? 0.016 : Math.Clamp(simTime - _lastTruckSimTime, 0, 0.1);
+        _lastTruckSimTime = simTime;
+        foreach (var t in _fireTrucks)
+        {
+            if (t.ObjectId == 0 || t.Arrived) continue;
+            var dLat = (t.TargetLat - t.Lat) * 111320.0;
+            var dLon = (t.TargetLon - t.Lon) * 111320.0
+                * Math.Cos(t.Lat * Math.PI / 180.0);
+            var dist = Math.Sqrt(dLat * dLat + dLon * dLon);
+            if (dist < 3)
+            {
+                t.Arrived = true;
+                t.SpeedMps = 0;
+                _logger.LogInformation(
+                    "🚒 Truck arrived at runway holding position");
+                continue;
+            }
+            var bearing = (Math.Atan2(dLon, dLat) * 180.0 / Math.PI
+                + 360) % 360;
+            var turn = ((bearing - t.HeadingDeg + 540) % 360) - 180;
+            t.HeadingDeg = (t.HeadingDeg
+                + Math.Clamp(turn, -25 * dt, 25 * dt) + 360) % 360;
+            // Brake so it can stop at the target (a = 1.2 m/s^2).
+            var want = Math.Min(12.0, Math.Sqrt(2 * 1.2 * dist));
+            t.SpeedMps += Math.Clamp(want - t.SpeedMps,
+                -1.2 * dt, 1.5 * dt);
+            var hRad = t.HeadingDeg * Math.PI / 180.0;
+            t.Lat += t.SpeedMps * dt * Math.Cos(hRad) / 111320.0;
+            t.Lon += t.SpeedMps * dt * Math.Sin(hRad)
+                / (111320.0 * Math.Cos(t.Lat * Math.PI / 180.0));
+            _simConnect.SetDataOnSimObject((DataDefinition)1910,
+                t.ObjectId, SIMCONNECT_DATA_SET_FLAG.DEFAULT,
+                new TruckPositionData
+                {
+                    Latitude = t.Lat, Longitude = t.Lon,
+                    Pitch = 0, Heading = t.HeadingDeg
+                });
+        }
     }
 
     /// Ask MSFS itself (Facility Data API) for an airport and its
@@ -677,8 +805,22 @@ public class SimConnectClient : IDisposable
         // on re-dispatch and never report them as aircraft spawns.
         if (data.dwRequestID is 1900 or 1901)
         {
-            _fireTruckObjectIds[(int)data.dwRequestID - 1900] =
-                data.dwObjectID;
+            var idx = (int)data.dwRequestID - 1900;
+            _fireTruckObjectIds[idx] = data.dwObjectID;
+            if (idx < _fireTrucks.Count)
+                _fireTrucks[idx].ObjectId = data.dwObjectID;
+            // Take over like the aircraft: release + freeze, or
+            // the sim AI holds it parked and our writes snap back.
+            sender.AIReleaseControl(data.dwObjectID,
+                (DataRequest)1906);
+            foreach (var ev in new[]
+                     {
+                         TruckEvent.FreezeLatLon, TruckEvent.FreezeAlt,
+                         TruckEvent.FreezeAtt
+                     })
+                sender.TransmitClientEvent(data.dwObjectID, ev,
+                    1, TruckGroup.Highest,
+                    SIMCONNECT_EVENT_FLAG.GROUPID_IS_PRIORITY);
             return;
         }
         AircraftSpawned?.Invoke(this, new AircraftSpawnedEventArgs

@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 108;
+    private const int TestNumber = 109;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -210,6 +210,7 @@ public class ProgramH4
                         }).ToList());
                     foreach (var m in fleet)
                         m.UpdateKinematics(simTime);
+                    _simConnect.UpdateFireTrucks(simTime);
                 }
                 else
                     // Bridge mode: keep the JSON snapshot fresh while
@@ -244,6 +245,23 @@ public class ProgramH4
                 {
                     m.WindDirectionDeg = e.WindDirectionDeg;
                     m.WindSpeedKt = e.WindVelocityKt;
+                }
+                // Siren volume follows the user live (Test 108
+                // baked it once at the click, so walking away
+                // changed nothing) and markers follow the trucks.
+                var trucks = _simConnect?.FireTruckPositions;
+                if (trucks is { Length: > 0 })
+                {
+                    var dispatcher =
+                        System.Windows.Application.Current?.Dispatcher;
+                    dispatcher?.BeginInvoke(() =>
+                    {
+                        DrawFireTruckMarkers(
+                            trucks[0].Lat, trucks[0].Lon);
+                        if (_sirenActive)
+                            PlaySirenAt(trucks[0].Lat, trucks[0].Lon,
+                                onlyIfVolumeChanged: true);
+                    });
                 }
             };
 
@@ -354,9 +372,9 @@ public class ProgramH4
                         rwy.Lat, rwy.Lon);
                     // Mark both trucks on the minimap (red squares);
                     // if they were not spawned, the app just did.
-                    DrawFireTruckMarkers(rwy.Lat, rwy.Lon);
+                    DrawFireTruckMarkers(spawnLat, spawnLon);
                     if (captured >= 3)
-                        PlaySirenAt(rwy.Lat, rwy.Lon);
+                        PlaySirenAt(spawnLat, spawnLon);
                     else
                         StopSiren();
                 };
@@ -2902,8 +2920,11 @@ public class ProgramH4
     // SoundPlayer has no volume knob, so the distance volume is
     // baked into the samples; it loops until EMERG 1/2 stops it.
     private static System.Media.SoundPlayer? _sirenPlayer;
+    private static bool _sirenActive;
+    private static double _sirenVolume = -1;
 
-    private static void PlaySirenAt(double lat, double lon)
+    private static void PlaySirenAt(double lat, double lon,
+        bool onlyIfVolumeChanged = false)
     {
         try
         {
@@ -2911,7 +2932,14 @@ public class ProgramH4
                 : PreparedTaxiGraph.DistanceMeters(
                     _userLat, _userLon, lat, lon);
             var volume = Math.Clamp(1.0 - dist / 1500.0, 0.05, 1.0);
+            // Rebuilding the loop every second would restart the
+            // tone audibly; only when the change is noticeable.
+            if (onlyIfVolumeChanged
+                && Math.Abs(volume - _sirenVolume) < 0.08)
+                return;
             StopSiren();
+            _sirenActive = true;
+            _sirenVolume = volume;
             _sirenPlayer = new System.Media.SoundPlayer(
                 new System.IO.MemoryStream(BuildSirenWav(volume)));
             _sirenPlayer.PlayLooping();
@@ -2927,6 +2955,8 @@ public class ProgramH4
 
     private static void StopSiren()
     {
+        _sirenActive = false;
+        _sirenVolume = -1;
         _sirenPlayer?.Stop();
         _sirenPlayer?.Dispose();
         _sirenPlayer = null;
