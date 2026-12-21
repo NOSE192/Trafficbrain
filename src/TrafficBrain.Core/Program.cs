@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 105;
+    private const int TestNumber = 106;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -126,6 +126,7 @@ public class ProgramH4
     // Runway ends from MSFS Facility Data.
     private static readonly List<(string Name, double Lat, double Lon, double Heading, double Length)> _runwayEnds = new();
     private static double _groundAltitudeFt = 14.0;
+    private static double _userLat, _userLon;
 
     [STAThread]
     public static void Main(string[] args)
@@ -231,6 +232,7 @@ public class ProgramH4
             _simConnect.UserPositionReceived += (s, e) =>
             {
                 _userPosition = (e.Latitude, e.Longitude);
+                _userLat = e.Latitude; _userLon = e.Longitude;
                 // Sync wind/temperature/time from the sim: runway in
                 // use and aircraft behaviour follow sim weather.
                 _simEnvReceived = true;
@@ -349,6 +351,8 @@ public class ProgramH4
                     // Mark both trucks on the minimap (red squares);
                     // if they were not spawned, the app just did.
                     DrawFireTruckMarkers(rwy.Lat, rwy.Lon);
+                    if (captured >= 3)
+                        PlaySirenAt(rwy.Lat, rwy.Lon);
                 };
                 phaseRow.Children.Add(emergButton);
             }
@@ -2883,6 +2887,55 @@ public class ProgramH4
             Canvas.SetTop(marker, y - size / 2);
             _worldLayer.Children.Add(marker);
             _fireTruckMarkers.Add(marker);
+        }
+    }
+
+    // Positional siren: volume falls with distance from the
+    // user aircraft to the trucks; generated tone, no assets.
+    private static void PlaySirenAt(double lat, double lon)
+    {
+        try
+        {
+            var dist = _userLat == 0 ? 200
+                : PreparedTaxiGraph.DistanceMeters(
+                    _userLat, _userLon, lat, lon);
+            var volume = Math.Clamp(1.0 - dist / 1500.0, 0.05, 1.0);
+            var path = System.IO.Path.Combine(
+                System.IO.Path.GetTempPath(), "trafficbrain-siren.wav");
+            if (!System.IO.File.Exists(path))
+                WriteSirenWav(path);
+            var player = new System.Media.SoundPlayer(path);
+            player.Play();
+            Log.Information(
+                "🚨 Siren at trucks, {Dist:F0} m from user, vol {Vol:P0}",
+                dist, volume);
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Siren failed");
+        }
+    }
+
+    private static void WriteSirenWav(string path)
+    {
+        const int rate = 22050, seconds = 4;
+        using var fs = System.IO.File.Create(path);
+        using var bw = new System.IO.BinaryWriter(fs);
+        var samples = rate * seconds;
+        bw.Write(System.Text.Encoding.ASCII.GetBytes("RIFF"));
+        bw.Write(36 + samples * 2);
+        bw.Write(System.Text.Encoding.ASCII.GetBytes("WAVEfmt "));
+        bw.Write(16); bw.Write((short)1); bw.Write((short)1);
+        bw.Write(rate); bw.Write(rate * 2);
+        bw.Write((short)2); bw.Write((short)16);
+        bw.Write(System.Text.Encoding.ASCII.GetBytes("data"));
+        bw.Write(samples * 2);
+        for (var i = 0; i < samples; i++)
+        {
+            var t = i / (double)rate;
+            var freq = 700 + 400 * Math.Sin(2 * Math.PI * 0.5 * t);
+            var v = (short)(Math.Sin(2 * Math.PI * freq * t) * 12000);
+            bw.Write(v);
         }
     }
 
