@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 94;
+    private const int TestNumber = 95;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -98,6 +98,7 @@ public class ProgramH4
     private static readonly Dictionary<uint, (double Lat, double Lon, DateTime Seen)> _simTraffic = new();
     private static readonly Dictionary<uint, Ellipse> _trafficMarkers = new();
     private static Polyline? _routeLine;
+    private static Polyline? _lineupLine;
     private static Polyline? _flightPlanLine;
     private static Polyline? _arrivalLine;
     private static string _sessionLogPath = "";
@@ -1186,6 +1187,23 @@ public class ProgramH4
                 m.SetTaxiPath(path);
                 m.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading, rwy.Length);
                 DrawRoute(path);
+                // Yellow: holding point -> line-up point. Large
+                // aircraft backtrack to the runway end pad to use
+                // full length; small/medium line up direct.
+                if (_lineupLine != null && path.Count > 0)
+                {
+                    var backtrack = aircraft.Type.WingspanMeters > 36;
+                    var (luLat, luLon) = OffsetMeters(
+                        rwy.Lat, rwy.Lon, rwy.Heading,
+                        backtrack ? -80.0 : 60.0);
+                    var hold = path[^1];
+                    var (hx, hy) = ToWorldMeters(hold.Latitude, hold.Longitude);
+                    var (lx, ly) = ToWorldMeters(luLat, luLon);
+                    _lineupLine.Points = new PointCollection
+                    {
+                        new Point(hx, hy), new Point(lx, ly)
+                    };
+                }
                 DrawFlightPlan(flightPlan);
                 CentreMapOn(path[0].Latitude, path[0].Longitude, pixelsPerMeter: 0.08);
                 m.SpawnAtParking(path[0].Latitude, path[0].Longitude, heading);
@@ -2770,6 +2788,13 @@ public class ProgramH4
             StrokeLineJoin = PenLineJoin.Round
         };
         _worldLayer.Children.Add(_routeLine);
+        _lineupLine = new Polyline
+        {
+            Stroke = Brushes.Yellow,
+            StrokeThickness = 2.0 / _pixelsPerMeter,
+            StrokeLineJoin = PenLineJoin.Round
+        };
+        _worldLayer.Children.Add(_lineupLine);
         if (_lastRoutePath != null) DrawRoute(_lastRoutePath);
 
         // Flight-plan legs in cyan, under the aircraft marker: the

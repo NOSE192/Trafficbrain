@@ -1130,7 +1130,7 @@ public class AircraftManager
         if (!_takenOver || UseLiveTrafficBridge) return;
         var mask = _state switch
         {
-            AircraftState.Parked => 1 | 2 | 32,
+            AircraftState.Parked => 1,
             AircraftState.TaxiOut or AircraftState.TaxiIn or
             AircraftState.RunwayExit or AircraftState.AwaitingStand or
             AircraftState.HoldingShort or AircraftState.LineUp => 1 | 2 | 16 | 32,
@@ -1141,7 +1141,7 @@ public class AircraftManager
             AircraftState.Final or AircraftState.FinalApproach or
             AircraftState.Landing or AircraftState.GoAround => 1 | 2 | 4 | 8 | 32,
             AircraftState.Rollout => 1 | 2 | 16 | 32,
-            AircraftState.Complete => 1 | 32,
+            AircraftState.Complete => 1,
             _ => 0
         };
         if (mask == _lastLightMask) return;
