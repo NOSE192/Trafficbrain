@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 92;
+    private const int TestNumber = 93;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -1953,7 +1953,7 @@ public class ProgramH4
         var lastCross = Math.Abs(RunwaySideMeters(
             lastNode.Latitude, lastNode.Longitude,
             rwy.Lat, rwy.Lon, rwy.Heading));
-        if (lastAlong < 130.0 || lastCross > 30.0)
+        if (false && (lastAlong < 130.0 || lastCross > 30.0))
         {
             var (clLat, clLon) = OffsetMeters(
                 rwy.Lat, rwy.Lon, rwy.Heading, 150.0);

@@ -983,7 +983,7 @@ public class AircraftManager
                 AircraftState.Final or AircraftState.Base)
             {
                 var d = Distance(_currentLat, _currentLon, t.Lat, t.Lon);
-                if (d < 8000) return true;
+                if (d < 5000) return true;
             }
         }
         return false;
@@ -1084,6 +1084,19 @@ public class AircraftManager
                     break;
                 case AircraftState.LineUp:
                     UpdateLineUp(dt);
+                    break;
+                case AircraftState.HoldingShort:
+                    _currentSpeedKts = Approach(_currentSpeedKts, 0, 5.0 * dt);
+                    _yawRateDegSec = 0;
+                    if (FullPattern &&
+                        (DateTime.UtcNow - _stateEntryTime).TotalSeconds > 2 &&
+                        !RunwayBusy())
+                    {
+                        _state = AircraftState.LineUp;
+                        _stateEntryTime = DateTime.UtcNow;
+                        _logger.LogInformation(
+                            "▶ Runway clear, lining up for takeoff");
+                    }
                     break;
                 default:
                     // Parked / HoldingShort / Airborne / Complete: hold
@@ -1194,10 +1207,14 @@ public class AircraftManager
             _yawRateDegSec = 0;
             if (FullPattern)
             {
-                _state = AircraftState.LineUp;
+                // Stop at the holding point: the aircraft itself
+                // checks runway traffic and arrivals on final
+                // before entering (no ATC yet, plane awareness).
+                _state = AircraftState.HoldingShort;
                 _stateEntryTime = DateTime.UtcNow;
                 SetFlaps(1);
-                _logger.LogInformation("▶ State: LineUp");
+                _logger.LogInformation(
+                    "✋ Holding short: checking runway and final");
             }
             else if (lastNode?.NodeType == "HSND" || !AutoTakeoffAfterTaxi)
             {
