@@ -127,6 +127,25 @@ public class SimConnectClient : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
+    private struct FacilityProcedureData
+    {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 8)]
+        public string Name;
+        public int RunwayTransitions;
+        public int EnrouteTransitions;
+        public int ApproachLegs;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
+    private struct FacilityLegData
+    {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 8)]
+        public string FixIcao;
+        public double FixLatitude;
+        public double FixLongitude;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
     private struct ObjectInfoData
     {
         public double PlaneAltitudeFt;
@@ -471,6 +490,16 @@ public class SimConnectClient : IDisposable
                      "NUMBER", "HEADING", "RADIUS", "BIAS_X", "BIAS_Z",
                      "CLOSE TAXI_PARKING",
                      "OPEN TAXI_NAME", "NAME", "CLOSE TAXI_NAME",
+                     "OPEN DEPARTURE", "NAME", "N_RUNWAY_TRANSITIONS",
+                     "N_ENROUTE_TRANSITIONS", "N_APPROACH_LEGS",
+                     "OPEN APPROACH_LEG", "FIX_ICAO", "FIX_LATITUDE",
+                     "FIX_LONGITUDE", "CLOSE APPROACH_LEG",
+                     "CLOSE DEPARTURE",
+                     "OPEN ARRIVAL", "NAME", "N_RUNWAY_TRANSITIONS",
+                     "N_ENROUTE_TRANSITIONS", "N_APPROACH_LEGS",
+                     "OPEN APPROACH_LEG", "FIX_ICAO", "FIX_LATITUDE",
+                     "FIX_LONGITUDE", "CLOSE APPROACH_LEG",
+                     "CLOSE ARRIVAL",
                      "CLOSE AIRPORT"
                  })
             _simConnect.AddToFacilityDefinition(
@@ -487,6 +516,12 @@ public class SimConnectClient : IDisposable
             SIMCONNECT_FACILITY_DATA_TYPE.TAXI_PARKING);
         _simConnect.RegisterFacilityDataDefineStruct<FacilityTaxiNameData>(
             SIMCONNECT_FACILITY_DATA_TYPE.TAXI_NAME);
+        _simConnect.RegisterFacilityDataDefineStruct<FacilityProcedureData>(
+            SIMCONNECT_FACILITY_DATA_TYPE.DEPARTURE);
+        _simConnect.RegisterFacilityDataDefineStruct<FacilityProcedureData>(
+            SIMCONNECT_FACILITY_DATA_TYPE.ARRIVAL);
+        _simConnect.RegisterFacilityDataDefineStruct<FacilityLegData>(
+            SIMCONNECT_FACILITY_DATA_TYPE.APPROACH_LEG);
 
         _logger.LogInformation("Data definitions registered + user position and visual-frame tick requested");
     }
@@ -581,6 +616,19 @@ public class SimConnectClient : IDisposable
                         _facilityParkings.Count, parking.Type,
                         parking.Name, parking.Suffix, (int)parking.Number,
                         parking.Heading, parking.Radius, kLat, kLon));
+                    break;
+                case SIMCONNECT_FACILITY_DATA_TYPE.DEPARTURE:
+                case SIMCONNECT_FACILITY_DATA_TYPE.ARRIVAL:
+                    var proc = (FacilityProcedureData)data.Data[0];
+                    _logger.LogInformation(
+                        "🧭 Facility {Kind} {Name}: {Legs} legs",
+                        data.Type, proc.Name, proc.ApproachLegs);
+                    break;
+                case SIMCONNECT_FACILITY_DATA_TYPE.APPROACH_LEG:
+                    var leg = (FacilityLegData)data.Data[0];
+                    _logger.LogInformation(
+                        "🧭 Procedure leg {Fix} ({Lat:F4}, {Lon:F4})",
+                        leg.FixIcao, leg.FixLatitude, leg.FixLongitude);
                     break;
                 case SIMCONNECT_FACILITY_DATA_TYPE.TAXI_NAME:
                     var taxiName = (FacilityTaxiNameData)data.Data[0];
