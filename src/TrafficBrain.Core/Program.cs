@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 124;
+    private const int TestNumber = 125;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -450,9 +450,10 @@ public class ProgramH4
                     return;
                 }
                 StopSiren();
+                _simConnect?.StandDownFireTrucks();
                 Log.Information(
-                    "🛑 Stand down: sirena parada (mod opcional " +
-                    "no detectado)");
+                    "🛑 Stand down: camiones propios retirados y " +
+                    "sirena parada (mod opcional no detectado)");
             };
             phaseRow.Children.Add(standDownButton);
             phaseRow.Children.Add(new TextBlock
@@ -3449,25 +3450,47 @@ public class ProgramH4
     // separately; nothing of the mod is distributed with
     // TrafficBrain. Short timeout: no answer = our own dispatch.
     private static readonly System.Net.Http.HttpClient _modHttp =
-        new() { Timeout = TimeSpan.FromMilliseconds(800) };
+        new() { Timeout = TimeSpan.FromSeconds(3) };
 
     private static async System.Threading.Tasks.Task<bool>
         TryEmergencyModAsync(params string[] commands)
     {
+        // Once the mod accepts one command it owns the dispatch:
+        // falling back to our own trucks after a partial success
+        // (spawn accepted, dispatch timed out) would send both
+        // fleets. Only a clean no-answer on the first command
+        // means "mod not running" and allows our fallback.
+        var accepted = false;
         try
         {
-            foreach (var command in commands)
+            for (var i = 0; i < commands.Length; i++)
             {
+                if (i > 0)
+                    // Give the spawned SimObjects a moment to
+                    // exist before asking them to dispatch.
+                    await System.Threading.Tasks.Task.Delay(1200);
                 using var response = await _modHttp.GetAsync(
-                    $"http://127.0.0.1:24780/{command}");
+                    $"http://127.0.0.1:24780/{commands[i]}");
                 if (!response.IsSuccessStatusCode)
-                    return false;
+                {
+                    if (accepted)
+                        Log.Warning(
+                            "🚒 Mod aceptó el spawn pero no el " +
+                            "{Command}; no lanzo también el " +
+                            "dispatch propio", commands[i]);
+                    return accepted;
+                }
+                accepted = true;
             }
             return true;
         }
-        catch
+        catch (Exception ex)
         {
-            return false;
+            if (accepted)
+                Log.Warning(ex,
+                    "🚒 Mod aceptó el spawn y luego no respondió; " +
+                    "no lanzo también el dispatch propio");
+            return accepted;
         }
     }
 
