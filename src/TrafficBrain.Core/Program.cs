@@ -33,7 +33,7 @@ namespace TrafficBrain.Core;
 ///    anisotropic. One 33 ms timer drives every phase; phase starts are
 ///    scheduled on the UI thread instead of Task.Delay thread-pool threads.
 /// </summary>
-public class ProgramH4
+public partial class ProgramH4
 {
     private enum Phase { None, Taxi, Takeoff, Landing, Pattern }
 
@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 126;
+    private const int TestNumber = 127;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -51,7 +51,7 @@ public class ProgramH4
     private static AircraftManager? _aircraftManager =>
         _fleet.Count == 0 ? null :
         _fleet[Math.Clamp(_selectedAircraft, 0, _fleet.Count - 1)];
-    private static string _airportIdent = "LEBL";
+    private static string _airportIdent = "";
     private static string _airportName = "";
     private static List<Parking>? _parkings;
     private static List<SimConnectClient.FacilityProcedure> _procedures = new();
@@ -864,7 +864,7 @@ public class ProgramH4
                     FontSize = 11,
                     Foreground = UiText,
                     Text = "— taxi   — line-up   — llegada\n" +
-                           "● seleccionado   ● TrafficBrain   ● otro tráfico"
+                           "● tu avión (azul)   ● seleccionado   ● TrafficBrain   ● otro tráfico"
                 }
             };
             mapHost.Children.Add(legend);
@@ -885,6 +885,8 @@ public class ProgramH4
             mainGrid.Children.Add(mapBorder);
 
             window.Content = mainGrid;
+            AttachFinalShell(window, mainGrid, leftScroll, mapBorder, args,
+                resetButton, stopButton, icaoBox, icaoButton, fleetList);
 
             void SetPhaseButtonsEnabled(bool enabled)
             {
