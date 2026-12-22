@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 122;
+    private const int TestNumber = 123;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -94,6 +94,8 @@ public class ProgramH4
     private static ComboBox? _runwayCombo;
     private static Canvas? _worldLayer;
     private static Ellipse? _aircraftMarker;
+    private static Ellipse? _userMarker;
+    private static List<(string Ident, double Lat, double Lon)>? _nearbyAirports;
     private static readonly Dictionary<AircraftManager, Ellipse> _fleetMarkers = new();
     private static readonly Dictionary<uint, (double Lat, double Lon, DateTime Seen)> _simTraffic = new();
     private static readonly Dictionary<uint, Ellipse> _trafficMarkers = new();
@@ -259,6 +261,9 @@ public class ProgramH4
             _simConnect.UserPositionReceived += (s, e) =>
             {
                 _userPosition = (e.Latitude, e.Longitude);
+                TryAutoDetectAirport();
+                System.Windows.Application.Current?.Dispatcher
+                    ?.BeginInvoke(DrawUserMarker);
                 _userLat = e.Latitude; _userLon = e.Longitude;
                 // Sync wind/temperature/time from the sim: runway in
                 // use and aircraft behaviour follow sim weather.
@@ -889,27 +894,8 @@ public class ProgramH4
             // taxi routing runs on, add-on scenery included.
             _simConnect.AirportListReceived += airports =>
             {
-                // Auto-detect: nearest airport to the user wins, but
-                // only if Jon is actually at/near it; otherwise leave
-                // the manual ICAO box as the way in.
-                if (!_userPosition.HasValue || airports.Count == 0)
-                    return;
-                var (uLat, uLon) = _userPosition.Value;
-                var best = airports
-                    .Select(a => (a.Ident, Km: Math.Sqrt(
-                        Math.Pow((a.Lat - uLat) * 111.32, 2) +
-                        Math.Pow((a.Lon - uLon) * 111.32 *
-                            Math.Cos(uLat * Math.PI / 180.0), 2))))
-                    .OrderBy(a => a.Km).First();
-                Log.Information(
-                    "✈ Auto-detect nearest: {Ident} at {Km:F1} km",
-                    best.Ident, best.Km);
-                if (best.Km > 25.0 || best.Ident == _airportIdent)
-                    return;
-                _airportIdent = best.Ident;
-                _taxiGraph = null;
-                _runwayGraph = null;
-                _simConnect.RequestAirportFacilityData(_airportIdent);
+                _nearbyAirports = airports;
+                TryAutoDetectAirport();
             };
             _simConnect.FacilityLayoutReceived += layout =>
             {
@@ -3757,6 +3743,57 @@ public class ProgramH4
             Canvas.SetTop(image, wy);
             _tileLayer.Children.Add(image);
         }
+    }
+
+
+    // Jon's own aircraft: blue dot, always, fleet or no fleet.
+    private static void DrawUserMarker()
+    {
+        if (_worldLayer == null || !_userPosition.HasValue) return;
+        if (_userMarker == null)
+        {
+            _userMarker = new Ellipse
+            {
+                Fill = Brushes.DodgerBlue,
+                Stroke = Brushes.White,
+                ToolTip = "Tu avión"
+            };
+            _worldLayer.Children.Add(_userMarker);
+        }
+        var size = 14.0 / _pixelsPerMeter;
+        _userMarker.Width = _userMarker.Height = size;
+        _userMarker.StrokeThickness = 2.0 / _pixelsPerMeter;
+        var (ux, uy) = ToWorldMeters(
+            _userPosition.Value.Lat, _userPosition.Value.Lon);
+        Canvas.SetLeft(_userMarker, ux - size / 2);
+        Canvas.SetTop(_userMarker, uy - size / 2);
+    }
+
+    // Auto-detect: nearest airport to Jon wins (<25 km). Retried
+    // whenever the airport list or Jon's position arrives, so the
+    // order SimConnect answers in no longer matters.
+    private static void TryAutoDetectAirport()
+    {
+        if (!_userPosition.HasValue ||
+            _nearbyAirports is not { Count: > 0 } ||
+            _simConnect == null)
+            return;
+        var (uLat, uLon) = _userPosition.Value;
+        var best = _nearbyAirports
+            .Select(a => (a.Ident, Km: Math.Sqrt(
+                Math.Pow((a.Lat - uLat) * 111.32, 2) +
+                Math.Pow((a.Lon - uLon) * 111.32 *
+                    Math.Cos(uLat * Math.PI / 180.0), 2))))
+            .OrderBy(a => a.Km).First();
+        if (best.Km > 25.0 || best.Ident == _airportIdent)
+            return;
+        Log.Information(
+            "✈ Auto-detect: {Ident} at {Km:F1} km, loading it",
+            best.Ident, best.Km);
+        _airportIdent = best.Ident;
+        _taxiGraph = null;
+        _runwayGraph = null;
+        _simConnect.RequestAirportFacilityData(_airportIdent);
     }
 
     private static void UpdateAircraftMarker(double lat, double lon)
