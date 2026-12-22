@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 125;
+    private const int TestNumber = 126;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -405,12 +405,13 @@ public class ProgramH4
                 emergButton.Click += async (s, e) =>
                 {
                     // Optional integration: if TechN9ne225's
-                    // Emergency Response On Demand is installed and
-                    // running (user downloads it separately; we do
-                    // not distribute it), let it dispatch. If it
-                    // does not answer, our own dispatch runs.
-                    if (await TryEmergencyModAsync(
-                            "spawnground", "dispatchground"))
+                    // Emergency Response On Demand is installed
+                    // (user downloads it separately; we do not
+                    // distribute it), let it dispatch, opening
+                    // its EXE first if it is not running yet
+                    // (Test 126). If it cannot be found or does
+                    // not answer, our own dispatch runs.
+                    if (await TryEmergencyModWithAutoLaunchAsync())
                     {
                         Log.Information(
                             "🚒 Dispatch via Emergency Response On " +
@@ -3492,6 +3493,322 @@ public class ProgramH4
                     "no lanzo también el dispatch propio");
             return accepted;
         }
+    }
+
+    // Test 126: EMERG also opens the optional mod when it is not
+    // running yet. Jon asked for the app to launch
+    // MSFS_EmergencyResponder.exe itself; the Test 125 build only
+    // talked to an already-running mod, so with the mod closed it
+    // silently fell back to our own trucks. Nothing of the mod is
+    // distributed: we only start the copy the user downloaded.
+    private const string EmergencyModExeName =
+        "MSFS_EmergencyResponder.exe";
+    private const string EmergencyModPathFileName =
+        "trafficbrain-emergencymod.path";
+    private static bool _emergencyModBusy;
+
+    private static async System.Threading.Tasks.Task<bool>
+        TryEmergencyModWithAutoLaunchAsync()
+    {
+        // One EMERG at a time: a second click while we search /
+        // launch / wait must not start a second copy of the mod
+        // or fall back to our own trucks on top of the first.
+        if (_emergencyModBusy)
+        {
+            Log.Information(
+                "🚒 Ya estoy abriendo el mod opcional; espera " +
+                "a que responda antes de pulsar EMERG otra vez");
+            return true;
+        }
+        _emergencyModBusy = true;
+        try
+        {
+            // Already running? Same as Test 125, anti-double-
+            // dispatch guard inside TryEmergencyModAsync intact.
+            if (await TryEmergencyModAsync(
+                    "spawnground", "dispatchground"))
+                return true;
+
+            Log.Information(
+                "🚒 Mod opcional no responde; busco {Exe} para " +
+                "abrirlo yo (Emergency Response On Demand " +
+                "© TechN9ne225, descarga aparte)",
+                EmergencyModExeName);
+            // Searching Downloads can take a while; keep it off
+            // the UI thread.
+            var exe = await System.Threading.Tasks.Task.Run(
+                FindEmergencyModExe);
+            if (exe == null)
+            {
+                Log.Warning(
+                    "🚒 No encuentro {Exe}. Ponlo junto a " +
+                    "TrafficBrain (en {Dir}) o ábrelo a mano " +
+                    "antes de pulsar EMERG; mientras tanto uso " +
+                    "el dispatch propio",
+                    EmergencyModExeName, AppContext.BaseDirectory);
+                return false;
+            }
+
+            RememberEmergencyModPath(exe);
+            if (!LaunchEmergencyMod(exe))
+                return false;
+
+            Log.Information(
+                "🚒 {Exe} abierto minimizado desde {Path}; " +
+                "espero hasta 10 s a que responda",
+                EmergencyModExeName, exe);
+            if (!await WaitForEmergencyModAsync())
+            {
+                Log.Warning(
+                    "🚒 Abrí {Exe} pero no respondió en 10 s. " +
+                    "Mira si Windows pide permiso (UAC) o si su " +
+                    "ventana espera algo; ábrelo a mano si hace " +
+                    "falta. Uso el dispatch propio",
+                    EmergencyModExeName);
+                return false;
+            }
+
+            // Port answers: send the commands once, with the
+            // same anti-double-dispatch guard as always.
+            if (await TryEmergencyModAsync(
+                    "spawnground", "dispatchground"))
+            {
+                Log.Information(
+                    "🚒 Mod abierto por TrafficBrain y comandos " +
+                    "aceptados: Emergency Response On Demand " +
+                    "© TechN9ne225 (opcional, descarga aparte)");
+                return true;
+            }
+            Log.Warning(
+                "🚒 El mod abrió el puerto pero no aceptó el " +
+                "dispatch; ábrelo a mano y revisa su ventana. " +
+                "Uso el dispatch propio");
+            return false;
+        }
+        finally
+        {
+            _emergencyModBusy = false;
+        }
+    }
+
+    private static string? FindEmergencyModExe()
+    {
+        var appDir = AppContext.BaseDirectory;
+
+        // 1) Path remembered from a previous successful find.
+        try
+        {
+            var pathFile = System.IO.Path.Combine(
+                appDir, EmergencyModPathFileName);
+            if (System.IO.File.Exists(pathFile))
+            {
+                var saved = System.IO.File
+                    .ReadAllText(pathFile).Trim();
+                if (saved.Length > 0
+                    && System.IO.File.Exists(saved))
+                {
+                    Log.Information(
+                        "🚒 Ruta guardada del mod: {Path}", saved);
+                    return saved;
+                }
+                Log.Information(
+                    "🚒 La ruta guardada del mod ya no existe " +
+                    "({Path}); busco de nuevo", saved);
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex,
+                "🚒 No pude leer la ruta guardada del mod; " +
+                "busco de nuevo");
+        }
+
+        // 2) Usual places, each at most 3 folders deep so a
+        // huge Downloads cannot stall the search forever.
+        var roots = new List<(string Label, string Dir)>
+        {
+            ("carpeta de TrafficBrain", appDir),
+            ("Escritorio", Environment.GetFolderPath(
+                Environment.SpecialFolder.Desktop)),
+            ("Descargas", System.IO.Path.Combine(
+                Environment.GetFolderPath(
+                    Environment.SpecialFolder.UserProfile),
+                "Downloads")),
+            ("Documentos", Environment.GetFolderPath(
+                Environment.SpecialFolder.MyDocuments)),
+            ("Community MSFS 2024 (Steam)",
+                System.IO.Path.Combine(
+                    Environment.GetFolderPath(
+                        Environment.SpecialFolder.ApplicationData),
+                    "Microsoft Flight Simulator 2024",
+                    "Packages", "Community")),
+            ("Community MSFS 2024 (Microsoft Store)",
+                System.IO.Path.Combine(
+                    Environment.GetFolderPath(
+                        Environment.SpecialFolder
+                            .LocalApplicationData),
+                    "Packages",
+                    "Microsoft.Limitless_8wekyb3d8bbwe",
+                    "LocalCache", "Packages", "Community")),
+        };
+        var seen = new HashSet<string>(
+            StringComparer.OrdinalIgnoreCase);
+        foreach (var (label, dir) in roots)
+        {
+            if (string.IsNullOrWhiteSpace(dir)
+                || !seen.Add(dir))
+                continue;
+            if (!System.IO.Directory.Exists(dir))
+            {
+                Log.Information(
+                    "🚒 Busco el mod en {Label}: {Dir} " +
+                    "(no existe, salto)", label, dir);
+                continue;
+            }
+            Log.Information(
+                "🚒 Busco el mod en {Label}: {Dir}", label, dir);
+            var found = SearchEmergencyModExe(dir, 3);
+            if (found != null)
+            {
+                Log.Information(
+                    "🚒 Mod encontrado en {Label}: {Path}",
+                    label, found);
+                return found;
+            }
+        }
+        return null;
+    }
+
+    private static string? SearchEmergencyModExe(
+        string root, int maxDepth)
+    {
+        // Iterative walk; unreadable folders and junctions /
+        // symlinks are skipped instead of aborting the search.
+        var pending = new Stack<(string Dir, int Depth)>();
+        pending.Push((root, 0));
+        while (pending.Count > 0)
+        {
+            var (dir, depth) = pending.Pop();
+            try
+            {
+                foreach (var file in System.IO.Directory
+                             .EnumerateFiles(
+                                 dir, EmergencyModExeName))
+                    return file;
+            }
+            catch (Exception)
+            {
+                continue;
+            }
+            if (depth >= maxDepth) continue;
+            try
+            {
+                foreach (var sub in System.IO.Directory
+                             .EnumerateDirectories(dir))
+                {
+                    try
+                    {
+                        if ((new System.IO.DirectoryInfo(sub)
+                                 .Attributes
+                             & System.IO.FileAttributes
+                                 .ReparsePoint) != 0)
+                            continue;
+                    }
+                    catch (Exception)
+                    {
+                        continue;
+                    }
+                    pending.Push((sub, depth + 1));
+                }
+            }
+            catch (Exception)
+            {
+                // Unreadable folder: keep searching elsewhere.
+            }
+        }
+        return null;
+    }
+
+    private static void RememberEmergencyModPath(string exe)
+    {
+        try
+        {
+            System.IO.File.WriteAllText(
+                System.IO.Path.Combine(
+                    AppContext.BaseDirectory,
+                    EmergencyModPathFileName),
+                exe);
+            Log.Information(
+                "🚒 Ruta del mod guardada para la próxima vez: " +
+                "{Path}", exe);
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex,
+                "🚒 No pude guardar la ruta del mod; lo " +
+                "buscaré de nuevo la próxima vez");
+        }
+    }
+
+    private static bool LaunchEmergencyMod(string exe)
+    {
+        try
+        {
+            var start = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = exe,
+                WorkingDirectory =
+                    System.IO.Path.GetDirectoryName(exe)
+                    ?? AppContext.BaseDirectory,
+                UseShellExecute = true,
+                WindowStyle =
+                    System.Diagnostics.ProcessWindowStyle
+                        .Minimized
+            };
+            var process =
+                System.Diagnostics.Process.Start(start);
+            Log.Information(
+                "🚒 Lanzando {Path} minimizado (pid {Pid})",
+                exe, process?.Id);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex,
+                "🚒 No pude abrir {Path}. Ábrelo a mano antes " +
+                "de pulsar EMERG; uso el dispatch propio", exe);
+            return false;
+        }
+    }
+
+    private static async System.Threading.Tasks.Task<bool>
+        WaitForEmergencyModAsync()
+    {
+        // Probe the port only (no command sent) every ~400 ms
+        // for up to 10 s, so spawnground is sent exactly once
+        // and cannot duplicate ground objects while the mod
+        // is still starting.
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline)
+        {
+            try
+            {
+                using var client =
+                    new System.Net.Sockets.TcpClient();
+                using var timeout =
+                    new System.Threading
+                        .CancellationTokenSource(300);
+                await client.ConnectAsync(
+                    "127.0.0.1", 24780, timeout.Token);
+                if (client.Connected) return true;
+            }
+            catch (Exception)
+            {
+                // Not up yet; keep waiting.
+            }
+            await System.Threading.Tasks.Task.Delay(400);
+        }
+        return false;
     }
 
     private static void DrawFireTruckMarkers(double lat, double lon)
