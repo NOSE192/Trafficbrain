@@ -426,6 +426,21 @@ public class SimConnectClient : IDisposable
         });
     }
 
+    /// Stand down our own trucks: remove them from the sim and
+    /// forget them, so STAND DOWN works without the optional mod.
+    public void StandDownFireTrucks()
+    {
+        Enqueue(sc =>
+        {
+            foreach (var oldId in _fireTruckObjectIds.Values)
+                sc.AIRemoveObject(oldId, (DataRequest)1905);
+            _fireTruckObjectIds.Clear();
+            _fireTrucks.Clear();
+            _lastTruckSimTime = -1;
+            _logger.LogInformation("🛑 Fire trucks stood down");
+        });
+    }
+
     /// Drive the trucks to their target. Pump thread only
     /// (called from the VisualFrame handler). ~12 m/s cruise,
     /// gentle accel/braking, heading turns towards the target;
