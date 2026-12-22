@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 123;
+    private const int TestNumber = 124;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -402,8 +402,22 @@ public class ProgramH4
             {
                 var emergButton = MakeButton($"🚒 EMERG {level}");
                 var captured = level;
-                emergButton.Click += (s, e) =>
+                emergButton.Click += async (s, e) =>
                 {
+                    // Optional integration: if TechN9ne225's
+                    // Emergency Response On Demand is installed and
+                    // running (user downloads it separately; we do
+                    // not distribute it), let it dispatch. If it
+                    // does not answer, our own dispatch runs.
+                    if (await TryEmergencyModAsync(
+                            "spawnground", "dispatchground"))
+                    {
+                        Log.Information(
+                            "🚒 Dispatch via Emergency Response On " +
+                            "Demand © TechN9ne225 (opcional, " +
+                            "descarga aparte)");
+                        return;
+                    }
                     if (_runwayEnds.Count == 0) return;
                     var rwy = _runwayEnds[0];
                     // Spawn on the apron, drive to the runway.
@@ -423,6 +437,32 @@ public class ProgramH4
                 };
                 phaseRow.Children.Add(emergButton);
             }
+
+            var standDownButton = MakeButton("🛑 STAND DOWN");
+            standDownButton.Click += async (s, e) =>
+            {
+                if (await TryEmergencyModAsync("standdownground"))
+                {
+                    Log.Information(
+                        "🛑 Stand down via Emergency Response On " +
+                        "Demand © TechN9ne225 (opcional, " +
+                        "descarga aparte)");
+                    return;
+                }
+                StopSiren();
+                Log.Information(
+                    "🛑 Stand down: sirena parada (mod opcional " +
+                    "no detectado)");
+            };
+            phaseRow.Children.Add(standDownButton);
+            phaseRow.Children.Add(new TextBlock
+            {
+                Text = "Emergency Response On Demand " +
+                    "© TechN9ne225 (opcional, descarga aparte)",
+                Margin = new Thickness(6, 8, 6, 0),
+                FontSize = 10,
+                Opacity = 0.7
+            });
 
             var icaoBox = new TextBox
             {
@@ -3400,6 +3440,36 @@ public class ProgramH4
 
     private static readonly List<System.Windows.Shapes.Rectangle>
         _fireTruckMarkers = new();
+
+
+    // Optional mod integration (Test 124): Emergency Response On
+    // Demand by TechN9ne225 listens on 127.0.0.1:24780 and its
+    // panel sends GET commands (/spawnground, /dispatchground,
+    // /standdownground). We only call it if the user installed it
+    // separately; nothing of the mod is distributed with
+    // TrafficBrain. Short timeout: no answer = our own dispatch.
+    private static readonly System.Net.Http.HttpClient _modHttp =
+        new() { Timeout = TimeSpan.FromMilliseconds(800) };
+
+    private static async System.Threading.Tasks.Task<bool>
+        TryEmergencyModAsync(params string[] commands)
+    {
+        try
+        {
+            foreach (var command in commands)
+            {
+                using var response = await _modHttp.GetAsync(
+                    $"http://127.0.0.1:24780/{command}");
+                if (!response.IsSuccessStatusCode)
+                    return false;
+            }
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     private static void DrawFireTruckMarkers(double lat, double lon)
     {
