@@ -49,7 +49,8 @@ public class SimConnectClient : IDisposable
         FrameTick = 1,
         ObjectInfo = 2,
         Traffic = 3,
-        FacilityAirport = 100
+        FacilityAirport = 100,
+        AirportList = 101
     }
 
     // Facility Data API records (built into MSFS, no external data
@@ -258,6 +259,12 @@ public class SimConnectClient : IDisposable
         List<FacilityParking> Parkings, List<string> TaxiNames,
         List<FacilityProcedure> Procedures);
     public event Action<FacilityAirportLayout>? FacilityLayoutReceived;
+    /// Airports around the user (ident, lat, lon), for auto-detecting
+    /// which airport Jon is at instead of a hard-coded test airport.
+    public event Action<List<(string Ident, double Lat, double Lon)>>?
+        AirportListReceived;
+    private readonly List<(string, double, double)> _airportList = new();
+    private int _airportListPackets;
 
     private string _facilityName = "";
     private double _facilityLat, _facilityLon, _facilityAltMeters;
@@ -473,10 +480,19 @@ public class SimConnectClient : IDisposable
     /// alone, so only the game is needed.
     public void RequestAirportFacilityData(string icao)
     {
+        if (string.IsNullOrWhiteSpace(icao)) return;
         Enqueue(sc =>
         {
-            if (_facilityRequestInFlight || _facilityLayoutReceived)
+            if (_facilityRequestInFlight)
                 return;
+            // A new ICAO (manual load / auto-detect) must replace the
+            // previous airport: the old guard on _facilityLayoutReceived
+            // silently swallowed every manual load after the first.
+            _facilityLayoutReceived = false;
+            _facilityRunways.Clear(); _facilityPoints.Clear();
+            _facilityPaths.Clear(); _facilityParkings.Clear();
+            _facilityNames.Clear(); _facilityProcedures.Clear();
+            _currentProcedure = null;
             _facilityRequestInFlight = true;
             _logger.LogInformation(
                 "🏢 Facility API: requesting {Icao} from MSFS", icao);
@@ -484,6 +500,70 @@ public class SimConnectClient : IDisposable
                 DataDefinition.FacilityAirport,
                 DataRequest.FacilityAirport, icao, "");
         });
+    }
+
+    /// Ask MSFS which airports are around the user aircraft.
+    /// EX1 returns only the reality bubble; the plain call returns
+    /// every airport in the world (~40k), so prefer EX1 when the
+    /// managed wrapper exposes it (reflection: name varies by SDK).
+    public void RequestNearbyAirports()
+    {
+        Enqueue(sc =>
+        {
+            _airportList.Clear();
+            _airportListPackets = 0;
+            var method = typeof(SimConnect).GetMethod(
+                             "RequestFacilitiesList_EX1")
+                         ?? typeof(SimConnect).GetMethod(
+                             "RequestFacilitiesListEX1")
+                         ?? typeof(SimConnect).GetMethod(
+                             "RequestFacilitiesListEx1")
+                         ?? typeof(SimConnect).GetMethod(
+                             "RequestFacilitiesList");
+            if (method == null)
+            {
+                _logger.LogWarning(
+                    "✈ No facilities-list method in SimConnect wrapper");
+                return;
+            }
+            _logger.LogInformation(
+                "✈ Auto-detect: asking MSFS for nearby airports ({Method})",
+                method.Name);
+            method.Invoke(sc, new object[]
+            {
+                SIMCONNECT_FACILITY_LIST_TYPE.AIRPORT,
+                DataRequest.AirportList
+            });
+        });
+    }
+
+    private void OnRecvAirportList(
+        SimConnect sender, SIMCONNECT_RECV_AIRPORT_LIST data)
+    {
+        if (data.dwRequestID != (uint)DataRequest.AirportList) return;
+        foreach (var entry in data.rgData)
+        {
+            // Field casing differs between SDK generations; read by
+            // reflection instead of betting the build on one spelling.
+            var t = entry.GetType();
+            string? ident = (t.GetField("ident") ?? t.GetField("Ident")
+                             ?? t.GetField("Icao"))?.GetValue(entry)
+                            as string;
+            var lat = t.GetField("Latitude")?.GetValue(entry) as double?;
+            var lon = t.GetField("Longitude")?.GetValue(entry) as double?;
+            if (!string.IsNullOrWhiteSpace(ident) && lat.HasValue
+                && lon.HasValue)
+                _airportList.Add((ident.Trim(), lat.Value, lon.Value));
+        }
+        _airportListPackets++;
+        if (_airportListPackets >= (int)data.dwOutOf)
+        {
+            _logger.LogInformation(
+                "✈ Auto-detect: {Count} airports from MSFS",
+                _airportList.Count);
+            AirportListReceived?.Invoke(
+                new List<(string, double, double)>(_airportList));
+        }
     }
 
     /// <summary>
@@ -626,6 +706,7 @@ public class SimConnectClient : IDisposable
             _simConnect.OnRecvAssignedObjectId += OnRecvAssignedObjectId;
             _simConnect.OnRecvFacilityData += OnRecvFacilityData;
             _simConnect.OnRecvFacilityDataEnd += OnRecvFacilityDataEnd;
+            _simConnect.OnRecvAirportList += OnRecvAirportList;
 
             _logger.LogInformation(
                 "SimConnect connection attempt #{Attempt} - waiting for OnRecvOpen...",

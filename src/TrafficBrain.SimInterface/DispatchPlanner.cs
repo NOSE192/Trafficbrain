@@ -139,10 +139,11 @@ public static class DispatchPlanner
         double distanceMeters, double totalDistanceMeters,
         double approachDistanceMeters,
         double originElevationFt, double patternAltitudeFt,
-        double initialCruiseFt, IReadOnlyList<StepClimb> steps)
+        double initialCruiseFt, IReadOnlyList<StepClimb> steps,
+        double climbGradientFtPerMeter = ClimbGradientFtPerMeter)
     {
         var climb = originElevationFt +
-                    distanceMeters * ClimbGradientFtPerMeter;
+                    distanceMeters * climbGradientFtPerMeter;
         var cruise = CruiseAltitudeAt(
             initialCruiseFt, steps, distanceMeters);
         var descent = patternAltitudeFt +
@@ -158,24 +159,34 @@ public static class DispatchPlanner
         PlanStepClimbs(double finalCruiseFt, double sectorKm)
     {
         var steps = new List<StepClimb>();
-        if (sectorKm < 900)
+        // No step climbs on short sectors, and none when the
+        // requested cruise level is too low to step up to it
+        // (initial used to drop below FL100 on a low request).
+        if (sectorKm < 900 || finalCruiseFt < 16000)
             return (finalCruiseFt, steps);
         var stepCount = sectorKm < 1800 ? 1 : 2;
         var initial = finalCruiseFt - 2000 * stepCount;
         for (var i = 1; i <= stepCount; i++)
+            // Steps at 30%/55% of the sector: as fuel burns off
+            // the optimum level rises early, and a step at 85%
+            // (the old second step) lands after top of descent.
             steps.Add(new StepClimb(
-                sectorKm * 1000 / 1852 * (0.35 + 0.25 * i),
+                sectorKm * 1000 / 1852 * (0.30 + 0.25 * (i - 1)),
                 initial + 2000 * i));
         return (initial, steps);
     }
 
-    private static double BurnKgPerHour(string stage, double altitudeFt) =>
-        stage switch
+    // A320-class burn rates, scaled by aircraft size in Build
+    // (MTOW ratio, the same factor FlightLoad.Random uses), so a
+    // heavy does not dispatch with narrowbody fuel.
+    private static double BurnKgPerHour(
+        string stage, double altitudeFt, double sizeFactor) =>
+        sizeFactor * (stage switch
         {
             "CLB" => 3200,
             "DSC" => altitudeFt > 10000 ? 1100 : 1600,
             _ => 2500
-        };
+        });
 
     /// Build the OFP for a finished leg list. Distances and times are
     /// integrated segment by segment at the scheduled speed for the
@@ -194,6 +205,11 @@ public static class DispatchPlanner
         var patternAltitudeFt = destination.ElevationFt +
             ApproachProcedure.PatternAltitudeAglFt;
         var wind = request.AverageWindComponentKts;
+        // 1.0 for the default A320 (MTOW 79 t): every figure
+        // below is unchanged for the current fleet and scales
+        // with the type from there.
+        var sizeFactor = Math.Clamp(
+            perf.MaxTakeoffWeightKg / 79000.0, 0.25, 8.0);
 
         // Route geometry first: cumulative distance to every fix.
         var cumulative = new List<double>();
@@ -219,13 +235,14 @@ public static class DispatchPlanner
             : ProfileAltitudeFt(
                 distance, total, approachDistanceMeters,
                 origin.ElevationFt, patternAltitudeFt,
-                initialCruise, steps);
+                initialCruise, steps,
+                perf.ClimbGradientFtPerMeter);
 
         var tocMeters = isLocal
             ? Math.Min(total, (finalCruiseAltitudeFt - origin.ElevationFt) /
-                              ClimbGradientFtPerMeter)
+                              perf.ClimbGradientFtPerMeter)
             : Math.Min(total, (initialCruise - origin.ElevationFt) /
-                              ClimbGradientFtPerMeter);
+                              perf.ClimbGradientFtPerMeter);
         var todMeters = isLocal
             ? total
             : Math.Max(tocMeters, total - approachDistanceMeters -
@@ -255,28 +272,30 @@ public static class DispatchPlanner
             var seconds = (distance - previousDistance) /
                           (groundSpeed * 0.514444);
             segmentSeconds.Add(seconds);
-            segmentBurnKg.Add(BurnKgPerHour(stage, altitude) *
-                              seconds / 3600);
+            segmentBurnKg.Add(
+                BurnKgPerHour(stage, altitude, sizeFactor) *
+                seconds / 3600);
             previousDistance = distance;
         }
 
-        var tripFuel = segmentBurnKg.Sum() + (isLocal ? 150 : 400);
-        var taxiFuel = 200.0;
-        var contingency = Math.Max(150, tripFuel * 0.05);
-        var alternateFuel = request.Alternate == null
+        var tripFuel = segmentBurnKg.Sum() +
+                       (isLocal ? 150 : 400) * sizeFactor;
+        var taxiFuel = 200.0 * sizeFactor;
+        var contingency = Math.Max(150 * sizeFactor, tripFuel * 0.05);
+        var alternateFuel = sizeFactor * (request.Alternate == null
             ? 1200
             : 600 + FlightPlanGeo.DistanceMeters(
                         destination.Latitude, destination.Longitude,
                         request.Alternate.Latitude,
-                        request.Alternate.Longitude) / 1000 * 3.5;
-        var finalReserve = 1250.0; // 30 min holding, A320 class
-        var extra = 300.0;
+                        request.Alternate.Longitude) / 1000 * 3.5);
+        var finalReserve = 1250.0 * sizeFactor; // 30 min holding
+        var extra = 300.0 * sizeFactor;
         var blockFuel = taxiFuel + tripFuel + contingency +
                         alternateFuel + finalReserve + extra;
 
         var payload = request.PayloadKg ?? perf.PayloadKg;
         var passengers = Math.Clamp(
-            (int)Math.Round(payload / 95.0), 0, 220);
+            (int)Math.Round(payload / 95.0), 0, perf.Seats);
         var zfw = perf.OperatingEmptyWeightKg + payload;
         var tow = zfw + blockFuel - taxiFuel;
         var ldw = tow - tripFuel;
@@ -326,8 +345,11 @@ public static class DispatchPlanner
             InsertProfileRow(navLog, "TOC", "CLB", tocMeters,
                 initialCruise, perf, wind, blockFuel - taxiFuel,
                 segmentSeconds, segmentBurnKg, cumulative);
+            // Altitude actually cruised at TOD (a late step climb
+            // may not have happened yet), not always the final level.
             InsertProfileRow(navLog, "TOD", "DSC", todMeters,
-                finalCruiseAltitudeFt, perf, wind, blockFuel - taxiFuel,
+                CruiseAltitudeAt(initialCruise, steps, todMeters),
+                perf, wind, blockFuel - taxiFuel,
                 segmentSeconds, segmentBurnKg, cumulative);
         }
 

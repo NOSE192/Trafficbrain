@@ -2,8 +2,12 @@ namespace TrafficBrain.SimInterface;
 
 /// <summary>
 /// Generic visual/ILS-style approach procedure built only from a runway
-/// threshold and heading, so it works at any airport in the Little
-/// Navmap data without airport-specific charts.
+/// threshold and heading (both from MSFS Facility Data), so it works at
+/// any airport without airport-specific charts. Known limits, by
+/// design until a published approach is flown instead: the circuit is
+/// always left-hand with fixed 3.2 km offset / 8.5 km final intercept /
+/// 2,000 ft pattern for every type and airport, so terrain, parallel
+/// runways and heavy turn radii are not accounted for here.
 ///
 /// Geometry (metres in the runway frame, along = past the threshold in
 /// the landing direction, cross = right of the centreline):

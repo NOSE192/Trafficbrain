@@ -166,7 +166,6 @@ public class AircraftManager
     public double WindSpeedKt { get; set; } = 0;
     public double WindGustKt { get; set; } = 0;         // gust increment
     private readonly Random _windRandom = new();
-    private double _gustState;        // OU process, -1..1ish
     private double _gustDirState;     // direction wobble, degrees
     private double _crabDeg;          // heading offset into wind
     private double _windBankDeg;      // bank into wind / gust roll
@@ -175,42 +174,67 @@ public class AircraftManager
     public double CurrentWindKt { get; private set; }
     public double HeadwindKt { get; private set; }
     public double CrosswindKt { get; private set; }
-    private double _gustBurst;
+    // Emergent turbulence: 3-axis OU gusts, per-profile response
+    // (wing loading / span / length), boundary-layer height profile.
+    // Disturbance signals only; position writes stay as they were.
+    private readonly TurbulenceEngine _turbulence = new();
+    private double _headwindSlowKt;   // 5 s mean, for windshear loss
+    private double _unstableTimer;    // sustained exceedance, seconds
+    private double _windshearTimer;   // sustained headwind loss, seconds
     private double _flapTarget;   // 0..1
     private double _flapCurrent;  // ramped
     private bool _reverseOn;
     private bool _goAroundGearUpSent;
-    private bool _goAroundFlapsUpSent;        // occasional strong burst, decays
+    private bool _goAroundFlapsUpSent;
     private double _lateralDriftM;    // sideways displacement from track
 
     private void UpdateWind(double dt)
     {
-        // Ornstein-Uhlenbeck gust process: smooth, random, mean-reverting.
-        var tau = 2.5;
-        _gustState += -_gustState * dt / tau +
-                      Math.Sqrt(2 * dt / tau) * (_windRandom.NextDouble() * 2 - 1);
-        _gustState = Math.Clamp(_gustState, -1.0, 1.0); // peak = preset gust
+        // Direction wobble stays a simple OU process.
         _gustDirState += -_gustDirState * dt / 4.0 +
                          Math.Sqrt(2 * dt / 4.0) * (_windRandom.NextDouble() * 2 - 1) * 8;
         _gustDirState = Math.Clamp(_gustDirState, -25, 25);
 
-        // Occasional gust burst: brief loss-of-control feel, then the
-        // aircraft recovers as the burst decays.
-        if (WindGustKt > 0 && _windRandom.NextDouble() < dt * 0.08)
-            _gustBurst = (_windRandom.NextDouble() * 2 - 1) * WindGustKt;
-        _gustBurst *= Math.Exp(-dt / 1.2);
-
-        CurrentWindKt = Math.Max(0, WindSpeedKt + _gustState * WindGustKt);
+        // Gust magnitude / vertical / lateral / roll / pitch now
+        // come from the turbulence engine: Gaussian OU axes whose
+        // sigma is the METAR gust increment, scaled by height and
+        // by this aircraft's wing loading, span and length. Wind
+        // hits hardest at liftoff and in the flare (phase gain),
+        // like Jon asked; cruise is calmer.
+        var heightAglFt = Math.Max(0.0, _currentAlt - GroundPlaneAltitudeFt);
+        var phaseGain = _state switch
+        {
+            AircraftState.Takeoff or AircraftState.TakingOff =>
+                _liftoffSent ? 1.25 : 0.35,
+            AircraftState.Landing => 1.2,
+            AircraftState.FinalApproach or AircraftState.Final => 1.1,
+            AircraftState.GoAround => 1.1,
+            AircraftState.Climb => 1.0,
+            AircraftState.Downwind or AircraftState.Base => 0.8,
+            AircraftState.Cruise or AircraftState.Airborne => 0.55,
+            _ => 0.25
+        };
+        _turbulence.Update(dt, WindGustKt, heightAglFt,
+                           _currentSpeedKts, Profile, phaseGain);
+        CurrentWindKt = Math.Max(0,
+            WindSpeedKt + _turbulence.LongitudinalKt);
         var rel = (WindDirectionDeg + _gustDirState - _runwayHeading) * Math.PI / 180.0;
         HeadwindKt = CurrentWindKt * Math.Cos(rel);
         CrosswindKt = CurrentWindKt * Math.Sin(rel); // + = from the right
+        // Slow headwind mean: a fast drop against it is windshear.
+        _headwindSlowKt += (HeadwindKt - _headwindSlowKt) *
+                           (1.0 - Math.Exp(-dt / 5.0));
     }
 
-    // Airbus VAPP wind correction: 1/3 headwind, max 15 kt.
+    // VAPP wind correction: 1/3 of the steady headwind plus half
+    // the gust increment, capped at 15 kt total (context doc: Vapp
+    // = Vref + 5..15 for wind/gusts). The gust part is what keeps
+    // a lull in the flare from dropping the aircraft short.
     private double ApproachSpeedWithWind() =>
         Profile.ApproachSpeedKts + Math.Clamp(
             Math.Max(0, WindSpeedKt * Math.Cos(
-                (WindDirectionDeg - _runwayHeading) * Math.PI / 180.0)) / 3.0, 0, 15);
+                (WindDirectionDeg - _runwayHeading) * Math.PI / 180.0)) / 3.0
+            + WindGustKt * 0.5, 0, 15);
     private double _yawRateDegSec = 0;
     private double _steeringInputDeg = 0;   // nose-wheel / rudder demand
     private double _pitchRateApprox = 0;
@@ -1409,13 +1433,18 @@ public class AircraftManager
 
         // Progressive rotation: pitch rate itself ramps up from 0 to
         // 2.5 deg/s, so the nose eases up instead of snapping up.
-        if (_currentSpeedKts >= Profile.RotationSpeedKts && !_liftoffSent)
+        // Effective IAS breathes with the longitudinal gust: a head
+        // gust rotates/lifts the aircraft early, a lull makes it
+        // run longer. Emergent, per flight, no scripted scatter.
+        var effectiveIasKt = _currentSpeedKts +
+            Math.Clamp(_turbulence.LongitudinalKt, -6, 9) * 0.5;
+        if (effectiveIasKt >= Profile.RotationSpeedKts && !_liftoffSent)
         {
             _pitchRateDegPerSec = Math.Min(2.5, _pitchRateDegPerSec + 1.2 * dt);
             _currentPitch = Math.Min(11.0, _currentPitch + _pitchRateDegPerSec * dt);
         }
 
-        if (!_liftoffSent && _currentSpeedKts >= Profile.LiftoffSpeedKts && _currentPitch >= 9.5)
+        if (!_liftoffSent && effectiveIasKt >= Profile.LiftoffSpeedKts && _currentPitch >= 9.5)
         {
             // Break the ground lock with INITPOSITION, at the altitude the
             // aircraft visually already has (reference point above the
@@ -1437,8 +1466,7 @@ public class AircraftManager
             // instead of jumping, pitch follows slowly.
             // Gusts balloon/sink the climb: VS follows gust state.
             _verticalSpeedFpm = Approach(_verticalSpeedFpm,
-                1700.0 * Profile.ClimbFactor +
-                _gustState * WindGustKt * 45.0 * Profile.GustResponseFactor,
+                1700.0 * Profile.ClimbFactor + _turbulence.VerticalFpm,
                 280.0 * dt);
             _currentAlt += _verticalSpeedFpm / 60.0 * dt;
             // Never sink back below liftoff altitude in this state.
@@ -1795,7 +1823,15 @@ public class AircraftManager
         var remainingToAimM = TouchdownAimMeters - AlongTrackFromThreshold();
         var heightAglFt = _currentAlt - GroundPlaneAltitudeFt;
 
-        _currentSpeedKts = Approach(_currentSpeedKts, ApproachSpeedWithWind(), 4.0 * dt);
+        // IAS inertia: the speed chases VAPP plus the longitudinal
+        // gust with a lag, so a head gust first balloons the
+        // aircraft (energy) and only then bleeds off; a lull sinks
+        // it. Ground speed follows from IAS minus headwind as
+        // before, which is where touchdown dispersion comes from.
+        _currentSpeedKts = Approach(_currentSpeedKts,
+            ApproachSpeedWithWind() +
+            Math.Clamp(_turbulence.LongitudinalKt, -9, 12) * 0.6,
+            2.5 * dt);
         // Wings-level stabilization: the bank from the base turn must
         // be actively flown out on final, not carried to touchdown.
         _currentBank = Approach(_currentBank, 0, 6.0 * dt);
@@ -1812,8 +1848,8 @@ public class AircraftManager
                              Math.Tan(3.0 * Math.PI / 180.0) * 196.85;
         var targetVsFpm = Math.Clamp(
             feedForwardFpm + (glideAglFt - heightAglFt) * 6.0 +
-            _gustState * WindGustKt * 35.0 * Profile.GustResponseFactor,
-            -1200.0, 400.0);
+            _turbulence.VerticalFpm,
+            -1300.0, 500.0);
         _verticalSpeedFpm = Approach(_verticalSpeedFpm, targetVsFpm, 600.0 * dt);
         _currentAlt += _verticalSpeedFpm / 60.0 * dt;
         // A320 on final flies about 2.5 deg nose up, not nose down.
@@ -1822,8 +1858,27 @@ public class AircraftManager
         // Go-around triggers: runway occupied, or weather beyond
         // limits / unstable in gusts (missed approach). ATC-ordered
         // go-arounds come with the ATC module after V1.
-        var unstable = Math.Abs(_gustBurst) * Profile.GustResponseFactor > 12.0 ||
-                       Math.Abs(CrosswindKt) > Profile.Type.MaxCrosswindKts;
+        // Unstable = sustained exceedance, not one frame of noise:
+        // vertical gust, longitudinal gust, crosswind or tailwind
+        // beyond this type's limits. Extreme values trip at once.
+        var exceed = Math.Abs(_turbulence.VerticalFpm) > 550 ||
+                     Math.Abs(_turbulence.LongitudinalKt) > 14 ||
+                     Math.Abs(CrosswindKt) > Profile.Type.MaxCrosswindKts ||
+                     -HeadwindKt > Profile.Type.MaxTailwindKts;
+        // Only a crosswind far beyond the type limit trips at
+        // once; a single vertical-gust frame must not, or the
+        // Extreme preset would go around 100% of approaches
+        // (Monte Carlo, night audit) and never land.
+        var extreme = Math.Abs(CrosswindKt) >
+                      Profile.Type.MaxCrosswindKts + 8;
+        _unstableTimer = exceed
+            ? _unstableTimer + dt
+            : Math.Max(0, _unstableTimer - dt * 2.0);
+        var unstable = extreme || _unstableTimer > 2.2;
+        // Windshear: headwind collapsing against its 5 s mean.
+        // Escape is flown even below the 500 ft gate (but not in
+        // the flare itself), unlike ordinary weather go-arounds.
+        var windshearLossKt = _headwindSlowKt - HeadwindKt;
         // Anticipated separation: ATC lets a departure go with an
         // arrival on final; the arrival only goes around when it is
         // ~30 s from the threshold and the runway is still not free.
@@ -1844,11 +1899,21 @@ public class AircraftManager
             StartGoAround("runway occupied");
             return;
         }
+        _windshearTimer = windshearLossKt > 14
+            ? _windshearTimer + dt
+            : Math.Max(0, _windshearTimer - dt * 1.5);
+        if (_windshearTimer > 0.8 && heightAglFt is > 100 and < 1200)
+        {
+            StartGoAround(
+                $"windshear (headwind loss {windshearLossKt:F0} kt)");
+            return;
+        }
         if ((unstable && heightAglFt is >= 500 and < 1200) || notStabilized)
         {
             StartGoAround(notStabilized
                 ? $"not stabilized (cross {crossTrackM:F0} m, hdg err {headingErrorDeg:F0})"
-                : "weather/unstable");
+                : $"weather/unstable (vgust {_turbulence.VerticalFpm:F0} fpm, " +
+                  $"xwind {CrosswindKt:F0} kt)");
             return;
         }
 
@@ -1876,13 +1941,22 @@ public class AircraftManager
         _yawRateDegSec = Approach(_yawRateDegSec, 0, 4.0 * dt);
         SteerToRunwayCentreline(dt, maxYawRate: 2.0);
         MoveAlongHeading(dt, applyWind: true);
+        // Head gust in the flare = float; lull = drop-in. The
+        // speed target breathes with the gust, so touchdown point
+        // disperses emergently and the long-touchdown go-around
+        // below catches the bad tail of the distribution.
         _currentSpeedKts = Approach(_currentSpeedKts,
-            Profile.ApproachSpeedKts - 8.0, 2.0 * dt);
+            Profile.ApproachSpeedKts - 8.0 +
+            Math.Clamp(_turbulence.LongitudinalKt, -6, 9) * 0.5,
+            2.0 * dt);
 
         var targetPitch = Math.Clamp(5.0 - heightAglFt * 0.05, 2.5, 5.0);
         _currentPitch = Approach(_currentPitch, targetPitch, 1.5 * dt);
 
-        var flareSinkFpm = -Math.Max(130.0, 130.0 + heightAglFt * 11.0);
+        var flareSinkFpm = Math.Clamp(
+            -Math.Max(130.0, 130.0 + heightAglFt * 11.0) +
+            _turbulence.VerticalFpm * 0.7,
+            -750.0, -70.0);
         _verticalSpeedFpm = Approach(_verticalSpeedFpm, flareSinkFpm, 500.0 * dt);
         _currentAlt += _verticalSpeedFpm / 60.0 * dt;
 
@@ -1894,8 +1968,9 @@ public class AircraftManager
             var tdDist = AlongTrackFromThreshold();
             _logger.LogInformation(
                 "🛬 Touchdown {Dist:F0} m past threshold at {Speed:F0} kt, " +
-                "bank {Bank:F1}°", tdDist,
-                _currentSpeedKts, _currentBank + _windBankDeg);
+                "bank {Bank:F1}°, drift {Drift:F0} m, vgust {Vgust:F0} fpm",
+                tdDist, _currentSpeedKts, _currentBank + _windBankDeg,
+                _lateralDriftM, _turbulence.VerticalFpm);
             // Long touchdown / cannot stop in remaining runway:
             // go around from the runway instead of overrunning.
             // Decided before spoilers/reverse deploy. Stopping
@@ -1954,13 +2029,12 @@ public class AircraftManager
         // TOGA: pitch to 15 deg progressively, VS builds to ~2200 fpm,
         // gear up with positive climb, flaps retract in stages. Wind
         // keeps pushing; crab/bank stabilization applies as in climb.
-        MoveAlongHeading(dt);
+        MoveAlongHeading(dt, applyWind: true);
         SteerToRunwayCentreline(dt, maxYawRate: 3.0);
         _currentSpeedKts = Approach(_currentSpeedKts, 165.0, 6.0 * dt);
         _currentPitch = Approach(_currentPitch, 15.0, 1.2 * dt);
         _verticalSpeedFpm = Approach(_verticalSpeedFpm,
-            2200.0 * Profile.ClimbFactor +
-            _gustState * WindGustKt * 45.0 * Profile.GustResponseFactor,
+            2200.0 * Profile.ClimbFactor + _turbulence.VerticalFpm,
             500.0 * dt);
         _currentAlt += _verticalSpeedFpm / 60.0 * dt;
 
@@ -2436,14 +2510,26 @@ public class AircraftManager
         // No visual bank on the ground: aileron into wind is a control
         // surface, not a wing dip. Parked/taxi/static stay level.
         var heightAgl = Math.Max(0.0, _currentAlt - GroundPlaneAltitudeFt);
+        // Crab approach is wings-level; only in the flare does the
+        // pilot trade crab for wing-low into wind (decrab), fading
+        // to level at touchdown so the gear takes no side load.
+        // (The old -Crosswind term banked AWAY from the wind.)
+        var wingLowDeg = _state == AircraftState.Landing
+            ? Math.Clamp(CrosswindKt * 0.18, -5, 5) *
+              Math.Clamp(1.0 - heightAgl / 50.0, 0, 1)
+            : 0.0;
         var bankTarget = airborne
-            ? Math.Clamp(-CrosswindKt * 0.06 +
-                _gustState * WindGustKt * 0.25 * Profile.GustResponseFactor, -6, 6)
+            ? Math.Clamp(wingLowDeg + _turbulence.RollDisturbanceDeg,
+                         -7, 7)
               * Math.Clamp(heightAgl / 200.0, 0.15, 1.0)
             : 0.0;
-        _windBankDeg = Approach(_windBankDeg, bankTarget, 3.0 * _lastDt);
+        // Correction lag: the disturbance arrives first, the pilot
+        // (this Approach) visibly wins it back over ~1 s, slower
+        // in a widebody than in a regional jet.
+        _windBankDeg = Approach(_windBankDeg, bankTarget,
+            (2.0 + 2.5 * Profile.RollResponseFactor) * _lastDt);
         _windPitchDeg = Approach(_windPitchDeg,
-            airborne ? _gustState * WindGustKt * 0.12 * Profile.GustResponseFactor : 0,
+            airborne ? _turbulence.PitchDisturbanceDeg : 0,
             3.0 * _lastDt);
 
         // Lateral drift: crosswind + bursts push the aircraft sideways
@@ -2451,13 +2537,25 @@ public class AircraftManager
         // centreline steering slowly wins it back.
         if (airborne)
         {
-            var driftRate = (CrosswindKt * 0.25 +
-            _gustBurst * 0.9 * Profile.GustResponseFactor) * 0.514444;
-            _lateralDriftM += driftRate * 0.016;
-            _lateralDriftM *= Math.Exp(-0.016 / 6.0); // pilot correction
-            _lateralDriftM = Math.Clamp(_lateralDriftM, -60, 60);
+            // Wind FROM the right pushes the aircraft LEFT
+            // (downwind): the old sign drifted it into the wind.
+            // Real dt, not a fixed 16 ms, so frame rate cannot
+            // change the physics; centreline steering wins it back.
+            var driftRateMs = (-CrosswindKt * 0.18 -
+                _turbulence.LateralKt * 0.55 *
+                Profile.RollResponseFactor) * 0.514444;
+            _lateralDriftM += driftRateMs * _lastDt;
+            _lateralDriftM *= Math.Exp(-_lastDt / 6.0);
+            _lateralDriftM = Math.Clamp(_lateralDriftM, -30, 30);
         }
-        else _lateralDriftM = 0;
+        else
+        {
+            // Never snap to zero at touchdown: that was a sideways
+            // teleport of up to 60 m in one frame. Rollout steering
+            // absorbs the offset over ~1.5 s instead.
+            _lateralDriftM *= Math.Exp(-_lastDt / 1.5);
+            if (Math.Abs(_lateralDriftM) < 0.05) _lateralDriftM = 0;
+        }
         var driftHdg = (_currentHeading + 90) * Math.PI / 180.0;
         var driftLat = _currentLat + _lateralDriftM / 111320.0 * Math.Cos(driftHdg);
         var driftLon = _currentLon + _lateralDriftM /
@@ -2503,8 +2601,8 @@ public class AircraftManager
             ? Math.Sin((DateTime.UtcNow - _stateEntryTime).TotalSeconds * 2.2)
             : 0.0;
         var aileronDeg = Math.Clamp(
-            -_currentBank * 2.5 + _yawRateDegSec * 8.0 +
-            checkPhase * 18.0, -25, 25);
+            -_currentBank * 2.5 - _windBankDeg * 2.0 +
+            _yawRateDegSec * 8.0 + checkPhase * 18.0, -25, 25);
         var elevatorDeg = Math.Clamp(
             _pitchRateApprox * 12.0 + checkPhase * 14.0, -20, 25);
         var rudderDeg = airborne

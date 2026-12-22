@@ -41,7 +41,7 @@ public class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 121;
+    private const int TestNumber = 122;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -98,7 +98,30 @@ public class ProgramH4
     private static readonly Dictionary<uint, (double Lat, double Lon, DateTime Seen)> _simTraffic = new();
     private static readonly Dictionary<uint, Ellipse> _trafficMarkers = new();
     private static Polyline? _routeLine;
+    private static Polyline? _routeCasing;
     private static Polyline? _lineupLine;
+    private static Polyline? _lineupCasing;
+    private static readonly List<TextBlock> _runwayLabels = new();
+
+    // GSX-style dark palette. Route/marker colours are Jon's and do
+    // not change: orange taxi, thin yellow line-up, grey arrival,
+    // red ours, green selected, yellow other sim traffic.
+    private static readonly SolidColorBrush UiBg =
+        new(Color.FromRgb(24, 26, 31));
+    private static readonly SolidColorBrush UiPanel =
+        new(Color.FromRgb(32, 35, 42));
+    private static readonly SolidColorBrush UiCard =
+        new(Color.FromRgb(40, 44, 54));
+    private static readonly SolidColorBrush UiBorder =
+        new(Color.FromRgb(62, 68, 82));
+    private static readonly SolidColorBrush UiText =
+        new(Color.FromRgb(232, 235, 240));
+    private static readonly SolidColorBrush UiMuted =
+        new(Color.FromRgb(158, 166, 180));
+    private static readonly SolidColorBrush UiAccent =
+        new(Color.FromRgb(64, 170, 255));
+    private static readonly SolidColorBrush RouteCasingBrush =
+        new(Color.FromArgb(170, 12, 12, 14));
     private static Polyline? _flightPlanLine;
     private static Polyline? _arrivalLine;
     private static string _sessionLogPath = "";
@@ -278,13 +301,22 @@ public class ProgramH4
             _simConnect.Start();
 
             var app = new Application();
-            var window = new Window { Title = $"TrafficBrain {Stage} - Test {TestNumber}", Width = 1000, Height = 700 };
+            var window = new Window
+            {
+                Title = $"TrafficBrain {Stage} - Test {TestNumber}",
+                Width = 1280, Height = 800,
+                MinWidth = 980, MinHeight = 640,
+                Background = UiBg,
+                Foreground = UiText,
+                FontFamily = new FontFamily("Segoe UI")
+            };
+            ApplyDarkTheme(window);
 
-            var mainGrid = new Grid();
+            var mainGrid = new Grid { Background = UiBg };
             mainGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(400) });
             mainGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            var leftPanel = new StackPanel { Margin = new Thickness(20) };
+            var leftPanel = new StackPanel { Margin = new Thickness(16), Background = UiPanel };
 
             var statusText = new TextBlock
             {
@@ -298,6 +330,8 @@ public class ProgramH4
                        "Waiting for SimConnect...",
                 TextWrapping = TextWrapping.Wrap,
                 FontSize = 11,
+                FontFamily = new FontFamily("Consolas"),
+                Foreground = UiMuted,
                 Margin = new Thickness(0, 0, 0, 10)
             };
 
@@ -306,6 +340,7 @@ public class ProgramH4
                 Text = "State: Not started",
                 FontSize = 13,
                 FontWeight = FontWeights.Bold,
+                Foreground = UiAccent,
                 Margin = new Thickness(0, 10, 0, 10)
             };
 
@@ -392,7 +427,14 @@ public class ProgramH4
             var icaoButton = MakeButton("✈ Cargar aeropuerto");
             icaoButton.Click += (s, e) =>
             {
-                _airportIdent = icaoBox.Text.Trim().ToUpperInvariant();
+                var ident = icaoBox.Text.Trim().ToUpperInvariant();
+                if (ident.Length == 0) return;
+                _airportIdent = ident;
+                // Force the new layout to replace the old graph:
+                // ApplyFacilityLayout ignores duplicates while a
+                // graph is active.
+                _taxiGraph = null;
+                _runwayGraph = null;
                 Log.Information("✈ Manual airport {Ident}", _airportIdent);
                 _simConnect?.RequestAirportFacilityData(_airportIdent);
             };
@@ -482,7 +524,7 @@ public class ProgramH4
             var spawnTitle = new TextBlock
             {
                 Text = "STATIC SPAWN TEST",
-                FontSize = 12, FontWeight = FontWeights.Bold,
+                FontSize = 12, FontWeight = FontWeights.Bold, Foreground = UiAccent,
                 Margin = new Thickness(0, 14, 0, 6)
             };
             leftPanel.Children.Add(spawnTitle);
@@ -503,7 +545,7 @@ public class ProgramH4
             var fleetTitle = new TextBlock
             {
                 Text = "AIRCRAFT (select + delete)",
-                FontSize = 12, FontWeight = FontWeights.Bold,
+                FontSize = 12, FontWeight = FontWeights.Bold, Foreground = UiAccent,
                 Margin = new Thickness(0, 10, 0, 6)
             };
             leftPanel.Children.Add(fleetTitle);
@@ -562,7 +604,7 @@ public class ProgramH4
             var lightsTitle = new TextBlock
             {
                 Text = "LIGHTS TEST (click cycles)",
-                FontSize = 12, FontWeight = FontWeights.Bold,
+                FontSize = 12, FontWeight = FontWeights.Bold, Foreground = UiAccent,
                 Margin = new Thickness(0, 14, 0, 6)
             };
             leftPanel.Children.Add(lightsTitle);
@@ -612,7 +654,7 @@ public class ProgramH4
             var windTitle = new TextBlock
             {
                 Text = "VIENTO / WIND",
-                FontSize = 12, FontWeight = FontWeights.Bold,
+                FontSize = 12, FontWeight = FontWeights.Bold, Foreground = UiAccent,
                 Margin = new Thickness(0, 14, 0, 6)
             };
             leftPanel.Children.Add(windTitle);
@@ -684,7 +726,7 @@ public class ProgramH4
             var systemsTitle = new TextBlock
             {
                 Text = "SYSTEMS TEST",
-                FontSize = 12, FontWeight = FontWeights.Bold,
+                FontSize = 12, FontWeight = FontWeights.Bold, Foreground = UiAccent,
                 Margin = new Thickness(0, 14, 0, 6)
             };
             leftPanel.Children.Add(systemsTitle);
@@ -738,21 +780,60 @@ public class ProgramH4
 
             var mapBorder = new Border
             {
-                Background = new SolidColorBrush(Color.FromRgb(30, 30, 30)),
-                BorderBrush = Brushes.Gray,
+                Background = UiBg,
+                BorderBrush = UiBorder,
                 BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(6),
                 Margin = new Thickness(10)
             };
 
             _mapCanvas = new Canvas
             {
-                Background = new SolidColorBrush(Color.FromRgb(40, 40, 40)),
+                Background = new SolidColorBrush(Color.FromRgb(18, 20, 24)),
                 ClipToBounds = true
             };
             _worldLayer = new Canvas();
             _mapCanvas.Children.Add(_worldLayer);
 
-            mapBorder.Child = _mapCanvas;
+            // Screen-space overlays (legend + north): siblings of the
+            // map canvas, so pan/zoom/follow never moves them and the
+            // map mouse handlers stay exactly as they were.
+            var mapHost = new Grid();
+            mapHost.Children.Add(_mapCanvas);
+            var legend = new Border
+            {
+                Background = new SolidColorBrush(
+                    Color.FromArgb(205, 24, 26, 31)),
+                BorderBrush = UiBorder,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(10, 7, 10, 7),
+                Margin = new Thickness(10),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Top,
+                IsHitTestVisible = false,
+                Child = new TextBlock
+                {
+                    FontSize = 11,
+                    Foreground = UiText,
+                    Text = "— taxi   — line-up   — llegada\n" +
+                           "● seleccionado   ● TrafficBrain   ● otro tráfico"
+                }
+            };
+            mapHost.Children.Add(legend);
+            var north = new TextBlock
+            {
+                Text = "N ↑",
+                FontSize = 13,
+                FontWeight = FontWeights.Bold,
+                Foreground = UiText,
+                Margin = new Thickness(10),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Top,
+                IsHitTestVisible = false
+            };
+            mapHost.Children.Add(north);
+            mapBorder.Child = mapHost;
             Grid.SetColumn(mapBorder, 1);
             mainGrid.Children.Add(mapBorder);
 
@@ -789,7 +870,10 @@ public class ProgramH4
                 // facility definition is registered; asking earlier
                 // silently returns nothing and, with no database
                 // fallback, leaves no map and no graph.
-                _simConnect?.RequestAirportFacilityData(_airportIdent);
+                if (_airportIdent.Length == 0)
+                    _simConnect?.RequestNearbyAirports();
+                else
+                    _simConnect?.RequestAirportFacilityData(_airportIdent);
                 window.Dispatcher.Invoke(() =>
                 {
                     SetPhaseButtonsEnabled(true);
@@ -803,6 +887,30 @@ public class ProgramH4
             // replaces the Little Navmap taxi graph with the sim's
             // own taxi points/paths/parkings/names, the graph real
             // taxi routing runs on, add-on scenery included.
+            _simConnect.AirportListReceived += airports =>
+            {
+                // Auto-detect: nearest airport to the user wins, but
+                // only if Jon is actually at/near it; otherwise leave
+                // the manual ICAO box as the way in.
+                if (!_userPosition.HasValue || airports.Count == 0)
+                    return;
+                var (uLat, uLon) = _userPosition.Value;
+                var best = airports
+                    .Select(a => (a.Ident, Km: Math.Sqrt(
+                        Math.Pow((a.Lat - uLat) * 111.32, 2) +
+                        Math.Pow((a.Lon - uLon) * 111.32 *
+                            Math.Cos(uLat * Math.PI / 180.0), 2))))
+                    .OrderBy(a => a.Km).First();
+                Log.Information(
+                    "✈ Auto-detect nearest: {Ident} at {Km:F1} km",
+                    best.Ident, best.Km);
+                if (best.Km > 25.0 || best.Ident == _airportIdent)
+                    return;
+                _airportIdent = best.Ident;
+                _taxiGraph = null;
+                _runwayGraph = null;
+                _simConnect.RequestAirportFacilityData(_airportIdent);
+            };
             _simConnect.FacilityLayoutReceived += layout =>
             {
                 try { ApplyFacilityLayout(layout); }
@@ -846,14 +954,19 @@ public class ProgramH4
             {
                 if (_taxiGraph != null)
                 {
-                    layoutRetryTimer.Stop();
+                    // Keep ticking: a later manual airport load
+                    // still needs its retries.
                     return;
                 }
                 if (_simConnect is { IsConnected: true })
                 {
                     Log.Information(
                         "🏢 Facility layout not received yet, asking again");
-                    _simConnect.RequestAirportFacilityData(_airportIdent);
+                    if (_airportIdent.Length == 0)
+                        _simConnect.RequestNearbyAirports();
+                    else
+                        _simConnect.RequestAirportFacilityData(
+                            _airportIdent);
                 }
             };
             layoutRetryTimer.Start();
@@ -1275,9 +1388,17 @@ public class ProgramH4
                 if (sidPlan != null)
                     Log.Information("🧭 Flying real SID {Sid} RWY {Rwy}",
                         sidPlan.Name, RunwayDesignator(rwy));
+                // Plan for this aircraft at this load, not the
+                // generic A320 default: speeds, weights, seats
+                // and climb gradient in the plan/OFP/guidance
+                // follow the instance that is about to fly.
                 var flightPlan = FlightPlanEngine.Create(
                     new FlightPlanRequest(
                         planAirport, planAirport, planRunway, planRunway,
+                        Performance:
+                            AircraftPerformanceProfile.FromInstance(
+                                aircraft),
+                        PayloadKg: aircraft.Load.PayloadKg,
                         DepartureProcedure: sidPlan));
                 m.SetFlightPlan(flightPlan);
                 m.DepartureTime = DateTime.Now;
@@ -2228,6 +2349,8 @@ public class ProgramH4
             var (x, y) = ToWorldMeters(n.Latitude, n.Longitude);
             return new Point(x, y);
         }));
+        if (_lineupCasing != null)
+            _lineupCasing.Points = _lineupLine.Points;
     }
 
     private static List<TaxiNode> AppendRunwayEntry(
@@ -3040,6 +3163,82 @@ public class ProgramH4
                 -(lat - _originLat) * 111320.0);
     }
 
+    // GSX-style dark theme via implicit styles on the window: every
+    // existing control picks it up without touching handlers, layout
+    // or the confirmed map colours. No external packages, no XAML.
+    private static void ApplyDarkTheme(Window window)
+    {
+        Style MakeStyle(Type target,
+            params (DependencyProperty Prop, object Value)[] setters)
+        {
+            var style = new Style(target);
+            foreach (var (prop, value) in setters)
+                style.Setters.Add(new Setter(prop, value));
+            return style;
+        }
+
+        var button = MakeStyle(typeof(Button),
+            (Control.BackgroundProperty, UiCard),
+            (Control.ForegroundProperty, UiText),
+            (Control.BorderBrushProperty, UiBorder),
+            (Control.BorderThicknessProperty, new Thickness(1)),
+            (Control.PaddingProperty, new Thickness(6, 3, 6, 3)),
+            (Control.FontWeightProperty, FontWeights.SemiBold),
+            (FrameworkElement.CursorProperty,
+                System.Windows.Input.Cursors.Hand));
+        button.Triggers.Add(new Trigger
+        {
+            Property = UIElement.IsMouseOverProperty,
+            Value = true,
+            Setters =
+            {
+                new Setter(Control.BackgroundProperty,
+                    new SolidColorBrush(Color.FromRgb(52, 58, 72))),
+                new Setter(Control.BorderBrushProperty, UiAccent)
+            }
+        });
+        button.Triggers.Add(new Trigger
+        {
+            Property = UIElement.IsEnabledProperty,
+            Value = false,
+            Setters =
+            {
+                new Setter(Control.ForegroundProperty, UiMuted),
+                new Setter(UIElement.OpacityProperty, 0.55)
+            }
+        });
+        window.Resources[typeof(Button)] = button;
+
+        window.Resources[typeof(TextBlock)] = MakeStyle(
+            typeof(TextBlock),
+            (TextBlock.ForegroundProperty, UiText));
+        window.Resources[typeof(CheckBox)] = MakeStyle(
+            typeof(CheckBox),
+            (Control.ForegroundProperty, UiText));
+        window.Resources[typeof(ComboBox)] = MakeStyle(
+            typeof(ComboBox),
+            (Control.BackgroundProperty, UiCard),
+            (Control.ForegroundProperty, UiText),
+            (Control.BorderBrushProperty, UiBorder));
+        window.Resources[typeof(TextBox)] = MakeStyle(
+            typeof(TextBox),
+            (Control.BackgroundProperty, UiCard),
+            (Control.ForegroundProperty, UiText),
+            (Control.BorderBrushProperty, UiBorder),
+            (Control.PaddingProperty, new Thickness(4, 2, 4, 2)));
+        window.Resources[typeof(ListBox)] = MakeStyle(
+            typeof(ListBox),
+            (Control.BackgroundProperty, UiCard),
+            (Control.ForegroundProperty, UiText),
+            (Control.BorderBrushProperty, UiBorder));
+        window.Resources[typeof(ToolTip)] = MakeStyle(
+            typeof(ToolTip),
+            (Control.BackgroundProperty, UiPanel),
+            (Control.ForegroundProperty, UiText),
+            (Control.BorderBrushProperty, UiAccent),
+            (Control.PaddingProperty, new Thickness(8, 5, 8, 5)));
+    }
+
     private static void BuildMap()
     {
         if (_worldLayer == null || _mapBuilt ||
@@ -3050,11 +3249,12 @@ public class ProgramH4
         // Real satellite map under the airport drawing (Esri World
         // Imagery tiles, cached by WPF). If there is no internet the
         // dark background and the taxi drawing still work.
-        _tileLayer = new Canvas { Opacity = 0.85 };
+        _tileLayer = new Canvas { Opacity = 0.92 };
         _worldLayer.Children.Add(_tileLayer);
         _mapLines.Clear();
         _runwayCentrelines.Clear();
         _parkingMarkers.Clear();
+        _runwayLabels.Clear();
 
         // Runways: primary/secondary end pairs, 45 m wide with centreline.
         for (var i = 0; i + 1 < _runwayEnds.Count; i += 2)
@@ -3079,6 +3279,23 @@ public class ProgramH4
             };
             _runwayCentrelines.Add(centreline);
             _worldLayer.Children.Add(centreline);
+            // Designator label at each threshold, screen-sized via
+            // RefreshStrokeThicknesses like every other map stroke.
+            foreach (var end in new[] { _runwayEnds[i], _runwayEnds[i + 1] })
+            {
+                var (lx, ly) = ToWorldMeters(end.Lat, end.Lon);
+                var label = new TextBlock
+                {
+                    Text = RunwayDesignator(end),
+                    Foreground = Brushes.White,
+                    Background = RouteCasingBrush,
+                    FontWeight = FontWeights.Bold,
+                    Tag = (lx, ly),
+                    IsHitTestVisible = false
+                };
+                _runwayLabels.Add(label);
+                _worldLayer.Children.Add(label);
+            }
         }
 
         if (_taxiEdges != null && _taxiNodes != null)
@@ -3124,6 +3341,16 @@ public class ProgramH4
             }
         }
 
+        // Dark casing under each route so orange/yellow stay readable
+        // over bright satellite tiles; colours themselves unchanged.
+        _routeCasing = new Polyline
+        {
+            Stroke = RouteCasingBrush,
+            StrokeThickness = 4.5 / _pixelsPerMeter,
+            StrokeLineJoin = PenLineJoin.Round,
+            IsHitTestVisible = false
+        };
+        _worldLayer.Children.Add(_routeCasing);
         _routeLine = new Polyline
         {
             Stroke = Brushes.Orange,
@@ -3131,10 +3358,19 @@ public class ProgramH4
             StrokeLineJoin = PenLineJoin.Round
         };
         _worldLayer.Children.Add(_routeLine);
+        _lineupCasing = new Polyline
+        {
+            Stroke = RouteCasingBrush,
+            StrokeThickness = 3.6 / _pixelsPerMeter,
+            StrokeLineJoin = PenLineJoin.Round,
+            IsHitTestVisible = false
+        };
+        _worldLayer.Children.Add(_lineupCasing);
         _lineupLine = new Polyline
         {
             Stroke = Brushes.Yellow,
-            StrokeThickness = 2.5 / _pixelsPerMeter,
+            // Thinner than the taxi route, as Jon asked.
+            StrokeThickness = 1.8 / _pixelsPerMeter,
             StrokeLineJoin = PenLineJoin.Round
         };
         _worldLayer.Children.Add(_lineupLine);
@@ -3291,6 +3527,8 @@ public class ProgramH4
                 var (x, y) = ToWorldMeters(n.Latitude, n.Longitude);
                 return new Point(x, y);
             }));
+        if (_routeCasing != null)
+            _routeCasing.Points = _routeLine.Points;
     }
 
     private static void DrawArrivalRoute(List<TaxiNode> path)
@@ -3331,6 +3569,10 @@ public class ProgramH4
         _lastLineUpPath = null;
         if (_lineupLine != null)
             _lineupLine.Points = new PointCollection();
+        if (_lineupCasing != null)
+            _lineupCasing.Points = new PointCollection();
+        if (_routeCasing != null)
+            _routeCasing.Points = new PointCollection();
         _lastRoutePath = null;
         _lastFlightPlan = null;
         _lastArrivalPath = null;
@@ -3391,12 +3633,27 @@ public class ProgramH4
             Canvas.SetLeft(marker, x - size / 2);
             Canvas.SetTop(marker, y - size / 2);
         }
+        if (_routeCasing != null)
+            _routeCasing.StrokeThickness = 4.5 / _pixelsPerMeter;
         if (_routeLine != null)
             _routeLine.StrokeThickness = 2.5 / _pixelsPerMeter;
+        if (_lineupCasing != null)
+            _lineupCasing.StrokeThickness = 3.6 / _pixelsPerMeter;
         if (_lineupLine != null)
-            _lineupLine.StrokeThickness = 2.5 / _pixelsPerMeter;
+            _lineupLine.StrokeThickness = 1.8 / _pixelsPerMeter;
         if (_flightPlanLine != null)
             _flightPlanLine.StrokeThickness = 2.0 / _pixelsPerMeter;
+        // Was missing here: the grey arrival line kept its build-time
+        // thickness at every zoom (same bug as the yellow line, T99).
+        if (_arrivalLine != null)
+            _arrivalLine.StrokeThickness = 1.2 / _pixelsPerMeter;
+        foreach (var label in _runwayLabels)
+        {
+            if (label.Tag is not (double lx, double ly)) continue;
+            label.FontSize = 13.0 / _pixelsPerMeter;
+            Canvas.SetLeft(label, lx + 18.0 / _pixelsPerMeter);
+            Canvas.SetTop(label, ly - 8.0 / _pixelsPerMeter);
+        }
         foreach (var marker in _fireTruckMarkers)
         {
             if (marker.Tag is not (double x, double y)) continue;
@@ -3539,7 +3796,18 @@ public class ProgramH4
                 var (fx, fy) = ToWorldMeters(pos.Lat, pos.Lon);
                 Canvas.SetLeft(dot, fx - markerSize / 2);
                 Canvas.SetTop(dot, fy - markerSize / 2);
-                dot.ToolTip = fm.Callsign;
+                dot.ToolTip =
+                    $"{fm.Callsign} · {fm.Profile.Type.IcaoType}\n" +
+                    $"{fm.RouteFrom} → {fm.RouteTo} · {fm.GetState()}\n" +
+                    $"{fm.GetSpeedKts():F0} kt · {fm.GetAltitudeFt():F0} ft · " +
+                    $"hdg {fm.GetHeading():F0}°";
+            }
+            // Drop markers of aircraft that left the fleet.
+            foreach (var stale in _fleetMarkers.Keys
+                         .Where(k => !_fleet.Contains(k)).ToList())
+            {
+                _worldLayer.Children.Remove(_fleetMarkers[stale]);
+                _fleetMarkers.Remove(stale);
             }
             // Other sim traffic: yellow dots.
             List<KeyValuePair<uint, (double Lat, double Lon, DateTime Seen)>> traffic;

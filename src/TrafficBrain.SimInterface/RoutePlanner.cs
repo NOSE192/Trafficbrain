@@ -102,7 +102,11 @@ public sealed class RoutePlanner(RpINavData nav)
 
         var legs = new List<RpLeg> { rwy };
         foreach (var l in (sid?.Legs ?? []).Concat(middle).Concat(star?.Legs ?? []).Concat(app.Legs))
-            if (legs[^1].Name != l.Name) legs.Add(l);
+            // Drop only a true duplicate (same fix repeated at a
+            // procedure join), not a same-named fix elsewhere.
+            if (legs[^1].Name != l.Name ||
+                RpGeo.Nm(legs[^1].Pos, l.Pos) > 0.1)
+                legs.Add(l);
 
         return new(q.Callsign, q.Origin, q.Destination, q.Alternate, q.EtdUtc, dep.Ident, arr.Ident,
             sid?.Name, star?.Name, string.Join(' ', route.Where(s => s != null)), legs, app, warn);
@@ -151,18 +155,27 @@ public sealed class RoutePlanner(RpINavData nav)
         ap.Runways.Select(r => (r, c: Components(r, w)))
             .Where(x => -x.c.Head <= ac.MaxTailwindKt && x.c.Cross <= ac.MaxCrosswindKt
                         && x.r.LengthM >= RequiredM(ac, x.r, x.c.Head, kg, takeoff, wet))
-            .OrderByDescending(x => Math.Round(x.c.Head)).ThenByDescending(x => x.r.LengthM)
+            // Best headwind first (rounded, so 1 kt does not beat a
+            // much calmer crosswind), then least crosswind, then
+            // longest runway.
+            .OrderByDescending(x => Math.Round(x.c.Head))
+            .ThenBy(x => x.c.Cross).ThenByDescending(x => x.r.LengthM)
             .Select(x => x.r).FirstOrDefault()
         ?? throw new InvalidOperationException($"{ap.Icao}: ninguna pista válida para {ac.Type}");
 
     static RpApproachPlan BuildApproach(RpAirport ap, RpRunway r, RpWind? w, RpPlanRequest q)
     {
         var head = Components(r, w).Head;
+        // Vapp additive: half the headwind component, 5-15 kt.
+        var additive = Math.Clamp(head / 2, 5, 15);
         var vapp = (int)Math.Round(q.Aircraft.VrefKt * Math.Sqrt(q.LdwKg / q.Aircraft.MlwKg)
-                                   + Math.Clamp(head / 2, 5, 15));
+                                   + additive);
         var aim = Math.Clamp(r.LengthM * .15, 150, 300);
         var limit = Math.Min(900, r.LengthM / 3);
-        var gs = (vapp - 5 - head) * .514444; // m/s en la toma
+        // Touchdown ground speed: the additive is bled off in the
+        // flare, so subtract the additive actually used, not a
+        // fixed 5 kt (with 30 kt headwind the old roll was long).
+        var gs = Math.Max(20, vapp - additive - head) * .514444;
         var roll = gs * 2 + gs * gs / (2 * (q.WetRunway ? 1.7 : 2.5));
         var margin = r.LengthM - aim - roll;
 
@@ -197,7 +210,10 @@ public sealed class RoutePlanner(RpINavData nav)
             if (r.LengthM - td < app.GroundRollM) return "FRENADA_INSUFICIENTE";
         }
         var (head, cross) = Components(r, wind);
-        if (runwayOccupied && aglFt < 200) return "PISTA_OCUPADA";
+        // ~30 s from the threshold at approach speed (Jon's rule):
+        // 200 ft AGL on a 3-degree path is only ~14 s out, too
+        // late to start the go-around decision.
+        if (runwayOccupied && aglFt < 400) return "PISTA_OCUPADA";
         if (aglFt < 500 && (cross > ac.MaxCrosswindKt || -head > ac.MaxTailwindKt))
             return "VIENTO_FUERA_DE_LIMITES";
         return null;

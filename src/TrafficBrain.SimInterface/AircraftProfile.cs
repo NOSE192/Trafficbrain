@@ -35,7 +35,11 @@ public sealed record AircraftTypeProfile(
     double ApproachSpeedAtReferenceKts,
     double CruiseMach,
     double MaxCrosswindKts,
-    double MaxTailwindKts)
+    double MaxTailwindKts,
+    // Real wing area when known (FSLTL profiles will supply it);
+    // 0 = estimate from span. Wing loading drives gust response,
+    // so this must not cancel out the way span^2 did before.
+    double WingAreaSquareMeters = 0)
 {
     /// ICAO aerodrome code letter from wingspan: A <15 m, B <24,
     /// C <36, D <52, E <65, F <80. A320 is C, A380 is F.
@@ -88,7 +92,8 @@ public sealed record AircraftTypeProfile(
         ReferenceLandingWeightKg: 60000,
         RotationSpeedAtReferenceKts: 145,
         ApproachSpeedAtReferenceKts: 138,
-        CruiseMach: 0.78, MaxCrosswindKts: 38, MaxTailwindKts: 10);
+        CruiseMach: 0.78, MaxCrosswindKts: 38, MaxTailwindKts: 10,
+        WingAreaSquareMeters: 122.6);
 
     public static AircraftTypeProfile A380 => new(
         "A388", "Airbus A380-800", "Generic", "EU",
@@ -100,7 +105,8 @@ public sealed record AircraftTypeProfile(
         ReferenceLandingWeightKg: 360000,
         RotationSpeedAtReferenceKts: 155,
         ApproachSpeedAtReferenceKts: 145,
-        CruiseMach: 0.85, MaxCrosswindKts: 40, MaxTailwindKts: 10);
+        CruiseMach: 0.85, MaxCrosswindKts: 40, MaxTailwindKts: 10,
+        WingAreaSquareMeters: 845.0);
 
     public static AircraftTypeProfile B737800 => new(
         "B738", "Boeing 737-800", "Generic", "US",
@@ -112,7 +118,8 @@ public sealed record AircraftTypeProfile(
         ReferenceLandingWeightKg: 58000,
         RotationSpeedAtReferenceKts: 147,
         ApproachSpeedAtReferenceKts: 140,
-        CruiseMach: 0.785, MaxCrosswindKts: 36, MaxTailwindKts: 10);
+        CruiseMach: 0.785, MaxCrosswindKts: 36, MaxTailwindKts: 10,
+        WingAreaSquareMeters: 125.0);
 
     public static AircraftTypeProfile E190 => new(
         "E190", "Embraer E190", "Generic", "BR",
@@ -124,7 +131,8 @@ public sealed record AircraftTypeProfile(
         ReferenceLandingWeightKg: 40000,
         RotationSpeedAtReferenceKts: 138,
         ApproachSpeedAtReferenceKts: 130,
-        CruiseMach: 0.78, MaxCrosswindKts: 32, MaxTailwindKts: 10);
+        CruiseMach: 0.78, MaxCrosswindKts: 32, MaxTailwindKts: 10,
+        WingAreaSquareMeters: 92.5);
 }
 
 /// One flight's load: passengers, bags, cargo, catering and fuel.
@@ -201,20 +209,41 @@ public sealed record AircraftInstance(
     public double ClimbFactor => Math.Clamp(
         Type.ReferenceTakeoffWeightKg / TakeoffWeightKg, 0.75, 1.25);
 
-    /// Gust response follows wing loading: the same gust moves a
-    /// light, lightly loaded aircraft more than a heavy one, and the
-    /// same aircraft less when it carries more passengers and fuel.
-    public double GustResponseFactor
-    {
-        get
-        {
-            var wingLoading = LandingWeightKg /
-                Math.Max(20.0, Type.WingspanMeters * Type.WingspanMeters * 0.09);
-            var reference = Type.ReferenceLandingWeightKg /
-                Math.Max(20.0, Type.WingspanMeters * Type.WingspanMeters * 0.09);
-            return Math.Clamp(reference / wingLoading, 0.6, 1.6);
-        }
-    }
+    /// Wing area: real value when the profile supplies it, else a
+    /// span/aspect-ratio estimate (AR ~9.8 for a typical airliner).
+    public double WingAreaSquareMeters => Type.WingAreaSquareMeters > 0
+        ? Type.WingAreaSquareMeters
+        : Type.WingspanMeters * Type.WingspanMeters / 9.8;
+
+    /// Real wing loading at landing weight, kg/m2. A320 ~490,
+    /// B738 ~465, E190 ~430, A380 ~425, a C172 ~65: this spread is
+    /// what makes types ride gusts differently. (The old factor
+    /// divided by span^2 in numerator and denominator, which
+    /// cancelled: every type responded identically at equal load
+    /// fraction. Found in the 2026-12-22 night audit.)
+    public double WingLoadingKgPerSquareMeter =>
+        LandingWeightKg / Math.Max(8.0, WingAreaSquareMeters);
+
+    /// Vertical gust response: delta-n from a gust is inversely
+    /// proportional to wing loading. Normalised so a typical A320
+    /// at typical landing weight is ~1.0; the same aircraft light
+    /// responds more, heavy less, a light GA type much more.
+    public double VerticalGustFactor => Math.Clamp(
+        Math.Sqrt(490.0 / Math.Max(40.0, WingLoadingKgPerSquareMeter)),
+        0.55, 2.4);
+
+    /// Roll response: span averages the lateral gust gradient out
+    /// and roll inertia grows with size, so a widebody rolls less
+    /// and slower than a regional jet in the same gust.
+    public double RollResponseFactor => Math.Clamp(
+        36.0 / Math.Max(10.0, Type.WingspanMeters), 0.45, 1.7);
+
+    /// Pitch response follows fuselage length the same way.
+    public double PitchResponseFactor => Math.Clamp(
+        38.0 / Math.Max(8.0, Type.LengthMeters), 0.5, 1.8);
+
+    /// Back-compat alias: existing callers meant vertical response.
+    public double GustResponseFactor => VerticalGustFactor;
 
     /// Rough required runway lengths at the actual weight; used to
     /// judge whether a runway suits this flight, not just its type.
