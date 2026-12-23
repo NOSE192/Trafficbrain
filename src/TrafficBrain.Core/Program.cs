@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 134;
+    private const int TestNumber = 135;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -108,12 +108,14 @@ public partial class ProgramH4
     private static Canvas? _mapCanvas;
     private static ComboBox? _runwayCombo;
     private static Canvas? _worldLayer;
-    private static Ellipse? _aircraftMarker;
-    private static Ellipse? _userMarker;
+    private static System.Windows.Shapes.Path? _aircraftMarker;
+    private static System.Windows.Shapes.Path? _userMarker;
+    private static double _userHeadingDeg;
+    private static readonly Dictionary<object, TextBlock> _iconLabels = new();
     private static List<(string Ident, double Lat, double Lon)>? _nearbyAirports;
-    private static readonly Dictionary<AircraftManager, Ellipse> _fleetMarkers = new();
+    private static readonly Dictionary<AircraftManager, System.Windows.Shapes.Path> _fleetMarkers = new();
     private static readonly Dictionary<uint, (SimConnectClient.SimTrafficInfo Info, DateTime Seen)> _simTraffic = new();
-    private static readonly Dictionary<uint, Ellipse> _trafficMarkers = new();
+    private static readonly Dictionary<uint, System.Windows.Shapes.Path> _trafficMarkers = new();
     private static Polyline? _routeLine;
     private static Polyline? _routeCasing;
     private static Polyline? _lineupLine;
@@ -2052,6 +2054,7 @@ public partial class ProgramH4
         }
         _originLat = layout.Latitude;
         _originLon = layout.Longitude;
+        PrepareAmdbTopology(layout);
         if (layout.AltitudeMeters > 0)
             _groundAltitudeFt = layout.AltitudeMeters * 3.28084;
         var nodes = new Dictionary<string, TaxiNode>();
@@ -2141,6 +2144,8 @@ public partial class ProgramH4
                     : null
             });
         }
+        InsertVirtualWaitPoints(nodes, edges);
+        BuildAmdbZonesAndWaitPoints(nodes, edges, parkings);
         var pathfinder = new TaxiPathfinder(null);
         _taxiNodes = nodes;
         _taxiEdges = edges;
@@ -3427,6 +3432,11 @@ public partial class ProgramH4
         // dark background and the taxi drawing still work.
         _tileLayer = new Canvas { Opacity = 0.92 };
         _worldLayer.Children.Add(_tileLayer);
+        _satelliteRunwayLayer = new Canvas();
+        _worldLayer.Children.Add(_satelliteRunwayLayer);
+        _amdbLayer = new Canvas();
+        _amdbBuilt = false;
+        _worldLayer.Children.Add(_amdbLayer);
         _mapLines.Clear();
         _runwayCentrelines.Clear();
         _parkingMarkers.Clear();
@@ -3437,7 +3447,7 @@ public partial class ProgramH4
         {
             var (rx1, ry1) = ToWorldMeters(_runwayEnds[i].Lat, _runwayEnds[i].Lon);
             var (rx2, ry2) = ToWorldMeters(_runwayEnds[i + 1].Lat, _runwayEnds[i + 1].Lon);
-            _worldLayer.Children.Add(new Line
+            _satelliteRunwayLayer.Children.Add(new Line
             {
                 X1 = rx1, Y1 = ry1, X2 = rx2, Y2 = ry2,
                 Stroke = new SolidColorBrush(Color.FromRgb(55, 55, 60)),
@@ -3454,7 +3464,7 @@ public partial class ProgramH4
                 Stroke = Brushes.White
             };
             _runwayCentrelines.Add(centreline);
-            _worldLayer.Children.Add(centreline);
+            _satelliteRunwayLayer.Children.Add(centreline);
             // Designator label at each threshold, screen-sized via
             // RefreshStrokeThicknesses like every other map stroke.
             foreach (var end in new[] { _runwayEnds[i], _runwayEnds[i + 1] })
@@ -3470,7 +3480,7 @@ public partial class ProgramH4
                     IsHitTestVisible = false
                 };
                 _runwayLabels.Add(label);
-                _worldLayer.Children.Add(label);
+                _satelliteRunwayLayer.Children.Add(label);
             }
         }
 
@@ -3576,16 +3586,15 @@ public partial class ProgramH4
         _worldLayer.Children.Add(_arrivalLine);
         if (_lastArrivalPath != null) DrawArrivalRoute(_lastArrivalPath);
 
-        _aircraftMarker = new Ellipse
-        {
-            Fill = Brushes.Red,
-            Stroke = Brushes.White,
-            StrokeThickness = 2.0 / _pixelsPerMeter,
-            ToolTip = "TBR001"
-        };
+        _aircraftMarker = AircraftIcons.Build(
+            AircraftSilhouette.Medium2, 35.8, 37.6, Brushes.Red);
+        _aircraftMarker.ToolTip = "TBR001";
         ToolTipService.SetInitialShowDelay(_aircraftMarker, 100);
         _worldLayer.Children.Add(_aircraftMarker);
         UpdateMarkerSize();
+        if (_amdbMode) SetAmdbMode(true);
+        else if (_amdbLayer != null)
+            _amdbLayer.Visibility = Visibility.Collapsed;
     }
 
     private static readonly List<System.Windows.Shapes.Rectangle>
@@ -4229,15 +4238,58 @@ public partial class ProgramH4
             Canvas.SetTop(marker, y - size / 2);
         }
         UpdateMarkerSize();
+        RefreshAmdbStrokes();
     }
 
     private static void UpdateMarkerSize()
     {
-        if (_aircraftMarker == null) return;
-        var size = 12.0 / _pixelsPerMeter;
-        _aircraftMarker.Width = size;
-        _aircraftMarker.Height = size;
-        _aircraftMarker.StrokeThickness = 2.0 / _pixelsPerMeter;
+        // Silhouettes are true-scale metres; Place() applies the
+        // minimum on-screen size on every position update.
+    }
+
+    // Callsign tag beside an icon, nudged to the first candidate
+    // spot that does not overlap a tag placed this frame.
+    private static readonly List<(double X, double Y, double W, double H)>
+        _labelRects = new();
+    private static void PlaceIconLabel(object key, string text,
+        double x, double y, double wingspanM)
+    {
+        if (_worldLayer == null || text.Length == 0) return;
+        if (!_iconLabels.TryGetValue(key, out var label) ||
+            label.Parent == null)
+        {
+            label = new TextBlock
+            {
+                Foreground = Brushes.White,
+                Background = new SolidColorBrush(
+                    Color.FromArgb(150, 10, 12, 16)),
+                FontWeight = FontWeights.Bold,
+                IsHitTestVisible = false
+            };
+            _iconLabels[key] = label;
+            _worldLayer.Children.Add(label);
+        }
+        label.Text = text;
+        label.FontSize = 11.0 / _pixelsPerMeter;
+        var w = text.Length * 7.0 / _pixelsPerMeter;
+        var h = 14.0 / _pixelsPerMeter;
+        var off = Math.Max(wingspanM / 2, 10.0 / _pixelsPerMeter);
+        var candidates = new[]
+        {
+            (x - w / 2, y + off), (x + off, y - h / 2),
+            (x - w / 2, y - off - h), (x - off - w, y - h / 2)
+        };
+        var (lx, ly) = candidates[^1];
+        foreach (var c in candidates)
+        {
+            if (_labelRects.Any(r => c.Item1 < r.X + r.W &&
+                    c.Item1 + w > r.X && c.Item2 < r.Y + r.H &&
+                    c.Item2 + h > r.Y)) continue;
+            (lx, ly) = c; break;
+        }
+        _labelRects.Add((lx, ly, w, h));
+        Canvas.SetLeft(label, lx);
+        Canvas.SetTop(label, ly);
     }
 
     private static void ApplyMapTransform()
@@ -4335,21 +4387,27 @@ public partial class ProgramH4
             // blue dot never came back (Test 129 report).
             if (_userMarker?.Parent is Canvas oldParent)
                 oldParent.Children.Remove(_userMarker);
-            _userMarker = new Ellipse
-            {
-                Fill = Brushes.DodgerBlue,
-                Stroke = Brushes.White,
-                ToolTip = "Tu avión"
-            };
+            _userMarker = AircraftIcons.Build(
+                AircraftSilhouette.Medium2, 35.8, 37.6,
+                Brushes.DodgerBlue);
+            _userMarker.ToolTip = "Tu avión";
             _worldLayer.Children.Add(_userMarker);
         }
-        var size = 14.0 / _pixelsPerMeter;
-        _userMarker.Width = _userMarker.Height = size;
-        _userMarker.StrokeThickness = 2.0 / _pixelsPerMeter;
         var (ux, uy) = ToWorldMeters(
             _userPosition.Value.Lat, _userPosition.Value.Lon);
-        Canvas.SetLeft(_userMarker, ux - size / 2);
-        Canvas.SetTop(_userMarker, uy - size / 2);
+        // Heading from movement (no user heading feed yet); parked
+        // keeps the last one. Type unknown: medium silhouette.
+        if (_prevUserPos is { } pp)
+        {
+            var dx = (_userPosition.Value.Lon - pp.Lon) *
+                Math.Cos(_userPosition.Value.Lat * Math.PI / 180.0);
+            var dy = _userPosition.Value.Lat - pp.Lat;
+            if (Math.Abs(dx) + Math.Abs(dy) > 1e-6)
+                _userHeadingDeg = (Math.Atan2(dx, dy) * 180.0 /
+                    Math.PI + 360.0) % 360.0;
+        }
+        AircraftIcons.Place(_userMarker, ux, uy, _userHeadingDeg,
+            35.8, _pixelsPerMeter, 18.0);
         UpdateUserStand();
         _userMarker.ToolTip = $"Tu avión · {_userStandText}";
         if (_followUser)
@@ -4457,22 +4515,28 @@ public partial class ProgramH4
         // Every fleet aircraft on the map: selected green, ours red.
         if (_worldLayer != null)
         {
-            var markerSize = 12.0 / _pixelsPerMeter;
+            _labelRects.Clear();
             foreach (var fm in _fleet.ToArray())
             {
-                if (!_fleetMarkers.TryGetValue(fm, out var dot))
+                if (!_fleetMarkers.TryGetValue(fm, out var dot) ||
+                    dot.Parent == null)
                 {
-                    dot = new Ellipse { Stroke = Brushes.White };
+                    dot = AircraftIcons.Build(
+                        AircraftIcons.Classify(fm.Profile.Type.IcaoType,
+                            fm.Profile.Type.Model,
+                            fm.Profile.Type.WingspanMeters),
+                        fm.Profile.Type.WingspanMeters,
+                        fm.Profile.Type.LengthMeters, Brushes.Red);
                     _fleetMarkers[fm] = dot;
                     _worldLayer.Children.Add(dot);
                 }
                 dot.Fill = fm == m ? Brushes.LimeGreen : Brushes.Red;
-                dot.Width = dot.Height = markerSize;
-                dot.StrokeThickness = 2.0 / _pixelsPerMeter;
                 var pos = fm.GetPosition();
                 var (fx, fy) = ToWorldMeters(pos.Lat, pos.Lon);
-                Canvas.SetLeft(dot, fx - markerSize / 2);
-                Canvas.SetTop(dot, fy - markerSize / 2);
+                AircraftIcons.Place(dot, fx, fy, fm.GetHeading(),
+                    fm.Profile.Type.WingspanMeters, _pixelsPerMeter);
+                PlaceIconLabel(fm, fm.Callsign, fx, fy,
+                    fm.Profile.Type.WingspanMeters);
                 dot.ToolTip =
                     $"{fm.Callsign} · {fm.Profile.Type.IcaoType}\n" +
                     $"{fm.RouteFrom} → {fm.RouteTo} · {fm.GetState()}\n" +
@@ -4485,6 +4549,11 @@ public partial class ProgramH4
             {
                 _worldLayer.Children.Remove(_fleetMarkers[stale]);
                 _fleetMarkers.Remove(stale);
+                if (_iconLabels.TryGetValue(stale, out var staleLabel))
+                {
+                    _worldLayer.Children.Remove(staleLabel);
+                    _iconLabels.Remove(stale);
+                }
             }
             // Other sim traffic: yellow dots.
             List<KeyValuePair<uint, (SimConnectClient.SimTrafficInfo Info, DateTime Seen)>> traffic;
@@ -4493,22 +4562,34 @@ public partial class ProgramH4
             foreach (var (id, t) in traffic)
             {
                 if ((DateTime.UtcNow - t.Seen).TotalSeconds > 10)
-                    continue;
-                if (!_trafficMarkers.TryGetValue(id, out var dot))
                 {
-                    dot = new Ellipse
+                    if (_trafficMarkers.TryGetValue(id, out var old))
                     {
-                        Fill = Brushes.Yellow,
-                        Stroke = Brushes.Black
-                    };
+                        _worldLayer.Children.Remove(old);
+                        _trafficMarkers.Remove(id);
+                    }
+                    if (_iconLabels.TryGetValue(id, out var oldLabel))
+                    {
+                        _worldLayer.Children.Remove(oldLabel);
+                        _iconLabels.Remove(id);
+                    }
+                    continue;
+                }
+                if (!_trafficMarkers.TryGetValue(id, out var dot) ||
+                    dot.Parent == null)
+                {
+                    // External type only from its title; size is a
+                    // medium default until WING SPAN is requested.
+                    dot = AircraftIcons.Build(
+                        AircraftIcons.Classify("", t.Info.Title, 35.8),
+                        35.8, 37.6, Brushes.Yellow);
                     _trafficMarkers[id] = dot;
                     _worldLayer.Children.Add(dot);
                 }
-                dot.Width = dot.Height = markerSize * 0.8;
-                dot.StrokeThickness = 1.5 / _pixelsPerMeter;
                 var (tx, ty) = ToWorldMeters(t.Info.Latitude, t.Info.Longitude);
-                Canvas.SetLeft(dot, tx - markerSize * 0.4);
-                Canvas.SetTop(dot, ty - markerSize * 0.4);
+                AircraftIcons.Place(dot, tx, ty, t.Info.HeadingDeg,
+                    35.8, _pixelsPerMeter, 14.0);
+                PlaceIconLabel(id, t.Info.Callsign, tx, ty, 35.8);
                 dot.ToolTip =
                     $"{(t.Info.Callsign.Length > 0 ? t.Info.Callsign : "Tráfico")} · " +
                     $"squawk {t.Info.Squawk:0000}\n" +
@@ -4520,9 +4601,9 @@ public partial class ProgramH4
         }
 
         var (x, y) = ToWorldMeters(lat, lon);
-        var size = _aircraftMarker.Width;
-        Canvas.SetLeft(_aircraftMarker, x - size / 2);
-        Canvas.SetTop(_aircraftMarker, y - size / 2);
+        if (m != null)
+            AircraftIcons.Place(_aircraftMarker, x, y, m.GetHeading(),
+                m.Profile.Type.WingspanMeters, _pixelsPerMeter);
 
         if (_followAircraft && _phaseRunning)
         {

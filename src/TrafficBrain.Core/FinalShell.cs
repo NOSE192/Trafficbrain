@@ -427,6 +427,13 @@ public partial class ProgramH4
             "≡  Log en vivo", logBox);
         darkButton = Add("◐", "Dark", Color.FromRgb(190, 170, 255),
             () => { dark = !dark; Mark(darkButton!, dark); });
+        Button? amdbButton = null;
+        amdbButton = Add("▦", "AMDB", Color.FromRgb(234, 179, 8),
+            () =>
+            {
+                SetAmdbMode(!_amdbMode);
+                Mark(amdbButton!, _amdbMode);
+            });
         var airportsButton = PanelButton("⌖", "Airports",
             Color.FromRgb(255, 199, 44), "⌖  Airports", airports);
         foreach (var name in new[] { "Callsigns", "Nearest", "My stand", "Mark" })
@@ -536,7 +543,9 @@ public partial class ProgramH4
             }
 
             Mark(pauseButton, _paused);
-            if (_tileLayer != null) _tileLayer.Opacity = dark ? 0.3 : 0.92;
+            if (_tileLayer != null && !_amdbMode)
+                _tileLayer.Opacity = dark ? 0.3 : 0.92;
+            UpdateAmdbZones();
 
             if (open != null && panels[open].Content == traffic &&
                 traffic.Items.Count != _fleet.Count)

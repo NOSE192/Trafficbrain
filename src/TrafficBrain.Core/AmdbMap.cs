@@ -1,0 +1,833 @@
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Shapes;
+using Serilog;
+using TrafficBrain.AirportData;
+using TrafficBrain.SimInterface;
+
+namespace TrafficBrain.Core;
+
+// Test 135: AMDB-style airport map (the Navigraph look Jon liked),
+// drawn only from MSFS Facility Data we already ingest, plus the
+// topology layer the other AI proposed: virtual wait points where
+// scenery forgot HOLD_SHORT, runway protection zones and apron /
+// pushback zones. Satellite stays one tap away; route and marker
+// colours are Jon's and do not change.
+public partial class ProgramH4
+{
+    private sealed record AmdbRunway(
+        string Primary, string Secondary,
+        double CenterLat, double CenterLon,
+        double Heading, double Length, double Width);
+    private sealed record AmdbWaitPoint(
+        string NodeId, double Lat, double Lon,
+        double TaxiwayHeading, double Width, bool Virtual, bool Ils);
+    private sealed record AmdbApronZone(
+        Parking Stand, double CenterLat, double CenterLon,
+        double Heading, double Radius);
+
+    private static bool _amdbMode;
+    private static bool _amdbBuilt;
+    private static Canvas? _amdbLayer;
+    private static Canvas? _satelliteRunwayLayer;
+    private static readonly List<AmdbRunway> _amdbRunways = new();
+    private static readonly List<AmdbWaitPoint> _amdbWaitPoints = new();
+    private static readonly List<AmdbApronZone> _amdbApronZones = new();
+    private static readonly HashSet<string> _virtualWaitPointIds = new();
+    private static readonly Dictionary<string, (bool Blocked, string Reason)>
+        _runwayZoneState = new();
+
+    private static readonly List<Line> _amdbCentreLines = new();
+    private static readonly List<(Line Solid, Line Dashed, AmdbWaitPoint Point)>
+        _amdbHoldVisuals = new();
+    private static readonly List<(Border Box, TextBlock Text, double X, double Y)>
+        _amdbTaxiLabels = new();
+    private static readonly List<(TextBlock Text, double X, double Y)>
+        _amdbParkingLabels = new();
+    private static readonly List<(Polygon Poly, AmdbRunway Runway)>
+        _amdbRunwayZones = new();
+    private static readonly List<(Polygon Poly, AmdbApronZone Zone)>
+        _amdbApronVisuals = new();
+    private static readonly List<TextBlock> _amdbRunwayLabels = new();
+
+    private static readonly SolidColorBrush AmdbPavement =
+        new(Color.FromRgb(176, 182, 188));
+    private static readonly SolidColorBrush AmdbApronPavement =
+        new(Color.FromRgb(154, 162, 170));
+    private static readonly SolidColorBrush AmdbRunwayFill =
+        new(Color.FromRgb(47, 51, 56));
+    private static readonly SolidColorBrush AmdbYellow =
+        new(Color.FromRgb(234, 179, 8));
+    private static readonly SolidColorBrush AmdbHoldRed =
+        new(Color.FromRgb(239, 68, 68));
+    private static readonly SolidColorBrush AmdbZoneFreeFill =
+        new(Color.FromArgb(14, 120, 170, 255));
+    private static readonly SolidColorBrush AmdbZoneFreeStroke =
+        new(Color.FromArgb(60, 120, 170, 255));
+    private static readonly SolidColorBrush AmdbZoneBlockedFill =
+        new(Color.FromArgb(46, 239, 68, 68));
+    private static readonly SolidColorBrush AmdbZoneBlockedStroke =
+        new(Color.FromArgb(150, 239, 68, 68));
+    private static readonly SolidColorBrush AmdbApronFreeFill =
+        new(Color.FromArgb(10, 120, 170, 255));
+    private static readonly SolidColorBrush AmdbApronBusyFill =
+        new(Color.FromArgb(34, 255, 170, 60));
+
+    // ---- topology: built once per layout, before graph prepare ----
+
+    private static void PrepareAmdbTopology(
+        SimConnectClient.FacilityAirportLayout layout)
+    {
+        _amdbRunways.Clear();
+        _amdbWaitPoints.Clear();
+        _amdbApronZones.Clear();
+        _virtualWaitPointIds.Clear();
+        _runwayZoneState.Clear();
+        _amdbBuilt = false;
+        foreach (var rwy in layout.Runways)
+        {
+            if (rwy.LengthMeters < 800) continue;
+            _amdbRunways.Add(new AmdbRunway(
+                rwy.PrimaryName, rwy.SecondaryName,
+                rwy.CenterLatitude, rwy.CenterLongitude,
+                rwy.Heading, rwy.LengthMeters,
+                Math.Clamp(rwy.WidthMeters, 18, 80)));
+        }
+    }
+
+    private static (double East, double North) LocalMeters(
+        double lat, double lon) =>
+        ((lon - _originLon) * 111320.0 *
+            Math.Cos(_originLat * Math.PI / 180.0),
+         (lat - _originLat) * 111320.0);
+
+    private static (double Lat, double Lon) LatLonFromLocal(
+        double east, double north) =>
+        (_originLat + north / 111320.0,
+         _originLon + east / (111320.0 *
+            Math.Cos(_originLat * Math.PI / 180.0)));
+
+    // Segment vs runway protection rectangle (runway + 45 m each
+    // side, 60 m past each threshold). Returns the parameter
+    // interval [t0,t1] of the segment inside the rectangle.
+    private static bool SegmentInRunwayZone(
+        double ax, double ay, double bx, double by, AmdbRunway rwy,
+        out double t0, out double t1)
+    {
+        t0 = 0; t1 = 1;
+        var (cx, cy) = LocalMeters(rwy.CenterLat, rwy.CenterLon);
+        var h = rwy.Heading * Math.PI / 180.0;
+        // Along / cross coordinates of both endpoints.
+        double Along(double x, double y) =>
+            (x - cx) * Math.Sin(h) + (y - cy) * Math.Cos(h);
+        double Cross(double x, double y) =>
+            (x - cx) * Math.Cos(h) - (y - cy) * Math.Sin(h);
+        var halfLen = rwy.Length / 2.0 + 60.0;
+        var halfWid = rwy.Width / 2.0 + 45.0;
+        foreach (var (a, b, limit) in new[]
+                 {
+                     (Along(ax, ay), Along(bx, by), halfLen),
+                     (Cross(ax, ay), Cross(bx, by), halfWid)
+                 })
+        {
+            var d = b - a;
+            if (Math.Abs(d) < 1e-9)
+            {
+                if (Math.Abs(a) > limit) return false;
+                continue;
+            }
+            var ta = (-limit - a) / d;
+            var tb = (limit - a) / d;
+            if (ta > tb) (ta, tb) = (tb, ta);
+            t0 = Math.Max(t0, ta);
+            t1 = Math.Min(t1, tb);
+            if (t0 > t1) return false;
+        }
+        return t1 > t0;
+    }
+
+    private static bool PointInRunwayZone(
+        double lat, double lon, AmdbRunway rwy,
+        double alongMargin = 60, double crossMargin = 45)
+    {
+        var (x, y) = LocalMeters(lat, lon);
+        var (cx, cy) = LocalMeters(rwy.CenterLat, rwy.CenterLon);
+        var h = rwy.Heading * Math.PI / 180.0;
+        var along = (x - cx) * Math.Sin(h) + (y - cy) * Math.Cos(h);
+        var cross = (x - cx) * Math.Cos(h) - (y - cy) * Math.Sin(h);
+        return Math.Abs(along) <= rwy.Length / 2.0 + alongMargin &&
+               Math.Abs(cross) <= rwy.Width / 2.0 + crossMargin;
+    }
+
+    // Payware scenery sometimes forgets HOLD_SHORT on a runway
+    // entry/crossing. Where a taxi edge crosses a protection zone
+    // with no marked hold nearby, insert a virtual wait point on
+    // the zone boundary and split the edge, so departure holding
+    // selection and the AMDB drawing both see it. Marked holds
+    // always win; nothing is inserted near one.
+    private static int InsertVirtualWaitPoints(
+        Dictionary<string, TaxiNode> nodes, List<TaxiEdge> edges)
+    {
+        if (_amdbRunways.Count == 0) return 0;
+        var markedHolds = nodes.Values
+            .Where(n => n.NodeType is "HSND" or "IHSND")
+            .Select(n => LocalMeters(n.Latitude, n.Longitude))
+            .ToList();
+        var inserted = new List<(double X, double Y)>();
+        var result = new List<TaxiEdge>(edges.Count);
+        var counter = 0;
+
+        foreach (var edge in edges)
+        {
+            if (edge.PathType is not ("TAXI" or "PATH") ||
+                !nodes.TryGetValue(edge.FromNodeId, out var a) ||
+                !nodes.TryGetValue(edge.ToNodeId, out var b) ||
+                a.NodeType is "HSND" or "IHSND" ||
+                b.NodeType is "HSND" or "IHSND")
+            {
+                result.Add(edge);
+                continue;
+            }
+            var (ax, ay) = LocalMeters(a.Latitude, a.Longitude);
+            var (bx, by) = LocalMeters(b.Latitude, b.Longitude);
+            var segLen = Math.Sqrt((bx - ax) * (bx - ax) +
+                                   (by - ay) * (by - ay));
+            if (segLen < 25)
+            {
+                result.Add(edge);
+                continue;
+            }
+            var cuts = new SortedSet<double>();
+            foreach (var rwy in _amdbRunways)
+            {
+                if (!SegmentInRunwayZone(ax, ay, bx, by, rwy,
+                        out var t0, out var t1))
+                    continue;
+                foreach (var t in new[] { t0, t1 })
+                {
+                    if (t < 0.03 || t > 0.97) continue;
+                    var px = ax + (bx - ax) * t;
+                    var py = ay + (by - ay) * t;
+                    // A marked hold on this entry already does
+                    // the job; a virtual one would duplicate it.
+                    if (markedHolds.Any(m =>
+                            (m.East - px) * (m.East - px) +
+                            (m.North - py) * (m.North - py) < 80 * 80))
+                        continue;
+                    if (inserted.Any(m =>
+                            (m.X - px) * (m.X - px) +
+                            (m.Y - py) * (m.Y - py) < 25 * 25))
+                        continue;
+                    cuts.Add(t);
+                }
+            }
+            if (cuts.Count == 0)
+            {
+                result.Add(edge);
+                continue;
+            }
+            var spacedCuts = new List<double>();
+            foreach (var t in cuts)
+                if (spacedCuts.Count == 0 ||
+                    (t - spacedCuts[^1]) * segLen > 20)
+                    spacedCuts.Add(t);
+            var prevId = edge.FromNodeId;
+            var prevT = 0.0;
+            foreach (var t in spacedCuts)
+            {
+                var px = ax + (bx - ax) * t;
+                var py = ay + (by - ay) * t;
+                var (lat, lon) = LatLonFromLocal(px, py);
+                var id = $"VHS{++counter}";
+                nodes[id] = new TaxiNode
+                {
+                    NodeId = id, Latitude = lat, Longitude = lon,
+                    NodeType = "HSND"
+                };
+                _virtualWaitPointIds.Add(id);
+                inserted.Add((px, py));
+                result.Add(new TaxiEdge
+                {
+                    FromNodeId = prevId, ToNodeId = id,
+                    Distance = segLen * (t - prevT),
+                    PathType = edge.PathType, Width = edge.Width,
+                    Name = edge.Name
+                });
+                prevId = id;
+                prevT = t;
+            }
+            result.Add(new TaxiEdge
+            {
+                FromNodeId = prevId, ToNodeId = edge.ToNodeId,
+                Distance = segLen * (1.0 - prevT),
+                PathType = edge.PathType, Width = edge.Width,
+                Name = edge.Name
+            });
+        }
+        edges.Clear();
+        edges.AddRange(result);
+        if (counter > 0)
+            Log.Information(
+                "🗺 AMDB topology: {Count} virtual wait points " +
+                "inserted where scenery has no HOLD_SHORT",
+                counter);
+        return counter;
+    }
+
+    private static void BuildAmdbZonesAndWaitPoints(
+        Dictionary<string, TaxiNode> nodes, List<TaxiEdge> edges,
+        List<Parking> parkings)
+    {
+        _amdbWaitPoints.Clear();
+        foreach (var node in nodes.Values
+                     .Where(n => n.NodeType is "HSND" or "IHSND"))
+        {
+            // Orientation from the longest incident taxi edge.
+            TaxiEdge? best = null;
+            TaxiNode? other = null;
+            foreach (var e in edges)
+            {
+                string? otherId = e.FromNodeId == node.NodeId
+                    ? e.ToNodeId
+                    : e.ToNodeId == node.NodeId ? e.FromNodeId : null;
+                if (otherId == null ||
+                    !nodes.TryGetValue(otherId, out var o)) continue;
+                if (best == null || e.Distance > best.Distance)
+                {
+                    best = e;
+                    other = o;
+                }
+            }
+            var heading = other == null ? 0
+                : Bearing(node.Latitude, node.Longitude,
+                          other.Latitude, other.Longitude);
+            _amdbWaitPoints.Add(new AmdbWaitPoint(
+                node.NodeId, node.Latitude, node.Longitude, heading,
+                Math.Clamp(best?.Width ?? 23, 12, 38),
+                _virtualWaitPointIds.Contains(node.NodeId),
+                node.NodeType == "IHSND"));
+        }
+        _amdbApronZones.Clear();
+        foreach (var stand in parkings)
+            _amdbApronZones.Add(new AmdbApronZone(
+                stand, stand.Latitude, stand.Longitude,
+                stand.Heading, Math.Clamp(stand.Radius ?? 25, 10, 60)));
+        Log.Information(
+            "🗺 AMDB topology: {Runways} runway protection zones, " +
+            "{Waits} wait points ({Virtual} virtual), {Aprons} " +
+            "apron/pushback zones",
+            _amdbRunways.Count, _amdbWaitPoints.Count,
+            _virtualWaitPointIds.Count, _amdbApronZones.Count);
+    }
+
+    // ---- zone state (logic, also drives the drawing) ----
+
+    private static bool InApproachCorridor(
+        double lat, double lon, AmdbRunway rwy)
+    {
+        // Within 3 NM of either threshold, roughly on the axis.
+        var (x, y) = LocalMeters(lat, lon);
+        var (cx, cy) = LocalMeters(rwy.CenterLat, rwy.CenterLon);
+        var h = rwy.Heading * Math.PI / 180.0;
+        var along = (x - cx) * Math.Sin(h) + (y - cy) * Math.Cos(h);
+        var cross = (x - cx) * Math.Cos(h) - (y - cy) * Math.Sin(h);
+        return Math.Abs(cross) < 350 &&
+               Math.Abs(along) < rwy.Length / 2.0 + 5556 &&
+               Math.Abs(along) > rwy.Length / 2.0 - 200;
+    }
+
+    private static void UpdateAmdbZones()
+    {
+        foreach (var rwy in _amdbRunways)
+        {
+            var key = $"{rwy.Primary}/{rwy.Secondary}";
+            var blocked = false;
+            var reason = "";
+            foreach (var m in _fleet)
+            {
+                var pos = m.GetPosition();
+                if (pos.Lat == 0 && pos.Lon == 0) continue;
+                var state = m.GetState();
+                if ((state is AircraftManager.AircraftState.LineUp or
+                        AircraftManager.AircraftState.TakingOff or
+                        AircraftManager.AircraftState.Takeoff or
+                        AircraftManager.AircraftState.Rollout or
+                        AircraftManager.AircraftState.RunwayExit or
+                        AircraftManager.AircraftState.Landing or
+                        AircraftManager.AircraftState.RejectedTakeoff or
+                        AircraftManager.AircraftState.TaxiOut or
+                        AircraftManager.AircraftState.TaxiIn) &&
+                    PointInRunwayZone(pos.Lat, pos.Lon, rwy))
+                {
+                    blocked = true;
+                    reason = $"{m.Callsign} {state}";
+                    break;
+                }
+                if ((state is AircraftManager.AircraftState.FinalApproach or
+                        AircraftManager.AircraftState.Final or
+                        AircraftManager.AircraftState.Base) &&
+                    InApproachCorridor(pos.Lat, pos.Lon, rwy))
+                {
+                    blocked = true;
+                    reason = $"{m.Callsign} en final <3 NM";
+                    break;
+                }
+            }
+            if (!blocked && _userPosition.HasValue &&
+                PointInRunwayZone(_userPosition.Value.Lat,
+                                  _userPosition.Value.Lon, rwy))
+            {
+                blocked = true;
+                reason = "tu avión en pista";
+            }
+            if (!blocked)
+            {
+                List<(SimConnectClient.SimTrafficInfo Info, DateTime Seen)> traffic;
+                lock (_simTraffic) traffic = _simTraffic.Values.ToList();
+                foreach (var t in traffic)
+                {
+                    if ((DateTime.UtcNow - t.Seen).TotalSeconds > 10)
+                        continue;
+                    if (t.Info.OnGround &&
+                        PointInRunwayZone(t.Info.Latitude,
+                                          t.Info.Longitude, rwy))
+                    {
+                        blocked = true;
+                        reason = "tráfico del sim en pista";
+                        break;
+                    }
+                    if (!t.Info.OnGround &&
+                        t.Info.AltitudeFt < _groundAltitudeFt + 3500 &&
+                        InApproachCorridor(t.Info.Latitude,
+                                           t.Info.Longitude, rwy))
+                    {
+                        blocked = true;
+                        reason = "tráfico del sim en final <3 NM";
+                        break;
+                    }
+                }
+            }
+            var previous = _runwayZoneState.GetValueOrDefault(key);
+            if (previous.Blocked != blocked)
+                Log.Information(
+                    "🗺 Zona pista {Runway}: {State}{Reason}", key,
+                    blocked ? "BLOQUEADA" : "libre",
+                    blocked ? $" ({reason})" : "");
+            _runwayZoneState[key] = (blocked, reason);
+        }
+
+        if (!_amdbBuilt) return;
+        foreach (var (poly, rwy) in _amdbRunwayZones)
+        {
+            var blocked = _runwayZoneState
+                .GetValueOrDefault($"{rwy.Primary}/{rwy.Secondary}")
+                .Blocked;
+            poly.Fill = blocked
+                ? AmdbZoneBlockedFill : AmdbZoneFreeFill;
+            poly.Stroke = blocked
+                ? AmdbZoneBlockedStroke : AmdbZoneFreeStroke;
+        }
+        foreach (var (solid, dashed, point) in _amdbHoldVisuals)
+        {
+            var waiting = _fleet.Any(m =>
+            {
+                if (m.GetState() !=
+                    AircraftManager.AircraftState.HoldingShort)
+                    return false;
+                var pos = m.GetPosition();
+                return PreparedTaxiGraph.DistanceMeters(
+                    pos.Lat, pos.Lon, point.Lat, point.Lon) < 45;
+            });
+            var runwayBlocked = _amdbRunways.Any(r =>
+                PointInRunwayZone(point.Lat, point.Lon, r,
+                                  alongMargin: 400, crossMargin: 160) &&
+                _runwayZoneState
+                    .GetValueOrDefault($"{r.Primary}/{r.Secondary}")
+                    .Blocked);
+            var brush = waiting || runwayBlocked
+                ? AmdbHoldRed : AmdbYellow;
+            solid.Stroke = brush;
+            dashed.Stroke = brush;
+        }
+        foreach (var (poly, zone) in _amdbApronVisuals)
+        {
+            var occupied =
+                _occupiedParkingIds.Contains(zone.Stand.ParkingId) ||
+                _fleet.Any(m =>
+                {
+                    if (m.GetState() is not
+                        (AircraftManager.AircraftState.Parked or
+                         AircraftManager.AircraftState.TaxiOut or
+                         AircraftManager.AircraftState.TaxiIn or
+                         AircraftManager.AircraftState.AwaitingStand or
+                         AircraftManager.AircraftState.Complete))
+                        return false;
+                    var pos = m.GetPosition();
+                    return PreparedTaxiGraph.DistanceMeters(
+                        pos.Lat, pos.Lon,
+                        zone.CenterLat, zone.CenterLon) <
+                        zone.Radius + 20;
+                });
+            poly.Fill = occupied
+                ? AmdbApronBusyFill : AmdbApronFreeFill;
+        }
+    }
+
+    // ---- drawing ----
+
+    private static Point CanvasPoint(double east, double north) =>
+        new(east, -north);
+
+    private static Polygon ZonePolygon(
+        double centerLat, double centerLon, double heading,
+        double length, double width, Brush fill, Brush stroke)
+    {
+        var (cx, cy) = LocalMeters(centerLat, centerLon);
+        var h = heading * Math.PI / 180.0;
+        var along = (X: Math.Sin(h), Y: Math.Cos(h));
+        var cross = (X: Math.Cos(h), Y: -Math.Sin(h));
+        var points = new PointCollection();
+        foreach (var (sa, sc) in new[]
+                 { (-1, -1), (1, -1), (1, 1), (-1, 1) })
+            points.Add(CanvasPoint(
+                cx + along.X * sa * length / 2 + cross.X * sc * width / 2,
+                cy + along.Y * sa * length / 2 + cross.Y * sc * width / 2));
+        return new Polygon
+        {
+            Points = points, Fill = fill, Stroke = stroke,
+            StrokeThickness = 1, IsHitTestVisible = false
+        };
+    }
+
+    private static void SetAmdbMode(bool on)
+    {
+        _amdbMode = on;
+        if (_tileLayer != null)
+            _tileLayer.Visibility = on
+                ? Visibility.Collapsed : Visibility.Visible;
+        if (_satelliteRunwayLayer != null)
+            _satelliteRunwayLayer.Visibility = on
+                ? Visibility.Collapsed : Visibility.Visible;
+        if (_amdbLayer != null)
+        {
+            if (on && !_amdbBuilt) BuildAmdbLayer();
+            _amdbLayer.Visibility = on
+                ? Visibility.Visible : Visibility.Collapsed;
+        }
+        if (on) UpdateAmdbZones();
+        RefreshStrokeThicknesses();
+        Log.Information("🗺 Mapa {Mode}", on ? "AMDB" : "satélite");
+    }
+
+    private static void BuildAmdbLayer()
+    {
+        if (_amdbLayer == null || _amdbBuilt) return;
+        _amdbBuilt = true;
+        _amdbLayer.Children.Clear();
+        _amdbCentreLines.Clear();
+        _amdbHoldVisuals.Clear();
+        _amdbTaxiLabels.Clear();
+        _amdbParkingLabels.Clear();
+        _amdbRunwayZones.Clear();
+        _amdbApronVisuals.Clear();
+        _amdbRunwayLabels.Clear();
+
+        // Apron/pushback zones under everything: stand disc plus
+        // the manoeuvre corridor behind the parked heading.
+        foreach (var zone in _amdbApronZones)
+        {
+            var (bx, by) = LocalMeters(zone.CenterLat, zone.CenterLon);
+            var h = zone.Heading * Math.PI / 180.0;
+            var backLatLon = LatLonFromLocal(
+                bx - Math.Sin(h) * zone.Radius * 0.8,
+                by - Math.Cos(h) * zone.Radius * 0.8);
+            var poly = ZonePolygon(
+                backLatLon.Lat, backLatLon.Lon, zone.Heading,
+                zone.Radius * 2.4, Math.Min(zone.Radius * 2, 75),
+                AmdbApronFreeFill,
+                new SolidColorBrush(Color.FromArgb(36, 120, 170, 255)));
+            _amdbApronVisuals.Add((poly, zone));
+            _amdbLayer.Children.Add(poly);
+        }
+
+        // Taxiway pavement at real width, then yellow centrelines.
+        if (_taxiEdges != null && _taxiNodes != null)
+        {
+            foreach (var edge in _taxiEdges)
+            {
+                if (edge.PathType is "RUNWAY") continue;
+                if (!_taxiNodes.TryGetValue(edge.FromNodeId, out var a) ||
+                    !_taxiNodes.TryGetValue(edge.ToNodeId, out var b))
+                    continue;
+                var (x1, y1) = ToWorldMeters(a.Latitude, a.Longitude);
+                var (x2, y2) = ToWorldMeters(b.Latitude, b.Longitude);
+                _amdbLayer.Children.Add(new Line
+                {
+                    X1 = x1, Y1 = y1, X2 = x2, Y2 = y2,
+                    Stroke = edge.PathType == "PARKING"
+                        ? AmdbApronPavement : AmdbPavement,
+                    StrokeThickness = Math.Clamp(edge.Width, 7.5, 60),
+                    StrokeStartLineCap = PenLineCap.Round,
+                    StrokeEndLineCap = PenLineCap.Round,
+                    IsHitTestVisible = false
+                });
+            }
+            foreach (var edge in _taxiEdges)
+            {
+                if (edge.PathType is "RUNWAY" or "PARKING") continue;
+                if (!_taxiNodes.TryGetValue(edge.FromNodeId, out var a) ||
+                    !_taxiNodes.TryGetValue(edge.ToNodeId, out var b))
+                    continue;
+                var (x1, y1) = ToWorldMeters(a.Latitude, a.Longitude);
+                var (x2, y2) = ToWorldMeters(b.Latitude, b.Longitude);
+                var centre = new Line
+                {
+                    X1 = x1, Y1 = y1, X2 = x2, Y2 = y2,
+                    Stroke = AmdbYellow, IsHitTestVisible = false
+                };
+                _amdbCentreLines.Add(centre);
+                _amdbLayer.Children.Add(centre);
+            }
+        }
+
+        // Runway protection zones, then the runway itself.
+        foreach (var rwy in _amdbRunways)
+        {
+            var zone = ZonePolygon(
+                rwy.CenterLat, rwy.CenterLon, rwy.Heading,
+                rwy.Length + 120, rwy.Width + 90,
+                AmdbZoneFreeFill, AmdbZoneFreeStroke);
+            _amdbRunwayZones.Add((zone, rwy));
+            _amdbLayer.Children.Add(zone);
+        }
+        foreach (var rwy in _amdbRunways)
+        {
+            _amdbLayer.Children.Add(ZonePolygon(
+                rwy.CenterLat, rwy.CenterLon, rwy.Heading,
+                rwy.Length, rwy.Width, AmdbRunwayFill, Brushes.White));
+            var (cx, cy) = LocalMeters(rwy.CenterLat, rwy.CenterLon);
+            var h = rwy.Heading * Math.PI / 180.0;
+            var along = (X: Math.Sin(h), Y: Math.Cos(h));
+            var cross = (X: Math.Cos(h), Y: -Math.Sin(h));
+            // Centreline dashes (world-sized: 30 m dash, 20 m gap).
+            var centre = new Line
+            {
+                X1 = cx - along.X * rwy.Length / 2,
+                Y1 = -(cy - along.Y * rwy.Length / 2),
+                X2 = cx + along.X * rwy.Length / 2,
+                Y2 = -(cy + along.Y * rwy.Length / 2),
+                Stroke = Brushes.White, StrokeThickness = 0.9,
+                StrokeDashArray = new DoubleCollection { 33, 22 },
+                IsHitTestVisible = false
+            };
+            _amdbLayer.Children.Add(centre);
+            // Threshold bars + designator at each end.
+            foreach (var (sign, name) in new[]
+                     { (-1, rwy.Primary), (1, rwy.Secondary) })
+            {
+                var tx = cx + along.X * sign * (rwy.Length / 2 - 30);
+                var ty = cy + along.Y * sign * (rwy.Length / 2 - 30);
+                for (var i = 0; i < 8; i++)
+                {
+                    var off = (i - 3.5) * rwy.Width / 9.0;
+                    _amdbLayer.Children.Add(new Line
+                    {
+                        X1 = tx + cross.X * off -
+                             along.X * sign * 18,
+                        Y1 = -(ty + cross.Y * off -
+                               along.Y * sign * 18),
+                        X2 = tx + cross.X * off +
+                             along.X * sign * 18,
+                        Y2 = -(ty + cross.Y * off +
+                               along.Y * sign * 18),
+                        Stroke = Brushes.White, StrokeThickness = 1.8,
+                        IsHitTestVisible = false
+                    });
+                }
+                var lx = cx + along.X * sign * (rwy.Length / 2 - 95);
+                var ly = cy + along.Y * sign * (rwy.Length / 2 - 95);
+                var label = new TextBlock
+                {
+                    Text = name, Foreground = Brushes.White,
+                    FontWeight = FontWeights.Bold,
+                    Tag = (lx, -ly), IsHitTestVisible = false
+                };
+                _amdbRunwayLabels.Add(label);
+                _amdbLayer.Children.Add(label);
+            }
+        }
+
+        // Hold-short double lines across the taxiway.
+        foreach (var point in _amdbWaitPoints)
+        {
+            var (x, y) = LocalMeters(point.Lat, point.Lon);
+            var h = point.TaxiwayHeading * Math.PI / 180.0;
+            var along = (X: Math.Sin(h), Y: Math.Cos(h));
+            var cross = (X: Math.Cos(h), Y: -Math.Sin(h));
+            var half = point.Width / 2.0;
+            Line Bar(double offset, bool dashed)
+            {
+                var bx = x + along.X * offset;
+                var by = y + along.Y * offset;
+                var line = new Line
+                {
+                    X1 = bx - cross.X * half, Y1 = -(by - cross.Y * half),
+                    X2 = bx + cross.X * half, Y2 = -(by + cross.Y * half),
+                    Stroke = AmdbYellow, IsHitTestVisible = false,
+                    ToolTip = point.Virtual
+                        ? "Wait point virtual (sin HOLD_SHORT en el escenario)"
+                        : point.Ils ? "ILS hold short" : "Hold short"
+                };
+                if (dashed)
+                    line.StrokeDashArray =
+                        new DoubleCollection { 3, 2 };
+                return line;
+            }
+            var solid = Bar(-1.6, false);
+            var dashedLine = Bar(1.6, true);
+            _amdbHoldVisuals.Add((solid, dashedLine, point));
+            _amdbLayer.Children.Add(solid);
+            _amdbLayer.Children.Add(dashedLine);
+        }
+
+        // Taxiway name labels: black box, yellow text, spaced so
+        // a big airport does not turn into confetti.
+        if (_taxiEdges != null && _taxiNodes != null)
+        {
+            var placed = new List<(string Name, double X, double Y)>();
+            foreach (var edge in _taxiEdges
+                         .Where(e => !string.IsNullOrWhiteSpace(e.Name) &&
+                                     e.PathType is "TAXI" or "PATH")
+                         .OrderByDescending(e => e.Distance))
+            {
+                if (placed.Count >= 220) break;
+                if (!_taxiNodes.TryGetValue(edge.FromNodeId, out var a) ||
+                    !_taxiNodes.TryGetValue(edge.ToNodeId, out var b))
+                    continue;
+                var name = edge.Name!.Trim();
+                var (x, y) = ToWorldMeters(
+                    (a.Latitude + b.Latitude) / 2,
+                    (a.Longitude + b.Longitude) / 2);
+                if (placed.Any(p =>
+                        (p.Name == name &&
+                         (p.X - x) * (p.X - x) +
+                         (p.Y - y) * (p.Y - y) < 300 * 300) ||
+                        (p.X - x) * (p.X - x) +
+                        (p.Y - y) * (p.Y - y) < 90 * 90))
+                    continue;
+                placed.Add((name, x, y));
+                var text = new TextBlock
+                {
+                    Text = name, Foreground = AmdbYellow,
+                    FontWeight = FontWeights.Bold
+                };
+                var box = new Border
+                {
+                    Background = Brushes.Black,
+                    BorderBrush = AmdbYellow, BorderThickness = new Thickness(1),
+                    Child = text, IsHitTestVisible = false
+                };
+                _amdbTaxiLabels.Add((box, text, x, y));
+                _amdbLayer.Children.Add(box);
+            }
+        }
+
+        // Parking T + number.
+        if (_parkings != null)
+        {
+            foreach (var stand in _parkings)
+            {
+                var (x, y) = LocalMeters(stand.Latitude, stand.Longitude);
+                var h = stand.Heading * Math.PI / 180.0;
+                var along = (X: Math.Sin(h), Y: Math.Cos(h));
+                var cross = (X: Math.Cos(h), Y: -Math.Sin(h));
+                var len = Math.Clamp(stand.Radius ?? 25, 12, 35);
+                _amdbLayer.Children.Add(new Line
+                {
+                    X1 = x - along.X * len, Y1 = -(y - along.Y * len),
+                    X2 = x + along.X * len * 0.4,
+                    Y2 = -(y + along.Y * len * 0.4),
+                    Stroke = AmdbYellow, StrokeThickness = 0.5,
+                    IsHitTestVisible = false
+                });
+                _amdbLayer.Children.Add(new Line
+                {
+                    X1 = x + along.X * len * 0.4 - cross.X * 6,
+                    Y1 = -(y + along.Y * len * 0.4 - cross.Y * 6),
+                    X2 = x + along.X * len * 0.4 + cross.X * 6,
+                    Y2 = -(y + along.Y * len * 0.4 + cross.Y * 6),
+                    Stroke = AmdbYellow, StrokeThickness = 0.5,
+                    IsHitTestVisible = false
+                });
+                var text = $"{stand.Name} {stand.Number}{stand.Suffix}"
+                    .Trim();
+                if (text.Length == 0 || stand.Number == 0)
+                    text = stand.Type ?? "";
+                var label = new TextBlock
+                {
+                    Text = text, Foreground = Brushes.White,
+                    FontWeight = FontWeights.SemiBold,
+                    Background = new SolidColorBrush(
+                        Color.FromArgb(150, 10, 14, 22)),
+                    IsHitTestVisible = false
+                };
+                var (lx, ly) = ToWorldMeters(
+                    stand.Latitude, stand.Longitude);
+                _amdbParkingLabels.Add((label, lx, ly));
+                _amdbLayer.Children.Add(label);
+            }
+        }
+        RefreshAmdbStrokes();
+    }
+
+    private static void RefreshAmdbStrokes()
+    {
+        if (!_amdbBuilt) return;
+        foreach (var line in _amdbCentreLines)
+            line.StrokeThickness = 1.4 / _pixelsPerMeter;
+        foreach (var (poly, _) in _amdbRunwayZones)
+            poly.StrokeThickness = 1.2 / _pixelsPerMeter;
+        foreach (var (poly, _) in _amdbApronVisuals)
+            poly.StrokeThickness = 1.0 / _pixelsPerMeter;
+        foreach (var (solid, dashed, _) in _amdbHoldVisuals)
+        {
+            solid.StrokeThickness = 2.2 / _pixelsPerMeter;
+            dashed.StrokeThickness = 2.2 / _pixelsPerMeter;
+            dashed.StrokeDashArray = new DoubleCollection
+                { 3.0 * _pixelsPerMeter, 2.0 * _pixelsPerMeter };
+        }
+        foreach (var (box, text, x, y) in _amdbTaxiLabels)
+        {
+            box.Visibility = _pixelsPerMeter < 0.025
+                ? Visibility.Collapsed : Visibility.Visible;
+            text.FontSize = 11.0 / _pixelsPerMeter;
+            box.Padding = new Thickness(
+                4.0 / _pixelsPerMeter, 1.5 / _pixelsPerMeter,
+                4.0 / _pixelsPerMeter, 1.5 / _pixelsPerMeter);
+            box.BorderThickness = new Thickness(1.0 / _pixelsPerMeter);
+            box.CornerRadius = new CornerRadius(3.0 / _pixelsPerMeter);
+            Canvas.SetLeft(box,
+                x - (text.Text.Length * 4.0 + 6.0) / _pixelsPerMeter);
+            Canvas.SetTop(box, y - 8.0 / _pixelsPerMeter);
+        }
+        foreach (var (text, x, y) in _amdbParkingLabels)
+        {
+            text.Visibility = _pixelsPerMeter < 0.06
+                ? Visibility.Collapsed : Visibility.Visible;
+            text.FontSize = 10.0 / _pixelsPerMeter;
+            text.Padding = new Thickness(
+                3.0 / _pixelsPerMeter, 1.0 / _pixelsPerMeter,
+                3.0 / _pixelsPerMeter, 1.0 / _pixelsPerMeter);
+            Canvas.SetLeft(text, x + 8.0 / _pixelsPerMeter);
+            Canvas.SetTop(text, y - 6.0 / _pixelsPerMeter);
+        }
+        foreach (var label in _amdbRunwayLabels)
+        {
+            if (label.Tag is not (double lx, double ly)) continue;
+            label.FontSize = 15.0 / _pixelsPerMeter;
+            Canvas.SetLeft(label, lx - 14.0 / _pixelsPerMeter);
+            Canvas.SetTop(label, ly - 8.0 / _pixelsPerMeter);
+        }
+    }
+}
