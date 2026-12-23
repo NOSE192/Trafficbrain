@@ -51,7 +51,11 @@ public class SimConnectClient : IDisposable
         ObjectInfo = 2,
         Traffic = 3,
         FacilityAirport = 100,
-        AirportList = 101
+        AirportList = 101,
+        // Test 145: second Facility channel for flight-plan
+        // origin/destination lookups. Separate request id so its
+        // records never interleave into the loaded airport layout.
+        FlightPlanAirport = 901
     }
 
     // Facility Data API records (built into MSFS, no external data
@@ -290,6 +294,13 @@ public class SimConnectClient : IDisposable
         List<FacilityParking> Parkings, List<string> TaxiNames,
         List<FacilityProcedure> Procedures);
     public event Action<FacilityAirportLayout>? FacilityLayoutReceived;
+    /// Test 145: airport + runways + procedures for one ICAO asked
+    /// through the flight-plan channel (901). Taxi points/paths/
+    /// parkings are not collected there: a plan needs the airport,
+    /// its runways and its SID/STAR, not the ground graph, and the
+    /// loaded airport layout stays untouched.
+    public event Action<string, FacilityAirportLayout>?
+        FlightPlanAirportReceived;
     /// Airports around the user (ident, lat, lon), for auto-detecting
     /// which airport Jon is at instead of a hard-coded test airport.
     public event Action<List<(string Ident, double Lat, double Lon)>>?
@@ -314,6 +325,17 @@ public class SimConnectClient : IDisposable
     private bool _facilityLayoutReceived;
     private int _expectedRunways, _expectedPoints, _expectedPaths,
         _expectedParkings, _expectedNames;
+
+    // Flight-plan channel (901) state: one lookup at a time, the
+    // rest queue. Only airport/runways/procedures are kept.
+    private readonly Queue<string> _fpAirportQueue = new();
+    private string? _fpAirportInFlight;
+    private DateTime _fpAirportAskedAt = DateTime.MinValue;
+    private string _fpName = "";
+    private double _fpLat, _fpLon, _fpAltMeters;
+    private readonly List<FacilityRunway> _fpRunways = new();
+    private readonly List<FacilityProcedure> _fpProcedures = new();
+    private FacilityProcedure? _fpCurrentProcedure;
 
     /// <summary>Ask the sim for an object's resting height data (1 Hz).</summary>
     public void RequestObjectInfo(uint objectId, int requestOffset = 0)
@@ -549,6 +571,50 @@ public class SimConnectClient : IDisposable
                 DataDefinition.FacilityAirport,
                 DataRequest.FacilityAirport, icao, "");
         });
+    }
+
+    /// Test 145: ask MSFS (Facility Data, channel 901) for one
+    /// airport's runways and procedures for a flight plan, without
+    /// touching the loaded airport layout. Lookups queue one at a
+    /// time; a lookup the sim never answers (unknown ICAO) is
+    /// dropped after 12 s so the queue cannot wedge forever, and
+    /// the caller times out on its side too.
+    public void RequestFlightPlanAirport(string icao)
+    {
+        if (string.IsNullOrWhiteSpace(icao)) return;
+        var ident = icao.Trim().ToUpperInvariant();
+        Enqueue(sc =>
+        {
+            if (_fpAirportInFlight == ident ||
+                _fpAirportQueue.Contains(ident)) return;
+            _fpAirportQueue.Enqueue(ident);
+            PumpFlightPlanAirportQueue(sc);
+        });
+    }
+
+    private void PumpFlightPlanAirportQueue(SimConnect sc)
+    {
+        if (_fpAirportInFlight != null &&
+            (DateTime.UtcNow - _fpAirportAskedAt).TotalSeconds > 12)
+        {
+            _logger.LogWarning(
+                "🧭 Flight-plan airport {Icao}: no answer from MSFS, dropped",
+                _fpAirportInFlight);
+            _fpAirportInFlight = null;
+        }
+        if (_fpAirportInFlight != null ||
+            _fpAirportQueue.Count == 0) return;
+        _fpAirportInFlight = _fpAirportQueue.Dequeue();
+        _fpAirportAskedAt = DateTime.UtcNow;
+        _fpName = ""; _fpLat = _fpLon = _fpAltMeters = 0;
+        _fpRunways.Clear(); _fpProcedures.Clear();
+        _fpCurrentProcedure = null;
+        _logger.LogInformation(
+            "🧭 Flight-plan airport: asking MSFS for {Icao}",
+            _fpAirportInFlight);
+        sc.RequestFacilityData(
+            DataDefinition.FacilityAirport,
+            DataRequest.FlightPlanAirport, _fpAirportInFlight, "");
     }
 
     /// Ask MSFS which airports are around the user aircraft.
@@ -1037,6 +1103,72 @@ public class SimConnectClient : IDisposable
     {
         try
         {
+            // Test 145 flight-plan channel: keep only airport,
+            // runways and procedures; taxi records are dropped so
+            // they can never corrupt the loaded layout's indices.
+            if (data.UserRequestId ==
+                (uint)DataRequest.FlightPlanAirport)
+            {
+                switch ((SIMCONNECT_FACILITY_DATA_TYPE)data.Type)
+                {
+                    case SIMCONNECT_FACILITY_DATA_TYPE.AIRPORT:
+                        var fpAirport = (FacilityAirportData)data.Data[0];
+                        _fpName = fpAirport.Name;
+                        _fpLat = fpAirport.Latitude;
+                        _fpLon = fpAirport.Longitude;
+                        _fpAltMeters = fpAirport.AltitudeMeters;
+                        _fpRunways.Clear();
+                        _fpProcedures.Clear();
+                        _fpCurrentProcedure = null;
+                        break;
+                    case SIMCONNECT_FACILITY_DATA_TYPE.RUNWAY:
+                        var fpRunway = (FacilityRunwayData)data.Data[0];
+                        _fpRunways.Add(new FacilityRunway(
+                            RunwayEndName(fpRunway.PrimaryNumber,
+                                          fpRunway.PrimaryDesignator),
+                            RunwayEndName(fpRunway.SecondaryNumber,
+                                          fpRunway.SecondaryDesignator),
+                            fpRunway.CenterLatitude,
+                            fpRunway.CenterLongitude,
+                            fpRunway.Heading, fpRunway.LengthMeters,
+                            fpRunway.WidthMeters,
+                            fpRunway.AltitudeMeters,
+                            fpRunway.SlopeDeg, fpRunway.TrueSlopeDeg));
+                        break;
+                    case SIMCONNECT_FACILITY_DATA_TYPE.DEPARTURE:
+                    case SIMCONNECT_FACILITY_DATA_TYPE.ARRIVAL:
+                        var fpProc = (FacilityProcedureData)data.Data[0];
+                        _fpCurrentProcedure = new FacilityProcedure(
+                            (SIMCONNECT_FACILITY_DATA_TYPE)data.Type ==
+                                SIMCONNECT_FACILITY_DATA_TYPE.DEPARTURE,
+                            fpProc.Name?.Trim() ?? "", 0, new());
+                        _fpProcedures.Add(_fpCurrentProcedure);
+                        break;
+                    case SIMCONNECT_FACILITY_DATA_TYPE.APPROACH_LEG:
+                        var fpLeg = (FacilityLegData)data.Data[0];
+                        if (_fpCurrentProcedure != null &&
+                            Math.Abs(fpLeg.FixLatitude) > 0.01)
+                            _fpCurrentProcedure.Legs.Add(
+                                new FacilityProcedureLeg(
+                                    fpLeg.FixIcao?.Trim() ?? "",
+                                    fpLeg.FixLatitude,
+                                    fpLeg.FixLongitude));
+                        break;
+                    case SIMCONNECT_FACILITY_DATA_TYPE.RUNWAY_TRANSITION:
+                        var fpRt = (FacilityRunwayTransitionData)data.Data[0];
+                        if (_fpCurrentProcedure != null)
+                        {
+                            _fpCurrentProcedure = _fpCurrentProcedure with
+                            {
+                                RunwayNumber = fpRt.RunwayNumber
+                            };
+                            if (_fpProcedures.Count > 0)
+                                _fpProcedures[^1] = _fpCurrentProcedure;
+                        }
+                        break;
+                }
+                return;
+            }
             switch ((SIMCONNECT_FACILITY_DATA_TYPE)data.Type)
             {
                 case SIMCONNECT_FACILITY_DATA_TYPE.AIRPORT:
@@ -1185,6 +1317,29 @@ public class SimConnectClient : IDisposable
     private void OnRecvFacilityDataEnd(
         SimConnect sender, SIMCONNECT_RECV_FACILITY_DATA_END data)
     {
+        // Test 145 flight-plan channel end: hand the airport to
+        // the caller and ask for the next queued lookup.
+        if (data.RequestId == (uint)DataRequest.FlightPlanAirport)
+        {
+            var ident = _fpAirportInFlight ?? "";
+            _fpAirportInFlight = null;
+            _logger.LogInformation(
+                "🧭 Flight-plan airport {Icao}: {Name}, {Runways} " +
+                "runways, {Procedures} procedures",
+                ident, _fpName, _fpRunways.Count, _fpProcedures.Count);
+            if (ident.Length > 0 && (_fpLat != 0 || _fpLon != 0))
+                FlightPlanAirportReceived?.Invoke(ident,
+                    new FacilityAirportLayout(
+                        _fpName, _fpLat, _fpLon, _fpAltMeters,
+                        new List<FacilityRunway>(_fpRunways),
+                        new List<FacilityTaxiPoint>(),
+                        new List<FacilityTaxiPath>(),
+                        new List<FacilityParking>(),
+                        new List<string>(),
+                        new List<FacilityProcedure>(_fpProcedures)));
+            PumpFlightPlanAirportQueue(sender);
+            return;
+        }
         _facilityRequestInFlight = false;
         _logger.LogInformation(
             "🏢 Facility API: layout complete, {Points} points, " +

@@ -606,4 +606,6 @@ internal static class ShellIcons
         "M12 12h.01 M5.6 5.6a9 9 0 1 0 12.8 0 M8.5 8.5a5 5 0 1 0 7 0 M12 12 19 5";
     public const string Clock =
         "M12 21a9 9 0 1 0 0-18a9 9 0 1 0 0 18 M12 7v5l3 2";
+    public const string Route =
+        "M6 19a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M18 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M6 16v-3a3 3 0 0 1 3-3h6a3 3 0 0 0 3-3";
 }

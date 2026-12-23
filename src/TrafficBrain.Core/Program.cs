@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 144;
+    private const int TestNumber = 145;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -1016,6 +1016,8 @@ public partial class ProgramH4
                 _nearbyAirports = airports;
                 TryAutoDetectAirport();
             };
+            _simConnect.FlightPlanAirportReceived +=
+                OnFlightPlanAirportReceived;
             _simConnect.FacilityLayoutReceived += layout =>
             {
                 try { ApplyFacilityLayout(layout); }
@@ -4235,7 +4237,7 @@ public partial class ProgramH4
 
     private static void Zoom(double factor)
     {
-        _pixelsPerMeter = Math.Clamp(_pixelsPerMeter * factor, 0.005, 2.0);
+        _pixelsPerMeter = Math.Clamp(_pixelsPerMeter * factor, 0.000025, 2.0);
         RefreshStrokeThicknesses();
         ApplyMapTransform();
     }
@@ -4278,6 +4280,8 @@ public partial class ProgramH4
         foreach (var label in _runwayLabels)
         {
             if (label.Tag is not (double lx, double ly)) continue;
+            label.Visibility = _pixelsPerMeter < 0.0015
+                ? Visibility.Collapsed : Visibility.Visible;
             label.FontSize = 13.0 / _pixelsPerMeter;
             Canvas.SetLeft(label, lx + 18.0 / _pixelsPerMeter);
             Canvas.SetTop(label, ly - 8.0 / _pixelsPerMeter);
@@ -4325,6 +4329,10 @@ public partial class ProgramH4
             _worldLayer.Children.Add(label);
         }
         label.Text = text;
+        // LOD (Test 145): at continental/world zoom callsign tags
+        // are clutter over the route; silhouettes stay.
+        label.Visibility = _pixelsPerMeter < 0.0015
+            ? Visibility.Collapsed : Visibility.Visible;
         label.FontSize = 11.0 / _pixelsPerMeter;
         var w = text.Length * 7.0 / _pixelsPerMeter;
         var h = 14.0 / _pixelsPerMeter;
@@ -4372,9 +4380,11 @@ public partial class ProgramH4
         if (_tileLayer == null) return;
         var metersPerPixel = 1.0 / _pixelsPerMeter;
         // Web-mercator ground resolution at the airport latitude.
+        // Test 145: down to zoom 0, the whole world like Jon's
+        // Esri screenshot; the old floor of 10 stopped at a region.
         var zoom = (int)Math.Clamp(Math.Round(Math.Log2(
             156543.03392 * Math.Cos(_originLat * Math.PI / 180.0) /
-            metersPerPixel)), 10, 18);
+            metersPerPixel)), 0, 18);
         var n = Math.Pow(2, zoom);
         var tileMeters = 40075016.686 *
             Math.Cos(_originLat * Math.PI / 180.0) / n;
@@ -4401,11 +4411,19 @@ public partial class ProgramH4
             _tileLayer.Children.Clear();
             _loadedTiles.Clear();
         }
-        var x0 = TileX(LonOf(_centerX - halfW));
-        var x1 = TileX(LonOf(_centerX + halfW));
-        var y0 = TileY(LatOf(_centerY - halfH));
-        var y1 = TileY(LatOf(_centerY + halfH));
-        if ((x1 - x0 + 1) * (y1 - y0 + 1) > 64) return;
+        // Clamp corners to the mercator world: at world zoom the
+        // visible rectangle runs past +-180 / the poles, and tile
+        // indices outside [0, n) would request tiles that do not
+        // exist and blank the map.
+        var x0 = Math.Clamp(TileX(Math.Clamp(
+            LonOf(_centerX - halfW), -180, 179.999)), 0, (int)n - 1);
+        var x1 = Math.Clamp(TileX(Math.Clamp(
+            LonOf(_centerX + halfW), -180, 179.999)), 0, (int)n - 1);
+        var y0 = Math.Clamp(TileY(Math.Clamp(
+            LatOf(_centerY - halfH), -85.0511, 85.0511)), 0, (int)n - 1);
+        var y1 = Math.Clamp(TileY(Math.Clamp(
+            LatOf(_centerY + halfH), -85.0511, 85.0511)), 0, (int)n - 1);
+        if ((x1 - x0 + 1) * (y1 - y0 + 1) > 256) return;
         for (var tx = x0; tx <= x1; tx++)
         for (var ty = y0; ty <= y1; ty++)
         {
@@ -4414,11 +4432,17 @@ public partial class ProgramH4
             var lonWest = tx / n * 360.0 - 180.0;
             var latNorth = Math.Atan(Math.Sinh(
                 Math.PI * (1 - 2 * ty / n))) * 180.0 / Math.PI;
+            var latSouth = Math.Atan(Math.Sinh(
+                Math.PI * (1 - 2 * (ty + 1) / n))) * 180.0 / Math.PI;
             var (wx, wy) = ToWorldMeters(latNorth, lonWest);
             var image = new Image
             {
                 Width = tileMeters,
-                Height = tileMeters,
+                // Equirectangular height: tile corners land on
+                // their real lat/lon in world metres. A square
+                // mercator tile stretched over the whole world
+                // would misplace continents vertically.
+                Height = (latNorth - latSouth) * 111320.0,
                 Stretch = Stretch.Fill,
                 Source = new BitmapImage(new Uri(
                     "https://server.arcgisonline.com/ArcGIS/rest/" +

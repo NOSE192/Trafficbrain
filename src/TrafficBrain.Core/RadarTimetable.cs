@@ -316,6 +316,36 @@ public partial class ProgramH4
                 $"{m.Profile.Type.IcaoType} · {m.Callsign} · {place}");
         }
 
+        // Test 145: the generated XXXX -> XXXX flight is a real
+        // row on the board (not PREVISTO): departure at its
+        // origin, arrival at its destination; when neither end
+        // is the loaded airport both rows show as PLAN so the
+        // connection is visible while testing.
+        if (_generatedFlight is { } gen)
+        {
+            var touches = gen.Plan.Origin.Ident == _airportIdent ||
+                          gen.Plan.Destination.Ident == _airportIdent;
+            if (!touches || gen.Plan.Destination.Ident == _airportIdent)
+                arrivals.Add(new ShellBoardRow(
+                    gen.Arrival.ToString("HH:mm"),
+                    touches ? "EN VUELO" : "PLAN DE VUELO",
+                    gen.Plan.Performance.Name, gen.Callsign,
+                    gen.Plan.Origin.Ident, "-", Predicted: false));
+            if (!touches || gen.Plan.Origin.Ident == _airportIdent)
+            {
+                var stand = _aircraftManager?.OriginStand ?? "-";
+                departures.Add(new ShellBoardRow(
+                    gen.Departure.ToString("HH:mm"),
+                    touches ? $"PARQUEO {stand}" : "PLAN DE VUELO",
+                    gen.Plan.Performance.Name, gen.Callsign,
+                    gen.Plan.Destination.Ident, stand,
+                    Predicted: false));
+                NoteStand(stand,
+                    $"{gen.Plan.Performance.Name} · {gen.Callsign} · " +
+                    gen.Plan.Destination.Ident);
+            }
+        }
+
         var predicted = arrivals.Count == 0 && departures.Count == 0;
         if (predicted && _parkings != null)
         {

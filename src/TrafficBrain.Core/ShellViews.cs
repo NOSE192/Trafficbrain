@@ -1099,3 +1099,151 @@ internal sealed class ShellTimetableView
         }
     }
 }
+
+// ---------------------------------------------------------- flight plan
+
+// Test 145: XXXX -> XXXX with an arrow between the fields, every
+// OFP detail below for testing. The view only raises the request
+// and displays status/details it is given.
+internal sealed class ShellFlightPlanView
+{
+    private readonly TextBlock _status = ShellTheme.Label("", 12.5,
+        ShellTheme.Ink2);
+    private readonly TextBlock _details = new()
+    {
+        FontFamily = ShellTheme.Mono, FontSize = 11.5,
+        Foreground = ShellTheme.Ink, TextWrapping = TextWrapping.NoWrap
+    };
+    private string _shown = "";
+
+    public FrameworkElement Root { get; }
+    public event Action<string, string>? GenerateRequested;
+
+    public ShellFlightPlanView()
+    {
+        TextBox IcaoBox(string id, string name)
+        {
+            var box = new TextBox
+            {
+                Style = (Style)ShellTheme.Resources["S.TextBox"],
+                CharacterCasing = CharacterCasing.Upper, MaxLength = 4,
+                Height = 44, FontSize = 20,
+                FontFamily = ShellTheme.Display,
+                TextAlignment = TextAlignment.Center,
+                Padding = new Thickness(6, 8, 6, 0)
+            };
+            AutomationProperties.SetAutomationId(box, id);
+            AutomationProperties.SetName(box, name);
+            return box;
+        }
+        var from = IcaoBox("fp.from", "ICAO de origen");
+        var to = IcaoBox("fp.to", "ICAO de destino");
+        var arrow = ShellTheme.Label("→", 26, ShellTheme.Active,
+            bold: true, font: ShellTheme.Display);
+        arrow.Margin = new Thickness(10, 0, 10, 0);
+        arrow.VerticalAlignment = VerticalAlignment.Center;
+
+        var fields = new Grid { Margin = new Thickness(12, 12, 12, 0) };
+        fields.ColumnDefinitions.Add(
+            new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        fields.ColumnDefinitions.Add(
+            new ColumnDefinition { Width = GridLength.Auto });
+        fields.ColumnDefinitions.Add(
+            new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        Grid.SetColumn(from, 0);
+        Grid.SetColumn(arrow, 1);
+        Grid.SetColumn(to, 2);
+        fields.Children.Add(from);
+        fields.Children.Add(arrow);
+        fields.Children.Add(to);
+
+        var labels = new Grid { Margin = new Thickness(12, 4, 12, 0) };
+        labels.ColumnDefinitions.Add(
+            new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        labels.ColumnDefinitions.Add(
+            new ColumnDefinition { Width = new GridLength(46) });
+        labels.ColumnDefinitions.Add(
+            new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        var fromLabel = ShellTheme.Label("ORIGEN", 10.5,
+            ShellTheme.Ink3, bold: true);
+        fromLabel.HorizontalAlignment = HorizontalAlignment.Center;
+        var toLabel = ShellTheme.Label("DESTINO", 10.5,
+            ShellTheme.Ink3, bold: true);
+        toLabel.HorizontalAlignment = HorizontalAlignment.Center;
+        Grid.SetColumn(fromLabel, 0);
+        Grid.SetColumn(toLabel, 2);
+        labels.Children.Add(fromLabel);
+        labels.Children.Add(toLabel);
+
+        var swap = ShellTheme.NewButton("S.Button",
+            "⇄ Invertir", "fp.swap");
+        swap.Height = 34;
+        swap.Margin = new Thickness(12, 10, 6, 0);
+        swap.Click += (_, _) => (from.Text, to.Text) = (to.Text, from.Text);
+        var generate = ShellTheme.NewButton("S.Button.Primary",
+            ShellTheme.IconLabel(ShellIcons.Route, "Generar flight plan"),
+            "fp.generate");
+        generate.Height = 34;
+        generate.Margin = new Thickness(6, 10, 12, 0);
+        generate.IsEnabled = false;
+        void Submit()
+        {
+            if (from.Text.Trim().Length > 0 && to.Text.Trim().Length > 0)
+                GenerateRequested?.Invoke(from.Text, to.Text);
+        }
+        generate.Click += (_, _) => Submit();
+        foreach (var box in new[] { from, to })
+        {
+            box.TextChanged += (_, _) => generate.IsEnabled =
+                from.Text.Trim().Length >= 3 &&
+                to.Text.Trim().Length >= 3;
+            box.KeyDown += (_, e) =>
+            {
+                if (e.Key != Key.Enter) return;
+                Submit();
+                e.Handled = true;
+            };
+        }
+        var actions = new Grid();
+        actions.ColumnDefinitions.Add(
+            new ColumnDefinition { Width = GridLength.Auto });
+        actions.ColumnDefinitions.Add(
+            new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        Grid.SetColumn(swap, 0);
+        Grid.SetColumn(generate, 1);
+        actions.Children.Add(swap);
+        actions.Children.Add(generate);
+
+        _status.TextWrapping = TextWrapping.Wrap;
+        _status.Margin = new Thickness(12, 12, 12, 8);
+        var scroll = new ScrollViewer
+        {
+            Content = _details,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Margin = new Thickness(12, 0, 12, 12),
+            Padding = new Thickness(10, 8, 10, 8),
+            Background = ShellTheme.Chrome
+        };
+
+        var dock = new DockPanel();
+        var top = new StackPanel();
+        top.Children.Add(fields);
+        top.Children.Add(labels);
+        top.Children.Add(actions);
+        top.Children.Add(_status);
+        DockPanel.SetDock(top, Dock.Top);
+        dock.Children.Add(top);
+        dock.Children.Add(scroll);
+        Root = dock;
+    }
+
+    public void Update(string status, string details)
+    {
+        var key = status + "\n" + details;
+        if (key == _shown) return;
+        _shown = key;
+        _status.Text = status;
+        _details.Text = details;
+    }
+}

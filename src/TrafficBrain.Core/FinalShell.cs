@@ -43,7 +43,7 @@ public partial class ProgramH4
     private sealed record EngineControls(Button Reset, Button Pause,
         TextBox IcaoBox, Button IcaoButton, ListBox Fleet, CheckBox Follow);
 
-    private enum ShellPanel { None, Traffic, Airport, Timetable, Log, Settings }
+    private enum ShellPanel { None, Traffic, Airport, FlightPlan, Timetable, Log, Settings }
 
     private sealed class FinalShellController(Window window, Grid mainGrid,
         ScrollViewer testPanel, Grid mapHost, EngineControls engine)
@@ -53,6 +53,7 @@ public partial class ProgramH4
         private readonly ShellLogView _logView = new();
         private readonly ShellSettingsView _settings = new();
         private readonly ShellTimetableView _timetable = new();
+        private readonly ShellFlightPlanView _flightPlan = new();
         private readonly ShellWelcomeCard _welcome = new();
 
         private ShellPanel _panel = ShellPanel.None;
@@ -262,6 +263,7 @@ public partial class ProgramH4
             var top = new StackPanel { Margin = new Thickness(0, 8, 0, 0) };
             top.Children.Add(RailButton(ShellPanel.Traffic, ShellIcons.Plane, "Tráfico"));
             top.Children.Add(RailButton(ShellPanel.Airport, ShellIcons.Tower, "Aeropuerto"));
+            top.Children.Add(RailButton(ShellPanel.FlightPlan, ShellIcons.Route, "Plan vuelo"));
             top.Children.Add(RailButton(ShellPanel.Timetable, ShellIcons.Clock, "Horarios"));
             top.Children.Add(RailButton(ShellPanel.Log, ShellIcons.Log, "Registro"));
             var settings = RailButton(ShellPanel.Settings, ShellIcons.Sliders, "Ajustes");
@@ -574,6 +576,7 @@ public partial class ProgramH4
             _welcome.Form.DetectRequested += DetectAirport;
             _airport.FrameRequested += () => { FrameAirport(); Refresh(); };
             _logView.FolderRequested += OpenLogFolder;
+            _flightPlan.GenerateRequested += GenerateFlightPlan;
             _settings.TestPanelToggled += on =>
             {
                 _showTestPanel = on;
@@ -625,6 +628,7 @@ public partial class ProgramH4
             {
                 ShellPanel.Traffic => ("Tráfico", _traffic.Root, 340d),
                 ShellPanel.Airport => ("Aeropuerto", _airport.Root, 340d),
+                ShellPanel.FlightPlan => ("Plan de vuelo", _flightPlan.Root, 640d),
                 ShellPanel.Timetable => ("Horarios", _timetable.Root, 920d),
                 ShellPanel.Log => ("Registro en vivo", _logView.Root, 540d),
                 ShellPanel.Settings => ("Ajustes", _settings.Root, 340d),
@@ -846,6 +850,10 @@ public partial class ProgramH4
                 _airport.Update(ident, _airportName, loaded, stands, runways);
             if (_panel == ShellPanel.Log) _logView.Update(_sessionLogPath);
             if (_panel == ShellPanel.Timetable) _timetable.Update(BoardSnapshot());
+            PollGeneratedFlight();
+            if (_panel == ShellPanel.FlightPlan)
+                _flightPlan.Update(_fpStatus, _fpDetails);
+            UpdateFpRouteLayer();
             _airport.Form.Status = _message;
             _welcome.Form.Status = _message;
 
