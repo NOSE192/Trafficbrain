@@ -1128,32 +1128,105 @@ public class AircraftManager
         }
     }
 
+    // Test 151: follow the line-up SEGMENT, not its end node.
+    // Chasing sparse graph nodes with pure pursuit cut the
+    // painted entry curve and drove a diagonal across the
+    // grass to the runway (Jon's G4 screenshot): the yellow
+    // line was the graph, the aircraft was not on it. Project
+    // onto the current segment and steer to a lookahead point
+    // ON that segment, so the driven path is the drawn path.
     private void FollowLineUpPath(double dt)
     {
         var path = _lineUpPath!;
-        while (_lineUpIndex < path.Count &&
-               Distance(_currentLat, _currentLon,
-                        path[_lineUpIndex].Latitude,
-                        path[_lineUpIndex].Longitude) < 8.0)
-            _lineUpIndex++;
+        while (_lineUpIndex < path.Count)
+        {
+            var a = path[_lineUpIndex - 1];
+            var b = path[_lineUpIndex];
+            var (along, segLen) = SegmentProjectionMeters(
+                a.Latitude, a.Longitude, b.Latitude, b.Longitude);
+            var dEnd = Distance(_currentLat, _currentLon,
+                b.Latitude, b.Longitude);
+            if (dEnd < 6.0 || along >= segLen - 2.0)
+            { _lineUpIndex++; continue; }
+            break;
+        }
         if (_lineUpIndex >= path.Count) return;
-        var wp = path[_lineUpIndex];
+        var from = path[_lineUpIndex - 1];
+        var to = path[_lineUpIndex];
+        var (projAlong, segLength) = SegmentProjectionMeters(
+            from.Latitude, from.Longitude,
+            to.Latitude, to.Longitude);
+        // Lookahead grows a little with speed but never leaves
+        // the segment: at the corner it sits on the corner.
+        var lookahead = Math.Clamp(
+            10.0 + _currentSpeedKts * 1.2, 12.0, 24.0);
+        var targetAlong = Math.Min(segLength,
+            Math.Max(projAlong, 0.0) + lookahead);
+        var f = segLength > 0 ? targetAlong / segLength : 1.0;
+        var targetLat = from.Latitude +
+            (to.Latitude - from.Latitude) * f;
+        var targetLon = from.Longitude +
+            (to.Longitude - from.Longitude) * f;
         var bearing = Bearing(_currentLat, _currentLon,
-            wp.Latitude, wp.Longitude);
+            targetLat, targetLon);
         var err = WrapAngle(bearing - _currentHeading);
-        var dist = Distance(_currentLat, _currentLon,
-            wp.Latitude, wp.Longitude);
         if (Math.Abs(err) > 60)
         {
-            _currentSpeedKts = Approach(_currentSpeedKts, 0, 5.0 * dt);
+            _currentSpeedKts = Approach(_currentSpeedKts, 0, 2.0 * dt);
             _currentHeading = NormalizeHeading(_currentHeading +
                 Math.Clamp(err, -8 * dt, 8 * dt));
             return;
         }
-        var speed = dist < 40 ? 5.0
-            : Math.Min(Profile.Type.TaxiSpeedKts, 10.0);
-        MoveToward(wp.Latitude, wp.Longitude, bearing, speed, dt,
+        var remaining = RemainingPathMeters(path, _lineUpIndex);
+        var speed = Math.Min(
+            Math.Min(Profile.Type.TaxiSpeedKts, 10.0),
+            Math.Max(StopSpeedCapKts(remaining), 3.0));
+        MoveToward(targetLat, targetLon, bearing,
+            Math.Min(speed, TaxiSpeedForTurn(bearing)), dt,
             onGround: true);
+    }
+
+    // Along-track metres of the aircraft projected on segment
+    // A->B (can be negative / past B), plus the segment length.
+    private (double Along, double Length) SegmentProjectionMeters(
+        double aLat, double aLon, double bLat, double bLon)
+    {
+        var cosLat = Math.Cos(aLat * Math.PI / 180.0);
+        var bx = (bLon - aLon) * 111320.0 * cosLat;
+        var by = (bLat - aLat) * 111320.0;
+        var px = (_currentLon - aLon) * 111320.0 * cosLat;
+        var py = (_currentLat - aLat) * 111320.0;
+        var len = Math.Sqrt(bx * bx + by * by);
+        if (len < 0.01) return (0.0, 0.0);
+        return ((px * bx + py * by) / len, len);
+    }
+
+    // Metres still to drive from the aircraft through
+    // path[fromIndex..] to the final node.
+    private double RemainingPathMeters(
+        List<TaxiNode> path, int fromIndex)
+    {
+        if (fromIndex >= path.Count) return 0.0;
+        var total = Distance(_currentLat, _currentLon,
+            path[fromIndex].Latitude, path[fromIndex].Longitude);
+        for (var i = fromIndex; i + 1 < path.Count; i++)
+            total += Distance(path[i].Latitude, path[i].Longitude,
+                path[i + 1].Latitude, path[i + 1].Longitude);
+        return total;
+    }
+
+    // Test 151: progressive braking to a stop point. Speed cap
+    // from constant comfortable deceleration (0.32 m/s2, about
+    // 0.6 kt/s): v = sqrt(2*a*d). At 10 kt the cap starts
+    // biting ~41 m out and eases to a creep at the stop line,
+    // instead of taxi speed until the node and then 0.
+    private static double StopSpeedCapKts(double distanceMeters)
+    {
+        var d = Math.Max(distanceMeters - 2.0, 0.0);
+        var cap = Math.Sqrt(2.0 * 0.32 * d) / 0.514444;
+        // Creep so the last metres still close instead of
+        // asymptoting short of the stand / holding point.
+        return distanceMeters > 4.0 ? Math.Max(cap, 1.5) : cap;
     }
 
     public void SetRunwayEnd(double lat, double lon)
@@ -1865,11 +1938,11 @@ public class AircraftManager
                     UpdateLineUp(dt);
                     break;
                 case AircraftState.HoldingShort:
-                    _currentSpeedKts = Approach(_currentSpeedKts, 0, 5.0 * dt);
+                    _currentSpeedKts = Approach(_currentSpeedKts, 0, 2.0 * dt);
                     _yawRateDegSec = 0;
                     if (FullPattern &&
                         (DateTime.UtcNow - _stateEntryTime).TotalSeconds > 2 &&
-                        !RunwayBusy())
+                        !RunwayBusy() && LineUpPathVerified())
                     {
                         _state = AircraftState.LineUp;
                         _stateEntryTime = DateTime.UtcNow;
@@ -1949,7 +2022,9 @@ public class AircraftManager
     // The final node is precise when it is the stand (park on it),
     // but passable when behind for holding/await points, where
     // already being past it is exactly where the next state starts.
-    private void AdvancePastReachedWaypoints(bool passFinalWhenBehind)
+    private void AdvancePastReachedWaypoints(
+        bool passFinalWhenBehind,
+        double finalCaptureMeters = WAYPOINT_REACHED_METERS)
     {
         if (_taxiPath == null) return;
         while (_currentWaypointIndex < _taxiPath.Count)
@@ -1957,12 +2032,16 @@ public class AircraftManager
             var wp = _taxiPath[_currentWaypointIndex];
             var d = Distance(_currentLat, _currentLon,
                              wp.Latitude, wp.Longitude);
-            if (d < WAYPOINT_REACHED_METERS)
+            var isFinalNode =
+                _currentWaypointIndex + 1 >= _taxiPath.Count;
+            var capture = isFinalNode
+                ? finalCaptureMeters : WAYPOINT_REACHED_METERS;
+            if (d < capture)
             {
                 _currentWaypointIndex++;
                 continue;
             }
-            var isFinal = _currentWaypointIndex + 1 >= _taxiPath.Count;
+            var isFinal = isFinalNode;
             if (isFinal && !passFinalWhenBehind) break;
             var passed = !isFinal && Distance(
                 _currentLat, _currentLon,
@@ -1977,13 +2056,48 @@ public class AircraftManager
         }
     }
 
+    // Test 151: no verified graph entry, no runway entry.
+    // The old fallback drove a straight chord from the
+    // holding point to threshold+60 m across the grass.
+    private bool _lineUpRefusedLogged;
+    private bool LineUpPathVerified()
+    {
+        var ok = _lineUpPath is { Count: >= 2 } &&
+            _runwayThreshold.HasValue;
+        if (ok)
+        {
+            var end = _lineUpPath![^1];
+            var (tLat, tLon) = _runwayThreshold!.Value;
+            var h = _runwayHeading * Math.PI / 180.0;
+            var east = (end.Longitude - tLon) * 111320.0 *
+                Math.Cos(tLat * Math.PI / 180.0);
+            var north = (end.Latitude - tLat) * 111320.0;
+            var cross = east * Math.Cos(h) - north * Math.Sin(h);
+            var along = east * Math.Sin(h) + north * Math.Cos(h);
+            ok = Math.Abs(cross) <= 30.0 &&
+                along > -50.0 && along < _runwayLengthM;
+        }
+        if (!ok && !_lineUpRefusedLogged)
+        {
+            _lineUpRefusedLogged = true;
+            _logger.LogWarning(
+                "✋ Line-up refused: no verified taxi-graph " +
+                "entry to the centreline; holding short " +
+                "instead of cutting across the grass");
+        }
+        if (ok) _lineUpRefusedLogged = false;
+        return ok;
+    }
+
     private void UpdateTaxiOut(double dt)
     {
         if (_taxiPath == null || _currentWaypointIndex >= _taxiPath.Count)
         {
             // Reached end of taxi path
             var lastNode = _taxiPath?[^1];
-            _currentSpeedKts = 0;
+            // Test 151: do not zero the speed here; the
+            // braking profile arrives at a creep and
+            // HoldingShort decays the rest progressively.
             _yawRateDegSec = 0;
             if (FullPattern)
             {
@@ -2011,7 +2125,8 @@ public class AircraftManager
             return;
         }
         
-        AdvancePastReachedWaypoints(passFinalWhenBehind: true);
+        AdvancePastReachedWaypoints(passFinalWhenBehind: true,
+            finalCaptureMeters: 3.0);
         if (_currentWaypointIndex >= _taxiPath.Count)
             return;  // Will transition next frame
         var waypoint = _taxiPath[_currentWaypointIndex];
@@ -2046,8 +2161,13 @@ public class AircraftManager
             }
         }
         var bearing = Bearing(_currentLat, _currentLon, targetLat, targetLon);
+        // Test 151: ease into the holding point on the braking
+        // profile, not taxi speed until the node then a stop.
+        var stopCap = StopSpeedCapKts(
+            RemainingPathMeters(_taxiPath, _currentWaypointIndex));
         MoveToward(targetLat, targetLon, bearing,
-            Math.Min(TaxiSpeedForTurn(bearing), speedCap), dt, onGround: true);
+            Math.Min(Math.Min(TaxiSpeedForTurn(bearing), speedCap),
+                Math.Max(stopCap, 1.5)), dt, onGround: true);
     }
 
     private void UpdateLineUp(double dt)
@@ -3080,7 +3200,8 @@ public class AircraftManager
         
         // Intermediate corners pass abeam like the runway exit;
         // the final stand node stays precise so it parks on it.
-        AdvancePastReachedWaypoints(passFinalWhenBehind: false);
+        AdvancePastReachedWaypoints(passFinalWhenBehind: false,
+            finalCaptureMeters: 3.0);
         if (_currentWaypointIndex >= _taxiPath.Count) return;
 
         // Replan once per waypoint reached, never on the final
@@ -3116,7 +3237,13 @@ public class AircraftManager
         var waypoint = _taxiPath[_currentWaypointIndex];
 
         var bearing = Bearing(_currentLat, _currentLon, waypoint.Latitude, waypoint.Longitude);
-        MoveToward(waypoint.Latitude, waypoint.Longitude, bearing, TaxiSpeedForTurn(bearing), dt, onGround: true);
+        // Test 151: progressive braking into the gate on the
+        // distance profile, creep for the last metres.
+        var stopCap = StopSpeedCapKts(
+            RemainingPathMeters(_taxiPath, _currentWaypointIndex));
+        MoveToward(waypoint.Latitude, waypoint.Longitude, bearing,
+            Math.Min(TaxiSpeedForTurn(bearing),
+                Math.Max(stopCap, 1.2)), dt, onGround: true);
     }
 
     private double TaxiSpeedForTurn(double bearing)
@@ -3286,8 +3413,13 @@ public class AircraftManager
                         (d - 60) / 10.0));
             }
         }
+        // Test 151: ground speed changes are progressive
+        // (about 0.6 m/s2 braking), not the old 3.5 kt/s grab.
+        var rateKtsPerSec = onGround
+            ? (_currentSpeedKts < speedKts ? 1.4 : 1.3)
+            : (_currentSpeedKts < speedKts ? 2.0 : 3.5);
         _currentSpeedKts = Approach(_currentSpeedKts, speedKts,
-                                    (_currentSpeedKts < speedKts ? 2.0 : 3.5) * dt);
+                                    rateKtsPerSec * dt);
         var headingError = WrapAngle(desiredHeading - _currentHeading);
         _steeringInputDeg = Math.Clamp(headingError * 1.6, -65, 65);
         var speedMs = _currentSpeedKts * 0.514444;

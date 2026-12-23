@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 150;
+    private const int TestNumber = 151;
 
     private static SimConnectClient? _simConnect;
     private static GroundHandlingManager? _groundHandling;
@@ -2574,11 +2574,17 @@ public partial class ProgramH4
                 { joinAlong = ral; how = "prolongación del último tramo"; }
             }
         }
-        if (how.StartsWith("perp") && Math.Abs(holdCross) > 120.0)
+        // Test 151: a synthetic connector is only the short
+        // painted link from a holding point already beside
+        // the runway. From further out it was the diagonal
+        // across the grass in Jon's screenshot: no graph
+        // path, no entry (the aircraft holds short).
+        if (Math.Abs(holdCross) > 45.0)
         {
             Log.Warning(
                 "Runway entry: {Hold} a {Cross:F0} m del eje y sin " +
-                "camino; sin entrada fiable",
+                "camino en el grafo; sin entrada fiable, " +
+                "no se inventa diagonal",
                 hold.NodeId, Math.Abs(holdCross));
             return new List<TaxiNode> { hold };
         }
