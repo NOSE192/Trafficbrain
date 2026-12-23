@@ -292,6 +292,102 @@ public sealed record AircraftInstance(
 
     public double LiftoffSpeedKts => RotationSpeedKts + 7.0;
 
+    /// V2, takeoff safety speed: VR + 10 kt (typical narrowbody
+    /// spread; heavies similar). Climbed at after liftoff.
+    public double V2SpeedKts => RotationSpeedKts + 10.0;
+
+    /// VMCG approximation: minimum control speed on ground, floor
+    /// for V1. ~0.82 VR for typical twins; estimate per type class.
+    public double VmcgKts => RotationSpeedKts * 0.82;
+
+    // ---- Takeoff performance / V1 (Test 133) ----
+    // One engine, parameters from type + load: acceleration model
+    // matches UpdateTakeoff, RTO braking is autobrake MAX plus
+    // spoilers/reverse. V1 is the balanced-field speed for the
+    // runway actually available: accelerate to V1 and stop, or
+    // continue past V1 and lift off, both inside the pavement.
+    public sealed record TakeoffPerformance(
+        double V1Kts, double VrKts, double V2Kts,
+        double AvailableMeters, double AccelStopMeters,
+        double AccelGoMeters, bool Sufficient, string Note);
+
+    private double AccelMs2(double iasKt, double gradient) =>
+        Math.Max(1.0, 4.5 * AccelerationFactor *
+            (1.0 - iasKt / 240.0) - 9.81 * gradient);
+
+    /// Ground distance to accelerate from rest to a ground speed,
+    /// integrating the same accel model the roll uses. Headwind
+    /// means the wing reaches IAS at lower ground speed.
+    private double AccelDistanceMeters(double groundKt,
+        double headwindKt, double gradient)
+    {
+        double dist = 0, v = 0;
+        var target = Math.Max(0, groundKt) * 0.514444;
+        while (v < target)
+        {
+            var ias = v / 0.514444 + headwindKt;
+            var a = AccelMs2(Math.Max(0, ias), gradient);
+            var dv = Math.Min(0.5, target - v);
+            dist += v * dv / a + dv * dv / (2 * a);
+            v += dv;
+        }
+        return dist;
+    }
+
+    /// RTO stopping distance from a ground speed: 2 s recognition/
+    /// transition at speed, then autobrake MAX ~3.2 m/s2 plus
+    /// spoiler/reverse drag, slope helps uphill, hurts downhill.
+    public double RtoStopDistanceMeters(double groundKt,
+        double gradient)
+    {
+        var v = Math.Max(0, groundKt) * 0.514444;
+        var decel = Math.Max(1.5, 3.2 + 9.81 * gradient);
+        return v * 2.0 + v * v / (2 * decel);
+    }
+
+    public TakeoffPerformance ComputeTakeoffPerformance(
+        double availableMeters, double headwindKt, double gradient)
+    {
+        var vr = RotationSpeedKts;
+        var vrGround = Math.Max(0, vr - headwindKt);
+        // Accel-go: to VR plus rotation/liftoff segment (~3 s).
+        var accelGo = AccelDistanceMeters(vrGround, headwindKt,
+                          gradient) + vrGround * 0.514444 * 3.0;
+        double AccelStop(double v1Ias)
+        {
+            var g = Math.Max(0, v1Ias - headwindKt);
+            return AccelDistanceMeters(g, headwindKt, gradient) +
+                   RtoStopDistanceMeters(g, gradient);
+        }
+        // Balanced V1: highest speed whose accel-stop fits.
+        double v1 = vr;
+        if (AccelStop(vr) > availableMeters)
+        {
+            double lo = 0, hi = vr;
+            for (int i = 0; i < 40; i++)
+            {
+                var mid = (lo + hi) / 2;
+                if (AccelStop(mid) <= availableMeters) lo = mid;
+                else hi = mid;
+            }
+            v1 = lo;
+        }
+        var sufficient = accelGo <= availableMeters &&
+                         v1 >= VmcgKts;
+        var note = !sufficient
+            ? (accelGo > availableMeters
+                ? "accel-go exceeds runway"
+                : "balanced V1 below VMCG")
+            : (v1 >= vr - 0.5 ? "V1 = VR, field not limiting"
+                               : "balanced field");
+        // V1 never below VMCG in operation; if balanced is lower
+        // the field is insufficient, flagged above.
+        v1 = Math.Clamp(Math.Max(v1, Math.Min(VmcgKts, vr)), 0, vr);
+        return new TakeoffPerformance(v1, vr, V2SpeedKts,
+            availableMeters, AccelStop(v1), accelGo, sufficient,
+            note);
+    }
+
     public double ApproachSpeedKts => Type.ApproachSpeedAtReferenceKts *
         Math.Sqrt(LandingWeightKg / Type.ReferenceLandingWeightKg);
 
@@ -355,7 +451,7 @@ public sealed record AircraftInstance(
         $"cargo {Load.CargoKg:F0} kg, catering {Load.CateringKg:F0} kg, " +
         $"fuel {Load.FuelKg:F0} kg, ZFW {ZeroFuelWeightKg:F0}, " +
         $"TOW {TakeoffWeightKg:F0}, LW {LandingWeightKg:F0} kg, " +
-        $"VR {RotationSpeedKts:F0} kt, VAPP {ApproachSpeedKts:F0} kt, " +
+        $"VR {RotationSpeedKts:F0} kt, V2 {V2SpeedKts:F0} kt, VAPP {ApproachSpeedKts:F0} kt, " +
         $"TO dist {RequiredTakeoffDistanceMeters:F0} m, " +
         $"LDG dist {RequiredLandingDistanceMeters:F0} m, " +
         $"app cat {Type.ApproachCategory}, " +

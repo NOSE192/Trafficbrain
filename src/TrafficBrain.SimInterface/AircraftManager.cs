@@ -283,6 +283,12 @@ public class AircraftManager
     private readonly Dictionary<int, (double Sum, int Count)>
         _runwayProfileBins = new();
     private bool _gate1000Checked, _gate500Checked;
+    // V1/RTO (Test 133): performance computed at brake release
+    // for this runway/wind/slope/load; V1 callout once per roll.
+    private AircraftInstance.TakeoffPerformance? _takeoffPerf;
+    private bool _v1Called, _vrCalled, _takeoffRefusedLogged;
+    public AircraftInstance.TakeoffPerformance? TakeoffPerf
+    { get { lock (_sync) return _takeoffPerf; } }
     private bool _gearDownCommanded;
     public double ThresholdElevationFt
     { get { lock (_sync) return _thresholdElevFt ?? _groundAltitudeFt; } }
@@ -577,6 +583,7 @@ public class AircraftManager
         TaxiIn,
         GoAround,
         LineUp,
+        RejectedTakeoff,
         Complete
     }
 
@@ -1103,6 +1110,7 @@ public class AircraftManager
                 _farEndElevFt = farEndElevFt;
             if (!sameRunway) _runwayProfileBins.Clear();
             _gate1000Checked = _gate500Checked = false;
+            _takeoffRefusedLogged = false;
         }
         _logger.LogInformation(
             "Runway axis set: threshold ({Lat:F6}, {Lon:F6}), hdg {Hdg:F1}, " +
@@ -1129,6 +1137,43 @@ public class AircraftManager
                 _runwayHeading = _currentHeading;
             }
 
+            // V1/VR/V2 for this type, load, wind, slope and the
+            // runway actually ahead (Facility gives no ASDA/TORA,
+            // so physical length from the start point is used).
+            var headwind = WindSpeedKt * Math.Cos(
+                (WindDirectionDeg - _runwayHeading) *
+                Math.PI / 180.0);
+            var available = Math.Max(0.0,
+                _runwayLengthM - AlongTrackFromThreshold());
+            _takeoffPerf = Profile.ComputeTakeoffPerformance(
+                available, headwind, RunwayGradient);
+            if (!_takeoffPerf.Sufficient)
+            {
+                if (!_takeoffRefusedLogged)
+                {
+                    _takeoffRefusedLogged = true;
+                    _logger.LogWarning(
+                        "⛔ TAKEOFF REFUSED: runway insufficient " +
+                        "({Note}); avail {Avail:F0} m, accel-go " +
+                        "{Go:F0} m, accel-stop {Stop:F0} m, " +
+                        "V1 {V1:F0} VR {Vr:F0} V2 {V2:F0} kt",
+                        _takeoffPerf.Note, available,
+                        _takeoffPerf.AccelGoMeters,
+                        _takeoffPerf.AccelStopMeters,
+                        _takeoffPerf.V1Kts, _takeoffPerf.VrKts,
+                        _takeoffPerf.V2Kts);
+                }
+                return;
+            }
+            _logger.LogInformation(
+                "🧮 V-speeds: V1 {V1:F0} VR {Vr:F0} V2 {V2:F0} kt " +
+                "({Note}); avail {Avail:F0} m, accel-stop {Stop:F0} m, " +
+                "accel-go {Go:F0} m, headwind {Hw:F0} kt, gradient {Grad:P2}",
+                _takeoffPerf.V1Kts, _takeoffPerf.VrKts,
+                _takeoffPerf.V2Kts, _takeoffPerf.Note, available,
+                _takeoffPerf.AccelStopMeters,
+                _takeoffPerf.AccelGoMeters, headwind, RunwayGradient);
+            _v1Called = _vrCalled = false;
             _currentSpeedKts = 0;
             _verticalSpeedFpm = 0;
             _yawRateDegSec = 0;
@@ -1137,6 +1182,74 @@ public class AircraftManager
             _state = AircraftState.TakingOff;
             _stateEntryTime = DateTime.UtcNow;
             _logger.LogInformation("▶ State: TakingOff");
+        }
+    }
+
+    /// RTO test button / automatic reject: before V1 the crew
+    /// stops (autobrake MAX, spoilers, reverse); at/after V1 the
+    /// takeoff continues, that is the whole point of V1.
+    public void RequestRejectedTakeoff(string reason = "test button")
+    {
+        lock (_sync)
+        {
+            if (_state != AircraftState.TakingOff || _liftoffSent)
+            {
+                _logger.LogWarning(
+                    "RTO ignored in state {State}", _state);
+                return;
+            }
+            var v1 = _takeoffPerf?.V1Kts ?? Profile.RotationSpeedKts;
+            if (_currentSpeedKts >= v1)
+            {
+                _logger.LogWarning(
+                    "🛫 RTO requested at {Speed:F0} kt >= V1 {V1:F0}: " +
+                    "CONTINUING takeoff", _currentSpeedKts, v1);
+                return;
+            }
+            _state = AircraftState.RejectedTakeoff;
+            _stateEntryTime = DateTime.UtcNow;
+            _rolloutSystemsSent = false;
+            _logger.LogWarning(
+                "🛑 REJECTED TAKEOFF ({Reason}) at {Speed:F0} kt " +
+                "(V1 {V1:F0}): autobrake MAX, spoilers, reverse",
+                reason, _currentSpeedKts, v1);
+        }
+        SetSpoilers(2);
+        if (!_reverseOn) ToggleReverseThrust();
+    }
+
+    private void UpdateRejectedTakeoff(double dt)
+    {
+        // Autobrake MAX ~3.2 m/s2 + spoiler/reverse drag; slope
+        // helps uphill. Nose stays down, centreline steering.
+        var decelMs2 = Math.Max(1.5, 3.2 + 9.81 * RunwayGradient) +
+                       (_currentSpeedKts > 60 ? 0.4 : 0.0);
+        _currentSpeedKts = Math.Max(0,
+            _currentSpeedKts - decelMs2 / 0.514444 * dt);
+        _currentPitch = Approach(_currentPitch, 0, 1.5 * dt);
+        _currentBank = Approach(_currentBank, 0, 8.0 * dt);
+        SteerToRunwayCentreline(dt, maxYawRate: 1.5);
+        MoveAlongHeading(dt, applyWind: true);
+        _groundAltitudeFt =
+            RunwayGroundElevFt(AlongTrackFromThreshold());
+        _currentAlt = GroundPlaneAltitudeFt;
+        _verticalSpeedFpm = 0;
+        if (_currentSpeedKts < 60 && !_rolloutSystemsSent)
+        {
+            _rolloutSystemsSent = true;
+            if (_reverseOn) ToggleReverseThrust();
+        }
+        if (_currentSpeedKts <= 0.5)
+        {
+            _currentSpeedKts = 0;
+            SetSpoilers(0);
+            SetFlaps(0);
+            _state = AircraftState.Complete;
+            _stateEntryTime = DateTime.UtcNow;
+            _logger.LogWarning(
+                "🛑 RTO stopped on runway, {Remain:F0} m remaining",
+                Math.Max(0, _runwayLengthM -
+                    AlongTrackFromThreshold()));
         }
     }
 
@@ -1191,7 +1304,7 @@ public class AircraftManager
             if (t.State is AircraftState.TakingOff or
                 AircraftState.Takeoff or AircraftState.Rollout or
                 AircraftState.RunwayExit or AircraftState.Landing or
-                AircraftState.LineUp)
+                AircraftState.LineUp or AircraftState.RejectedTakeoff)
                 return true;
             if (t.State is AircraftState.FinalApproach or
                 AircraftState.Final or AircraftState.Base or
@@ -1316,6 +1429,9 @@ public class AircraftManager
                 case AircraftState.Rollout:
                     UpdateRollout(dt);
                     break;
+                case AircraftState.RejectedTakeoff:
+                    UpdateRejectedTakeoff(dt);
+                    break;
                 case AircraftState.GoAround:
                     UpdateGoAround(dt);
                     break;
@@ -1376,7 +1492,7 @@ public class AircraftManager
             AircraftState.Downwind or AircraftState.Base or
             AircraftState.Final or AircraftState.FinalApproach or
             AircraftState.Landing or AircraftState.GoAround => 1 | 2 | 4 | 8 | 32,
-            AircraftState.Rollout => 1 | 2 | 16 | 32,
+            AircraftState.Rollout or AircraftState.RejectedTakeoff => 1 | 2 | 16 | 32,
             AircraftState.Complete => 1,
             _ => 0
         };
@@ -1587,6 +1703,21 @@ public class AircraftManager
         var accelMs2 = Math.Max(1.0, 4.5 * Profile.AccelerationFactor *
             (1.0 - _currentSpeedKts / 240.0) - 9.81 * RunwayGradient);
         _currentSpeedKts += accelMs2 / 0.514444 * dt;
+        if (_takeoffPerf != null && !_liftoffSent)
+        {
+            if (!_v1Called && _currentSpeedKts >= _takeoffPerf.V1Kts)
+            {
+                _v1Called = true;
+                _logger.LogInformation("📣 V1 ({V1:F0} kt)",
+                    _takeoffPerf.V1Kts);
+            }
+            if (!_vrCalled && _currentSpeedKts >= _takeoffPerf.VrKts)
+            {
+                _vrCalled = true;
+                _logger.LogInformation("📣 ROTATE (VR {Vr:F0} kt)",
+                    _takeoffPerf.VrKts);
+            }
+        }
 
         SteerToRunwayCentreline(dt, maxYawRate: _liftoffSent ? 3.0 : 1.5);
         // Weathervane: crosswind pushes the nose into wind on the roll,
@@ -2659,7 +2790,7 @@ public class AircraftManager
     private bool IsOnGroundState() =>
         (_state is AircraftState.Parked or AircraftState.TaxiOut or AircraftState.TaxiIn
             or AircraftState.RunwayExit or AircraftState.AwaitingStand
-            or AircraftState.HoldingShort or AircraftState.Rollout or AircraftState.Complete) ||
+            or AircraftState.HoldingShort or AircraftState.Rollout or AircraftState.RejectedTakeoff or AircraftState.Complete) ||
         ((_state == AircraftState.TakingOff || _state == AircraftState.Takeoff) &&
             !_liftoffSent) ||
         (_state == AircraftState.Landing && _currentAlt <= GroundPlaneAltitudeFt + 5);

@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 132;
+    private const int TestNumber = 133;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -412,6 +412,10 @@ public partial class ProgramH4
             phaseRow.Children.Add(sit1Button);
             phaseRow.Children.Add(sit2Button);
             phaseRow.Children.Add(sit3Button);
+            var rtoButton = MakeButton("🛑 RTO (abortar)");
+            rtoButton.Click += (s, e) =>
+                _aircraftManager?.RequestRejectedTakeoff();
+            phaseRow.Children.Add(rtoButton);
             foreach (var level in new[] { 1, 2, 3 })
             {
                 var emergButton = MakeButton($"🚒 EMERG {level}");
@@ -669,6 +673,9 @@ public partial class ProgramH4
                     $"Speed: {m.GetSpeedKts():F0} kt   Alt: {m.GetAltitudeFt():F0} ft   " +
                     $"RA: {m.RadioAltitudeFt:F0} ft   Thr: {m.ThresholdElevationFt:F0} ft   " +
                     $"Cat {m.Profile.Type.ApproachCategory} EWH {m.Profile.Type.EyeToWheelHeightMeters:F1} m   " +
+                    (m.TakeoffPerf == null
+                        ? $"V1 - VR {m.Profile.RotationSpeedKts:F0} V2 {m.Profile.V2SpeedKts:F0} kt   "
+                        : $"V1 {m.TakeoffPerf.V1Kts:F0} VR {m.TakeoffPerf.VrKts:F0} V2 {m.TakeoffPerf.V2Kts:F0} kt   ") +
                     $"Hdg: {m.GetHeading():F0}°";
             }
 
