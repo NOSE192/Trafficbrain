@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 151;
+    private const int TestNumber = 152;
 
     private static SimConnectClient? _simConnect;
     private static GroundHandlingManager? _groundHandling;
@@ -93,6 +93,7 @@ public partial class ProgramH4
     private static double _simQnhHpa;
     private static double _simVisibilityMeters;
     private static int _simPrecipState;
+    private static bool _forceFollowMe;
     private static string _simEnvLogKey = "";
     internal static string PrecipText(int state) =>
         (state & 4) != 0 ? "nieve" : (state & 2) != 0 ? "lluvia" : "sin precip.";
@@ -302,7 +303,23 @@ public partial class ProgramH4
                         m => _parkings?.Any(pk =>
                             pk.HasJetway &&
                             StandNameOf(pk) == m.OriginStand)
-                            ?? false);
+                            ?? false,
+                        // Test 152 guidance environment.
+                        _simEnvReceived
+                            ? _simVisibilityMeters : 10000,
+                        _simLocalTimeSeconds,
+                        _parkings?.Count ?? 0,
+                        _forceFollowMe,
+                        m =>
+                        {
+                            var pk = _parkings?.FirstOrDefault(
+                                x => x.ParkingId ==
+                                     m.ArrivalParkingId);
+                            return pk == null
+                                ? null
+                                : (pk.Latitude, pk.Longitude,
+                                    pk.Heading);
+                        });
                 }
                 else
                     // Bridge mode: keep the JSON snapshot fresh while
@@ -559,6 +576,21 @@ public partial class ProgramH4
                       "debe estar Parked en gate.";
             };
             phaseRow.Children.Add(fullTurnaroundButton);
+            var followMeButton = MakeButton("🚗 FOLLOW-ME");
+            followMeButton.Click += (s, e) =>
+            {
+                _forceFollowMe = !_forceFollowMe;
+                followMeButton.Content = _forceFollowMe
+                    ? "🚗 FOLLOW-ME ON" : "🚗 FOLLOW-ME";
+                statusText.Text += _forceFollowMe
+                    ? "\n\n🚗 Follow-me forzado: coche guía " +
+                      "50 m por delante en taxi."
+                    : "\n\n🚗 Follow-me automático " +
+                      "(baja visibilidad / noche).";
+                Log.Information("🚗 Follow-me forced {State}",
+                    _forceFollowMe);
+            };
+            phaseRow.Children.Add(followMeButton);
             foreach (var level in new[] { 1, 2, 3 })
             {
                 var emergButton = MakeButton($"🚒 EMERG {level}");
@@ -1890,6 +1922,7 @@ public partial class ProgramH4
                 // Whole fleet, not just the selected one: with
                 // unlimited spawn Reset left the rest alive and
                 // moving, stands occupied forever.
+                _groundHandling?.ClearAll();
                 foreach (var m in _fleet.ToArray()) m.Despawn();
                 if (_fleet.Count > 1) _fleet.RemoveRange(1, _fleet.Count - 1);
                 _selectedAircraft = 0;

@@ -42,6 +42,11 @@ public class AircraftManager
     /// The UI owns stand bookkeeping and reads this to know who
     /// holds the stand and when it can be freed.
     public int ArrivalParkingId => _arrivalParkingId;
+    /// Assigned arrival stand pose (Facility parking), supplied
+    /// by Program which owns the layout. Marshaller guidance
+    /// falls back to the taxi path's final node/segment.
+    public (double Lat, double Lon, double HeadingDeg)?
+        ArrivalStandPose { get; set; }
     public string RouteFrom { get; set; } = "LEBL";
     public string RouteTo { get; set; } = "LEBL";
     public DateTime? DepartureTime { get; set; }
@@ -453,6 +458,17 @@ public class AircraftManager
     private DateTime _tugWaitSinceUtc = DateTime.MinValue;
     private string _towStandName = "";
     private DateTime? _deadlockSince;
+    // ---- Test 152 guidance ----
+    private MarshallerCommand _marshallerCommand =
+        MarshallerCommand.StraightAhead;
+    private double _marshallerStopDistanceM = double.MaxValue;
+    private double _marshallerLateralErrorM;
+    private (double Lat, double Lon, double HeadingDeg)?
+        _marshallerStand;
+    private bool _followMeActive;
+    private double _followMeGapM = 50;
+    private double _followMeSpeedKts;
+    private bool _wingwalkerHold;
     private DateTime _yieldCooldownUntil = DateTime.MinValue;
     
     // Spawn parameters
@@ -641,8 +657,16 @@ public class AircraftManager
         // pulled forwards to a stand (RTO / emergency recovery).
         Pushback,
         Towing,
+        // Test 152: final 45 m into the stand, movement answers
+        // ONLY to marshaller commands (no taxi path, no traffic
+        // following, no deadlock logic).
+        MarshallerGuidance,
         Complete
     }
+
+    /// Structured marshaller signals (Test 152).
+    public enum MarshallerCommand
+    { StraightAhead, TurnLeft, TurnRight, SlowDown, Stop }
 
     public bool AutoTakeoffAfterTaxi { get; set; } = true;
 
@@ -1119,6 +1143,162 @@ public class AircraftManager
         _logger.LogInformation("Taxi path set: {Count} waypoints", path.Count);
     }
     
+    public int GetTaxiWaypointIndex()
+    { lock (_sync) return _currentWaypointIndex; }
+
+    /// Enter exclusive marshaller guidance for the last 45 m.
+    /// Called by GroundHandlingManager, which owns the visual
+    /// marshaller and computes the signals each frame.
+    public bool TryBeginMarshallerGuidance(
+        (double Lat, double Lon, double HeadingDeg)? standPose)
+    {
+        lock (_sync)
+        {
+            if (_state != AircraftState.TaxiIn) return false;
+            var pose = standPose ?? ArrivalStandPose;
+            if (pose == null && _taxiPath is { Count: >= 2 })
+            {
+                var end = _taxiPath[^1];
+                var prev = _taxiPath[^2];
+                pose = (end.Latitude, end.Longitude,
+                    Bearing(prev.Latitude, prev.Longitude,
+                        end.Latitude, end.Longitude));
+            }
+            if (pose == null) return false;
+            var dist = Distance(_currentLat, _currentLon,
+                pose.Value.Lat, pose.Value.Lon);
+            if (dist > 45.0) return false;
+            _marshallerStand = pose;
+            _marshallerCommand = MarshallerCommand.StraightAhead;
+            _marshallerStopDistanceM = dist;
+            _state = AircraftState.MarshallerGuidance;
+            _stateEntryTime = DateTime.UtcNow;
+            _logger.LogInformation(
+                "🧍 Marshaller guidance {Callsign}: exclusive " +
+                "control last {Dist:F0} m to stand {Stand} " +
+                "(hdg {Hdg:F0}°)", Callsign, dist, OriginStand,
+                pose.Value.HeadingDeg);
+            return true;
+        }
+    }
+
+    public void ApplyMarshallerCommand(MarshallerCommand command,
+        double stopDistanceM, double lateralErrorM)
+    {
+        lock (_sync)
+        {
+            if (_state != AircraftState.MarshallerGuidance) return;
+            if (command != _marshallerCommand)
+                _logger.LogInformation(
+                    "🧍 Marshaller {Callsign}: {Command} " +
+                    "(stop {Dist:F1} m, lateral {Lat:F1} m)",
+                    Callsign, command, stopDistanceM,
+                    lateralErrorM);
+            _marshallerCommand = command;
+            _marshallerStopDistanceM = stopDistanceM;
+            _marshallerLateralErrorM = lateralErrorM;
+        }
+    }
+
+    /// Follow-me elastic separation (Test 152): GroundHandling
+    /// reports the live gap/guide speed; taxi speed is capped
+    /// here so the aircraft holds 45-55 m behind the car.
+    public void SetFollowMeGuide(bool active, double gapM,
+        double guideSpeedKts)
+    {
+        lock (_sync)
+        {
+            _followMeActive = active;
+            _followMeGapM = gapM;
+            _followMeSpeedKts = guideSpeedKts;
+        }
+    }
+
+    /// Wingwalker obstacle stop during pushback/tow.
+    public void SetWingwalkerHold(bool hold)
+    {
+        lock (_sync)
+        {
+            if (_wingwalkerHold == hold) return;
+            _wingwalkerHold = hold;
+            _logger.LogWarning(
+                "🧍 Wingwalkers {Callsign}: {State}",
+                Callsign, hold
+                    ? "STOP - obstacle within 15 m of wingtip"
+                    : "clear, pushback resumes");
+        }
+    }
+
+    // Exclusive marshaller movement: no _taxiPath following, no
+    // traffic/deadlock checks, speed/heading only from signals.
+    private void UpdateMarshallerGuidance(double dt)
+    {
+        if (_marshallerStand is not { } stand)
+        {
+            _currentSpeedKts = Approach(_currentSpeedKts, 0,
+                2.0 * dt);
+            return;
+        }
+        var stop = _marshallerStopDistanceM;
+        if (_marshallerCommand == MarshallerCommand.Stop ||
+            stop <= 0.4)
+        {
+            _currentSpeedKts = Approach(_currentSpeedKts, 0,
+                2.0 * dt);
+            _yawRateDegSec = 0;
+            if (_currentSpeedKts < 0.25)
+            {
+                _currentSpeedKts = 0;
+                _currentHeading = NormalizeHeading(
+                    stand.HeadingDeg);
+                _state = AircraftState.Complete;
+                _stateEntryTime = DateTime.UtcNow;
+                ArrivalTime = DateTime.Now;
+                _logger.LogInformation(
+                    "🧍 Marshaller STOP {Callsign}: chocks/brakes " +
+                    "at stand {Stand}, cycle complete",
+                    Callsign, OriginStand);
+            }
+            return;
+        }
+        // Correction towards the stand axis: lateral error right
+        // of axis -> turn left, and vice versa. The command
+        // gates how much correction is allowed.
+        var correction = Math.Clamp(
+            -_marshallerLateralErrorM * 2.0, -18, 18);
+        var desired = _marshallerCommand switch
+        {
+            MarshallerCommand.TurnLeft =>
+                stand.HeadingDeg + Math.Min(correction, -4),
+            MarshallerCommand.TurnRight =>
+                stand.HeadingDeg + Math.Max(correction, 4),
+            _ => stand.HeadingDeg + correction * 0.4
+        };
+        var speed = _marshallerCommand ==
+                MarshallerCommand.SlowDown || stop < 10
+            ? Math.Min(1.5, Math.Max(0.7, stop * 0.25))
+            : Math.Min(4.5,
+                Math.Max(1.2, StopSpeedCapKts(stop)));
+        // Progressive speed/yaw, integrated along heading.
+        _currentSpeedKts = Approach(_currentSpeedKts, speed,
+            (_currentSpeedKts < speed ? 0.8 : 1.3) * dt);
+        var err = WrapAngle(desired - _currentHeading);
+        _steeringInputDeg = Math.Clamp(err * 1.6, -65, 65);
+        var speedMs = _currentSpeedKts * 0.514444;
+        var maxYaw = Math.Clamp(
+            Math.Max(speedMs, 0.7) / 25.0 * 180.0 / Math.PI,
+            2.0, 7.0);
+        var wantYaw = Math.Clamp(err * 0.8, -maxYaw, maxYaw);
+        _yawRateDegSec = Approach(_yawRateDegSec, wantYaw,
+            5.0 * dt);
+        _currentHeading = NormalizeHeading(
+            _currentHeading + _yawRateDegSec * dt);
+        MoveAlongHeading(dt, applyWind: false);
+        _currentBank = 0;
+        _currentAlt = GroundPlaneAltitudeFt;
+        _verticalSpeedFpm = 0;
+    }
+
     public void SetLineUpPath(List<TaxiNode>? path)
     {
         lock (_sync)
@@ -1468,6 +1648,14 @@ public class AircraftManager
             _currentSpeedKts = 0;
             return;
         }
+        if (_wingwalkerHold)
+        {
+            // Wingwalker stop signal: tug holds position until
+            // the wingtip obstacle clears (Test 152).
+            _currentSpeedKts = Approach(_currentSpeedKts, 0,
+                2.0 * dt);
+            return;
+        }
         if (_towPath == null || _towIndex >= _towPath.Count)
         {
             FinishPushbackLocked();
@@ -1546,6 +1734,12 @@ public class AircraftManager
     // the route like taxi but without engine taxi logic.
     private void UpdateTowing(double dt)
     {
+        if (_wingwalkerHold)
+        {
+            _currentSpeedKts = Approach(_currentSpeedKts, 0,
+                2.0 * dt);
+            return;
+        }
         if (!TugReadyLocked())
         {
             _currentSpeedKts = 0;
@@ -1888,6 +2082,9 @@ public class AircraftManager
                 case AircraftState.TaxiIn:
                     UpdateTaxiIn(dt);
                     break;
+                case AircraftState.MarshallerGuidance:
+                    UpdateMarshallerGuidance(dt);
+                    break;
                 case AircraftState.RunwayExit:
                     UpdateRunwayExit(dt);
                     break;
@@ -1983,6 +2180,7 @@ public class AircraftManager
         {
             AircraftState.Parked => 1,
             AircraftState.TaxiOut or AircraftState.TaxiIn or
+            AircraftState.MarshallerGuidance or
             AircraftState.RunwayExit or AircraftState.AwaitingStand or
             AircraftState.HoldingShort or AircraftState.LineUp => 1 | 2 | 16 | 32,
             AircraftState.TakingOff or AircraftState.Takeoff => 1 | 2 | 4 | 8 | 32,
@@ -3359,7 +3557,8 @@ public class AircraftManager
             foreach (var t in _traffic)
             {
                 if (t.State is not (AircraftState.TaxiOut or
-                        AircraftState.TaxiIn))
+                        AircraftState.TaxiIn or
+                        AircraftState.MarshallerGuidance))
                     continue;
                 var d = Distance(_currentLat, _currentLon,
                     t.Lat, t.Lon);
@@ -3390,6 +3589,22 @@ public class AircraftManager
                     _deadlockSince = null;
             }
             if (speedKts > 0) _deadlockSince = null;
+        }
+        // Follow-me guide (Test 152): hold 45-55 m behind the
+        // car. Below 45 m brake progressively to a stop; above
+        // 55 m normal taxi speed closes the gap.
+        if (onGround && _followMeActive &&
+            _state is AircraftState.TaxiOut or
+                AircraftState.TaxiIn or
+                AircraftState.RunwayExit)
+        {
+            var cap = _followMeGapM < 45
+                ? Math.Max(0.0, (_followMeGapM - 36.0) * 0.45)
+                : _followMeGapM <= 55
+                    ? _followMeSpeedKts +
+                      Math.Max(0.0, _followMeGapM - 50.0) * 0.35
+                    : double.MaxValue;
+            speedKts = Math.Min(speedKts, cap);
         }
         // Follow the aircraft ahead: keep ~80 m, stop if it stops.
         if (onGround && _state is AircraftState.TaxiOut or
@@ -3475,6 +3690,7 @@ public class AircraftManager
 
     private bool IsOnGroundState() =>
         (_state is AircraftState.Parked or AircraftState.TaxiOut or AircraftState.TaxiIn
+            or AircraftState.MarshallerGuidance
             or AircraftState.RunwayExit or AircraftState.AwaitingStand
             or AircraftState.HoldingShort or AircraftState.Rollout or AircraftState.RejectedTakeoff or AircraftState.Pushback or AircraftState.Towing or AircraftState.Complete) ||
         ((_state == AircraftState.TakingOff || _state == AircraftState.Takeoff) &&
@@ -3501,6 +3717,7 @@ public class AircraftManager
             {
                 AircraftState.Parked => "parked",
                 AircraftState.TaxiOut or AircraftState.TaxiIn or
+            AircraftState.MarshallerGuidance or
             AircraftState.RunwayExit or AircraftState.AwaitingStand => "taxi",
                 AircraftState.HoldingShort => "holding_short",
                 AircraftState.Pushback => "pushback",
@@ -3814,6 +4031,10 @@ public class AircraftManager
             _towWaitTugClear = false;
             _deadlockYielding = false;
             _pushbackDone = false;
+            _marshallerStand = null;
+            _followMeActive = false;
+            _wingwalkerHold = false;
+            ArrivalStandPose = null;
         }
 
         if (UseLiveTrafficBridge)

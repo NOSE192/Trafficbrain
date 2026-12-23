@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using TrafficBrain.AirportData;
 
 namespace TrafficBrain.SimInterface;
 
@@ -85,6 +86,30 @@ public sealed class GroundHandlingManager
     private readonly Dictionary<string, Turnaround> _active = new();
     private double _lastSimTime = -1;
 
+    // ---- Test 152 guidance: marshaller / follow-me / wingwalkers ----
+    private sealed class Guidance
+    {
+        public required AircraftManager Aircraft;
+        public Vehicle? Marshaller;
+        public double MarshallerDoneSec = -1;
+        public bool MarshallerLights;
+        public Vehicle? FollowMe;
+        public List<TaxiNode>? FollowPath;
+        public int FollowIndex;
+        public string FollowSignature = "";
+        public bool FollowRetiring;
+        public double FollowRetireSec = -1;
+        public (double Lat, double Lon) FollowRetireTarget;
+        public bool FollowLights;
+        public Vehicle? WingLeft;
+        public Vehicle? WingRight;
+        public bool WingRetiring;
+        public (double Lat, double Lon) WingLeftTarget;
+        public (double Lat, double Lon) WingRightTarget;
+        public bool WingHold;
+    }
+    private readonly Dictionary<string, Guidance> _guidance = new();
+
     public GroundHandlingManager(ILogger logger,
         SimConnectClient sim)
     {
@@ -119,6 +144,26 @@ public sealed class GroundHandlingManager
                     : GroundServiceState.Pending,
             state == AircraftManager.AircraftState.Pushback
                 ? 0.5 : 0));
+        if (_guidance.TryGetValue(KeyOf(m), out var g))
+        {
+            if (g.Marshaller != null)
+                services.Add(new GroundServiceStatus("Marshaller",
+                    state ==
+                        AircraftManager.AircraftState
+                            .MarshallerGuidance
+                        ? "guía exclusiva últimos 45 m"
+                        : "esperando en el stand",
+                    GroundServiceState.InProgress, 0.5));
+            if (g.FollowMe != null)
+                services.Add(new GroundServiceStatus("Follow-me",
+                    "guía 50 m por delante",
+                    GroundServiceState.InProgress, 0.5));
+            if (g.WingLeft != null || g.WingRight != null)
+                services.Add(new GroundServiceStatus("Wingwalkers",
+                    g.WingHold ? "STOP obstáculo punta de ala"
+                        : "vigilando puntas de ala",
+                    GroundServiceState.InProgress, 0.5));
+        }
         return new TurnaroundStatus(m.Callsign,
             services.Average(s => s.Progress01), services,
             t.VehiclesSpawned);
@@ -163,7 +208,14 @@ public sealed class GroundHandlingManager
     public void Update(double simTime,
         IReadOnlyList<AircraftManager> fleet,
         (double Lat, double Lon)? user,
-        Func<AircraftManager, bool> hasJetway)
+        Func<AircraftManager, bool> hasJetway,
+        double visibilityMeters = 10000,
+        double localTimeSeconds = 43200,
+        int parkingCount = 0,
+        bool forceFollowMe = false,
+        Func<AircraftManager,
+            (double Lat, double Lon, double HeadingDeg)?>?
+            standPose = null)
     {
         var dt = _lastSimTime < 0 ? 0.016
             : Math.Clamp(simTime - _lastSimTime, 0, 0.25);
@@ -174,6 +226,9 @@ public sealed class GroundHandlingManager
         {
             var key = KeyOf(m);
             seen.Add(key);
+            UpdateGuidance(key, m, fleet, user, dt,
+                visibilityMeters, localTimeSeconds, parkingCount,
+                forceFollowMe, standPose);
             var state = m.GetState();
             var parked = state is
                 AircraftManager.AircraftState.Parked or
@@ -253,6 +308,12 @@ public sealed class GroundHandlingManager
             WithdrawAll(_active[key], immediate: true);
             _active.Remove(key);
         }
+        foreach (var key in _guidance.Keys
+                     .Where(k => !seen.Contains(k)).ToList())
+        {
+            RemoveGuidance(_guidance[key]);
+            _guidance.Remove(key);
+        }
     }
 
     public void ClearAll()
@@ -260,6 +321,541 @@ public sealed class GroundHandlingManager
         foreach (var t in _active.Values)
             WithdrawAll(t, immediate: true);
         _active.Clear();
+        foreach (var g in _guidance.Values)
+            RemoveGuidance(g);
+        _guidance.Clear();
+    }
+
+    // ================= Test 152 guidance =================
+    // Marshaller: visual from 80 m, exclusive command from
+    // 45 m. Follow-me: low visibility / night at a large
+    // airport / forced, 50 m ahead on the same taxi path with
+    // elastic gap, lateral retirement. Wingwalkers: wingtips
+    // during pushback/tow, obstacle stop at 15 m. Visuals only
+    // inside the 1,500 m bubble; marshaller commands keep
+    // flowing without the visual so an aircraft already under
+    // exclusive guidance can never wedge.
+    private void UpdateGuidance(string key, AircraftManager m,
+        IReadOnlyList<AircraftManager> fleet,
+        (double Lat, double Lon)? user, double dt,
+        double visibilityMeters, double localTimeSeconds,
+        int parkingCount, bool forceFollowMe,
+        Func<AircraftManager,
+            (double Lat, double Lon, double HeadingDeg)?>?
+            standPose)
+    {
+        var state = m.GetState();
+        if (state == AircraftManager.AircraftState.NotSpawned ||
+            m.ObjectId == null)
+        {
+            if (_guidance.TryGetValue(key, out var dead))
+            {
+                RemoveGuidance(dead);
+                _guidance.Remove(key);
+            }
+            return;
+        }
+        if (!_guidance.TryGetValue(key, out var g))
+        {
+            g = new Guidance { Aircraft = m };
+            _guidance[key] = g;
+        }
+        var pos = m.GetPosition();
+        var inBubble = user != null && pos.Lat != 0 &&
+            DistanceM(pos.Lat, pos.Lon, user.Value.Lat,
+                user.Value.Lon) <= BubbleMeters;
+        var night = localTimeSeconds < 6 * 3600 ||
+                    localTimeSeconds >= 19 * 3600;
+        var lowVis = visibilityMeters < 1500;
+        UpdateMarshaller(g, m, state, pos, inBubble,
+            night || lowVis, dt, standPose);
+        UpdateFollowMe(g, m, state, pos, inBubble,
+            lowVis || forceFollowMe ||
+                (night && parkingCount >= 80), dt);
+        UpdateWingwalkers(g, m, fleet, state, pos, inBubble, dt);
+        // Drop empty sessions so dictionaries stay fleet-sized.
+        if (g.Marshaller == null && g.FollowMe == null &&
+            g.WingLeft == null && g.WingRight == null &&
+            state is not (AircraftManager.AircraftState.TaxiIn or
+                AircraftManager.AircraftState
+                    .MarshallerGuidance or
+                AircraftManager.AircraftState.Pushback or
+                AircraftManager.AircraftState.Towing))
+            _guidance.Remove(key);
+    }
+
+    private Vehicle SpawnGuidanceVehicle(string key,
+        GroundVehicleRole role, AircraftManager m,
+        double lat, double lon, double heading)
+    {
+        var v = new Vehicle
+        {
+            Key = key, Role = role, Lat = lat, Lon = lon,
+            HeadingDeg = heading, TargetLat = lat,
+            TargetLon = lon, TargetHeadingDeg = heading,
+            HomeLat = lat, HomeLon = lon, Spawned = true
+        };
+        var airline = m.Callsign.Length >= 3
+            ? m.Callsign[..3] : null;
+        _sim.SpawnGroundVehicle(key,
+            GroundVehicleCatalog.Shared.Candidates(role, airline),
+            lat, lon, m.GroundAltitudeFt, heading);
+        return v;
+    }
+
+    private void RemoveVehicle(ref Vehicle? v)
+    {
+        if (v == null) return;
+        if (v.Spawned) _sim.RemoveGroundVehicle(v.Key);
+        v = null;
+    }
+
+    private void RemoveGuidance(Guidance g)
+    {
+        RemoveVehicle(ref g.Marshaller);
+        RemoveVehicle(ref g.FollowMe);
+        RemoveVehicle(ref g.WingLeft);
+        RemoveVehicle(ref g.WingRight);
+        g.Aircraft.SetFollowMeGuide(false, 50, 0);
+        g.Aircraft.SetWingwalkerHold(false);
+    }
+
+    private void UpdateMarshaller(Guidance g, AircraftManager m,
+        AircraftManager.AircraftState state,
+        (double Lat, double Lon) pos, bool inBubble,
+        bool wandsLit, double dt,
+        Func<AircraftManager,
+            (double Lat, double Lon, double HeadingDeg)?>?
+            standPose)
+    {
+        var relevant = state is
+            AircraftManager.AircraftState.TaxiIn or
+            AircraftManager.AircraftState.MarshallerGuidance or
+            AircraftManager.AircraftState.Complete;
+        if (!relevant)
+        {
+            RemoveVehicle(ref g.Marshaller);
+            g.MarshallerDoneSec = -1;
+            return;
+        }
+        var pose = standPose?.Invoke(m) ?? m.ArrivalStandPose;
+        if (pose == null)
+        {
+            var path = m.GetTaxiPath();
+            if (path is { Count: >= 2 })
+            {
+                var end = path[^1];
+                var prev = path[^2];
+                pose = (end.Latitude, end.Longitude,
+                    Bearing((prev.Latitude, prev.Longitude),
+                        (end.Latitude, end.Longitude)));
+            }
+        }
+        if (pose == null) return;
+        var (sLat, sLon, sHdg) = pose.Value;
+        var distToStand = DistanceM(pos.Lat, pos.Lon, sLat, sLon);
+        // Spawn visual at 80 m, ahead of the stop line facing
+        // the aircraft, inside the bubble only.
+        if (g.Marshaller == null && inBubble &&
+            distToStand <= 80 &&
+            state != AircraftManager.AircraftState.Complete)
+        {
+            var at = Offset(sLat, sLon, sHdg,
+                m.Profile.Type.LengthMeters * 0.55 + 6.0, 0);
+            g.Marshaller = SpawnGuidanceVehicle(
+                KeyOf(m) + "-marshaller",
+                GroundVehicleRole.Marshaller, m,
+                at.Lat, at.Lon, (sHdg + 180) % 360);
+            _logger.LogInformation(
+                "🧍 Marshaller {Callsign} on stand {Stand} " +
+                "({Dist:F0} m out)", m.Callsign, m.OriginStand,
+                distToStand);
+        }
+        if (!inBubble && g.Marshaller != null &&
+            state != AircraftManager.AircraftState
+                .MarshallerGuidance)
+            RemoveVehicle(ref g.Marshaller);
+        // Hand over at 45 m: from here signals only.
+        if (state == AircraftManager.AircraftState.TaxiIn &&
+            distToStand <= 45)
+            m.TryBeginMarshallerGuidance(pose);
+        // Geometry in stand frame: longitudinal stop distance
+        // and lateral error (right positive).
+        var north = (sLat - pos.Lat) * 111320.0;
+        var east = (sLon - pos.Lon) * 111320.0 *
+            Math.Cos(pos.Lat * Math.PI / 180.0);
+        var h = sHdg * Math.PI / 180.0;
+        var stopDist = east * Math.Sin(h) + north * Math.Cos(h);
+        var lateral = -(east * Math.Cos(h) - north * Math.Sin(h));
+        var headingError = Wrap(m.GetHeading() - sHdg);
+        if (m.GetState() ==
+            AircraftManager.AircraftState.MarshallerGuidance)
+        {
+            var command = stopDist <= 0.4
+                ? AircraftManager.MarshallerCommand.Stop
+                : stopDist < 10
+                    ? AircraftManager.MarshallerCommand.SlowDown
+                    : lateral > 2 || headingError > 5
+                        ? AircraftManager.MarshallerCommand.TurnLeft
+                        : lateral < -2 || headingError < -5
+                            ? AircraftManager.MarshallerCommand
+                                .TurnRight
+                            : AircraftManager.MarshallerCommand
+                                .StraightAhead;
+            m.ApplyMarshallerCommand(command, stopDist, lateral);
+        }
+        if (g.Marshaller is { } mv)
+        {
+            if (g.MarshallerLights != wandsLit)
+            {
+                g.MarshallerLights = wandsLit;
+                _sim.SetGroundVehicleLights(mv.Key, wandsLit);
+            }
+            _sim.UpdateGroundVehicle(mv.Key, mv.Lat, mv.Lon,
+                mv.HeadingDeg, 0, 0, 0, 0, 0,
+                Math.Max(0, stopDist), headingError);
+            // Crossed wands / chocks: despawn 8 s after stop.
+            if (m.GetState() ==
+                AircraftManager.AircraftState.Complete)
+            {
+                if (g.MarshallerDoneSec < 0)
+                    g.MarshallerDoneSec = 0;
+                g.MarshallerDoneSec += dt;
+                if (g.MarshallerDoneSec >= 8)
+                {
+                    RemoveVehicle(ref g.Marshaller);
+                    g.MarshallerDoneSec = -1;
+                    _logger.LogInformation(
+                        "🧍 Marshaller {Callsign} done, " +
+                        "despawned", m.Callsign);
+                }
+            }
+        }
+    }
+
+    private void UpdateFollowMe(Guidance g, AircraftManager m,
+        AircraftManager.AircraftState state,
+        (double Lat, double Lon) pos, bool inBubble,
+        bool wanted, double dt)
+    {
+        var taxiing = state is
+            AircraftManager.AircraftState.TaxiOut or
+            AircraftManager.AircraftState.TaxiIn or
+            AircraftManager.AircraftState.RunwayExit;
+        if (!taxiing || !inBubble)
+        {
+            if (g.FollowMe != null)
+            {
+                RemoveVehicle(ref g.FollowMe);
+                m.SetFollowMeGuide(false, 50, 0);
+                _logger.LogInformation(
+                    "🚗 Follow-me {Callsign} removed " +
+                    "(state/bubble)", m.Callsign);
+            }
+            g.FollowPath = null;
+            g.FollowRetiring = false;
+            return;
+        }
+        var path = m.GetTaxiPath();
+        if (path is not { Count: >= 2 }) return;
+        var signature = state + "|" + path.Count + "|" +
+            path[^1].Latitude.ToString("F5") + "|" +
+            path[^1].Longitude.ToString("F5");
+        if (g.FollowMe == null && wanted && !g.FollowRetiring)
+        {
+            // Spawn 50 m ahead of the aircraft along its path.
+            var start = PointAheadOnPath(path,
+                m.GetTaxiWaypointIndex(), pos, 50);
+            g.FollowPath = path;
+            g.FollowSignature = signature;
+            g.FollowIndex = start.Index;
+            g.FollowMe = SpawnGuidanceVehicle(
+                KeyOf(m) + "-followme",
+                GroundVehicleRole.FollowMe, m,
+                start.Lat, start.Lon, start.Heading);
+            g.FollowLights = true;
+            _sim.SetGroundVehicleLights(g.FollowMe.Key, true);
+            _logger.LogInformation(
+                "🚗 Follow-me {Callsign}: guiding 50 m ahead " +
+                "(low vis/night/forced)", m.Callsign);
+        }
+        if (g.FollowMe is not { } fv) return;
+        if (signature != g.FollowSignature && !g.FollowRetiring)
+        {
+            // Route changed under it (exit -> taxi-in, replan):
+            // adopt the new path at the nearest node ahead.
+            g.FollowPath = path;
+            g.FollowSignature = signature;
+            g.FollowIndex = NearestPathIndex(path, fv.Lat, fv.Lon,
+                m.GetTaxiWaypointIndex());
+        }
+        var followPath = g.FollowPath ?? path;
+        var gap = DistanceM(pos.Lat, pos.Lon, fv.Lat, fv.Lon);
+        var remaining = RemainingFrom(followPath, g.FollowIndex,
+            fv.Lat, fv.Lon);
+        // Retire laterally at the penultimate node / before the
+        // stand or holding point, or when no longer wanted.
+        if (!g.FollowRetiring &&
+            (!wanted || g.FollowIndex >= followPath.Count - 1 ||
+             remaining < 55))
+        {
+            g.FollowRetiring = true;
+            g.FollowRetireSec = -1;
+            var side = Offset(fv.Lat, fv.Lon, fv.HeadingDeg,
+                0, 15);
+            g.FollowRetireTarget = side;
+            m.SetFollowMeGuide(false, gap, 0);
+            _logger.LogInformation(
+                "🚗 Follow-me {Callsign} retiring laterally",
+                m.Callsign);
+        }
+        if (g.FollowRetiring)
+        {
+            var arrived = DriveTowards(fv,
+                g.FollowRetireTarget.Lat,
+                g.FollowRetireTarget.Lon, dt);
+            _sim.UpdateGroundVehicle(fv.Key, fv.Lat, fv.Lon,
+                fv.HeadingDeg, fv.SpeedMps, 0, 0, 0, 0);
+            if (arrived)
+            {
+                if (g.FollowRetireSec < 0) g.FollowRetireSec = 0;
+                g.FollowRetireSec += dt;
+                if (g.FollowRetireSec >= 10)
+                {
+                    RemoveVehicle(ref g.FollowMe);
+                    g.FollowPath = null;
+                    g.FollowRetiring = false;
+                    g.FollowSignature = "";
+                }
+            }
+            return;
+        }
+        // Elastic control: never escape (>70 m wait), never
+        // crowd (<45 m pull away), curve speed capped.
+        while (g.FollowIndex < followPath.Count &&
+               DistanceM(fv.Lat, fv.Lon,
+                   followPath[g.FollowIndex].Latitude,
+                   followPath[g.FollowIndex].Longitude) < 6)
+            g.FollowIndex++;
+        if (g.FollowIndex >= followPath.Count) return;
+        var target = followPath[g.FollowIndex];
+        var bearing = Bearing((fv.Lat, fv.Lon),
+            (target.Latitude, target.Longitude));
+        var turnErr = Math.Abs(Wrap(bearing - fv.HeadingDeg));
+        var maxMps = (m.Profile.Type.TaxiSpeedKts + 2) * 0.514444;
+        if (turnErr > 25) maxMps = Math.Min(maxMps, 2.2);
+        var aircraftMps = m.GetSpeedKts() * 0.514444;
+        var wantMps = gap > 70 ? 0
+            : Math.Clamp(aircraftMps + (50 - gap) * 0.06,
+                0, maxMps);
+        DriveGuidanceVehicle(fv, target.Latitude,
+            target.Longitude, wantMps, dt);
+        var newGap = DistanceM(pos.Lat, pos.Lon, fv.Lat, fv.Lon);
+        m.SetFollowMeGuide(true, newGap,
+            fv.SpeedMps / 0.514444);
+        _sim.UpdateGroundVehicle(fv.Key, fv.Lat, fv.Lon,
+            fv.HeadingDeg, fv.SpeedMps, 0, 0, 0, 0);
+    }
+
+    private void UpdateWingwalkers(Guidance g, AircraftManager m,
+        IReadOnlyList<AircraftManager> fleet,
+        AircraftManager.AircraftState state,
+        (double Lat, double Lon) pos, bool inBubble, double dt)
+    {
+        var towing = state is
+            AircraftManager.AircraftState.Pushback or
+            AircraftManager.AircraftState.Towing;
+        if (towing && inBubble && !g.WingRetiring &&
+            g.WingLeft == null)
+        {
+            var (l, r) = WingtipPoints(m, pos);
+            var facing = state ==
+                    AircraftManager.AircraftState.Pushback
+                ? (m.GetHeading() + 180) % 360 : m.GetHeading();
+            g.WingLeft = SpawnGuidanceVehicle(
+                KeyOf(m) + "-wingL",
+                GroundVehicleRole.Wingwalker, m,
+                l.Lat, l.Lon, facing);
+            g.WingRight = SpawnGuidanceVehicle(
+                KeyOf(m) + "-wingR",
+                GroundVehicleRole.Wingwalker, m,
+                r.Lat, r.Lon, facing);
+            _logger.LogInformation(
+                "🧍 Wingwalkers {Callsign} at wingtips " +
+                "(span {Span:F1} m)", m.Callsign,
+                m.Profile.Type.WingspanMeters);
+        }
+        if (!towing && (g.WingLeft != null || g.WingRight != null)
+            && !g.WingRetiring)
+        {
+            // Apart to the apron edge, then despawn.
+            g.WingRetiring = true;
+            g.WingHold = false;
+            m.SetWingwalkerHold(false);
+            if (g.WingLeft is { } wl)
+                g.WingLeftTarget = Offset(wl.Lat, wl.Lon,
+                    m.GetHeading(), 0, -15);
+            if (g.WingRight is { } wr)
+                g.WingRightTarget = Offset(wr.Lat, wr.Lon,
+                    m.GetHeading(), 0, 15);
+        }
+        if (!inBubble && towing)
+        {
+            RemoveVehicle(ref g.WingLeft);
+            RemoveVehicle(ref g.WingRight);
+            if (g.WingHold)
+            {
+                g.WingHold = false;
+                m.SetWingwalkerHold(false);
+            }
+            return;
+        }
+        if (g.WingRetiring)
+        {
+            var doneL = g.WingLeft == null ||
+                DriveTowards(g.WingLeft, g.WingLeftTarget.Lat,
+                    g.WingLeftTarget.Lon, dt);
+            var doneR = g.WingRight == null ||
+                DriveTowards(g.WingRight, g.WingRightTarget.Lat,
+                    g.WingRightTarget.Lon, dt);
+            foreach (var v in new[] { g.WingLeft, g.WingRight })
+                if (v != null)
+                    _sim.UpdateGroundVehicle(v.Key, v.Lat, v.Lon,
+                        v.HeadingDeg, v.SpeedMps, 0, 0, 0, 0);
+            if (doneL && doneR)
+            {
+                RemoveVehicle(ref g.WingLeft);
+                RemoveVehicle(ref g.WingRight);
+                g.WingRetiring = false;
+            }
+            return;
+        }
+        if (!towing || g.WingLeft == null || g.WingRight == null)
+            return;
+        // Synchronised to the wingtips every frame, walking
+        // speed written for the march animation.
+        var (left, right) = WingtipPoints(m, pos);
+        var facingNow = state ==
+                AircraftManager.AircraftState.Pushback
+            ? (m.GetHeading() + 180) % 360 : m.GetHeading();
+        var walkMps = Math.Min(m.GetSpeedKts() * 0.514444, 1.6);
+        foreach (var (v, at) in new[]
+                 { (g.WingLeft, left), (g.WingRight, right) })
+        {
+            v.Lat = at.Lat; v.Lon = at.Lon;
+            v.HeadingDeg = facingNow;
+            v.SpeedMps = walkMps;
+            _sim.UpdateGroundVehicle(v.Key, v.Lat, v.Lon,
+                v.HeadingDeg, v.SpeedMps, 0, 0, 0, 0);
+        }
+        // Obstacle watch: any other fleet aircraft within 15 m
+        // of a wingtip stops the tug (18 m clear hysteresis).
+        var nearest = double.MaxValue;
+        foreach (var other in fleet)
+        {
+            if (other == m) continue;
+            var op = other.GetPosition();
+            if (op.Lat == 0) continue;
+            nearest = Math.Min(nearest, Math.Min(
+                DistanceM(left.Lat, left.Lon, op.Lat, op.Lon),
+                DistanceM(right.Lat, right.Lon, op.Lat, op.Lon)));
+        }
+        var hold = g.WingHold ? nearest < 18 : nearest < 15;
+        if (hold != g.WingHold)
+        {
+            g.WingHold = hold;
+            m.SetWingwalkerHold(hold);
+            _logger.LogWarning(
+                "🧍 Wingwalkers {Callsign}: nearest traffic " +
+                "{Dist:F0} m from wingtip -> {State}",
+                m.Callsign, nearest,
+                hold ? "STOP" : "clear");
+        }
+    }
+
+    private static ((double Lat, double Lon) Left,
+        (double Lat, double Lon) Right) WingtipPoints(
+        AircraftManager m, (double Lat, double Lon) pos)
+    {
+        var type = m.Profile.Type;
+        var lateral = type.WingspanMeters / 2.0 + 3.0;
+        var back = -0.15 * type.LengthMeters;
+        return (Offset(pos.Lat, pos.Lon, m.GetHeading(),
+                    back, -lateral),
+                Offset(pos.Lat, pos.Lon, m.GetHeading(),
+                    back, lateral));
+    }
+
+    private static void DriveGuidanceVehicle(Vehicle v,
+        double tLat, double tLon, double wantMps, double dt)
+    {
+        var bearing = Bearing((v.Lat, v.Lon), (tLat, tLon));
+        var err = Wrap(bearing - v.HeadingDeg);
+        v.HeadingDeg = (v.HeadingDeg +
+            Math.Clamp(err, -35 * dt, 35 * dt) + 360) % 360;
+        if (Math.Abs(err) > 60)
+            wantMps = Math.Min(wantMps, 1.0);
+        v.SpeedMps += Math.Clamp(wantMps - v.SpeedMps,
+            -1.2 * dt, 0.9 * dt);
+        var h = v.HeadingDeg * Math.PI / 180;
+        v.Lat += v.SpeedMps * dt * Math.Cos(h) / 111320.0;
+        v.Lon += v.SpeedMps * dt * Math.Sin(h) /
+            (111320.0 * Math.Cos(v.Lat * Math.PI / 180));
+    }
+
+    private static (double Lat, double Lon, double Heading,
+        int Index) PointAheadOnPath(List<TaxiNode> path,
+        int fromIndex, (double Lat, double Lon) pos,
+        double aheadM)
+    {
+        var prev = pos;
+        var left = aheadM;
+        for (var i = Math.Max(0, fromIndex); i < path.Count; i++)
+        {
+            var node = (path[i].Latitude, path[i].Longitude);
+            var seg = DistanceM(prev.Lat, prev.Lon,
+                node.Item1, node.Item2);
+            if (seg >= left && seg > 0)
+            {
+                var f = left / seg;
+                return (prev.Lat + (node.Item1 - prev.Lat) * f,
+                    prev.Lon + (node.Item2 - prev.Lon) * f,
+                    Bearing(prev, node), i);
+            }
+            left -= seg;
+            prev = node;
+        }
+        var last = path[^1];
+        return (last.Latitude, last.Longitude,
+            Bearing(prev, (last.Latitude, last.Longitude)),
+            path.Count - 1);
+    }
+
+    private static int NearestPathIndex(List<TaxiNode> path,
+        double lat, double lon, int minIndex)
+    {
+        var best = Math.Clamp(minIndex, 0, path.Count - 1);
+        var bestD = double.MaxValue;
+        for (var i = best; i < path.Count; i++)
+        {
+            var d = DistanceM(lat, lon, path[i].Latitude,
+                path[i].Longitude);
+            if (d < bestD) { bestD = d; best = i; }
+        }
+        return best;
+    }
+
+    private static double RemainingFrom(List<TaxiNode> path,
+        int index, double lat, double lon)
+    {
+        if (index >= path.Count) return 0;
+        var total = DistanceM(lat, lon, path[index].Latitude,
+            path[index].Longitude);
+        for (var i = index; i + 1 < path.Count; i++)
+            total += DistanceM(path[i].Latitude,
+                path[i].Longitude, path[i + 1].Latitude,
+                path[i + 1].Longitude);
+        return total;
     }
 
     private static bool PhaseActive(Turnaround t, Service s) =>

@@ -562,6 +562,8 @@ public class SimConnectClient : IDisposable
         public double Lat, Lon, AltFt, HeadingDeg;
         public DateTime AskedAtUtc;
         public volatile bool Failed;
+        public bool DesiredLights;
+        public bool LightsSent;
     }
     private readonly ConcurrentDictionary<string, GroundVehicleState>
         _groundVehicles = new();
@@ -570,7 +572,19 @@ public class SimConnectClient : IDisposable
     private bool _gvDefsRegistered;
     private enum GvEvent
     {
-        ToggleJetway = 2180, ToggleExit = 2181
+        ToggleJetway = 2180, ToggleExit = 2181,
+        BeaconOn = 2182, BeaconOff = 2183,
+        StrobesOn = 2184, StrobesOff = 2185
+    }
+
+    // Marshaller animation vars in their OWN definition (2191):
+    // if a model/sim build does not know them, only the
+    // marshaller write is rejected, never every vehicle frame.
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct MarshallerData
+    {
+        public double AircraftDistance;   // metres to stop point
+        public double AircraftHeadingError; // degrees
     }
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
@@ -632,6 +646,24 @@ public class SimConnectClient : IDisposable
         Add("FUELTRUCK HOSE DEPLOYED", "bool");
         sc.RegisterDataDefineStruct<GroundVehicleData>(
             (DataDefinition)2190);
+        sc.AddToDataDefinition((DataDefinition)2191,
+            "MARSHALLER AIRCRAFT DISTANCE", "meters",
+            SIMCONNECT_DATATYPE.FLOAT64, 0.0f,
+            SimConnect.SIMCONNECT_UNUSED);
+        sc.AddToDataDefinition((DataDefinition)2191,
+            "MARSHALLER AIRCRAFT HEADING ERROR", "degrees",
+            SIMCONNECT_DATATYPE.FLOAT64, 0.0f,
+            SimConnect.SIMCONNECT_UNUSED);
+        sc.RegisterDataDefineStruct<MarshallerData>(
+            (DataDefinition)2191);
+        sc.MapClientEventToSimEvent(GvEvent.BeaconOn,
+            "BEACON_LIGHTS_ON");
+        sc.MapClientEventToSimEvent(GvEvent.BeaconOff,
+            "BEACON_LIGHTS_OFF");
+        sc.MapClientEventToSimEvent(GvEvent.StrobesOn,
+            "STROBES_ON");
+        sc.MapClientEventToSimEvent(GvEvent.StrobesOff,
+            "STROBES_OFF");
         sc.MapClientEventToSimEvent(GvEvent.ToggleJetway,
             "TOGGLE_JETWAY");
         sc.MapClientEventToSimEvent(GvEvent.ToggleExit,
@@ -675,7 +707,9 @@ public class SimConnectClient : IDisposable
     public void UpdateGroundVehicle(string key, double lat,
         double lon, double heading, double speedMps,
         double cateringOpen01, double baggageRamp01,
-        double boardingRamp01, double fuelHose01)
+        double boardingRamp01, double fuelHose01,
+        double? marshallerDistanceM = null,
+        double? marshallerHeadingErrorDeg = null)
     {
         if (_simConnect == null ||
             !_groundVehicles.TryGetValue(key, out var v) ||
@@ -694,6 +728,44 @@ public class SimConnectClient : IDisposable
                 BoardingRampEnd = boardingRamp01 * 100,
                 FuelHoseDeployed = fuelHose01
             });
+        if (marshallerDistanceM.HasValue)
+            _simConnect.SetDataOnSimObject((DataDefinition)2191,
+                v.ObjectId, SIMCONNECT_DATA_SET_FLAG.DEFAULT,
+                new MarshallerData
+                {
+                    AircraftDistance = marshallerDistanceM.Value,
+                    AircraftHeadingError =
+                        marshallerHeadingErrorDeg ?? 0
+                });
+    }
+
+    /// Beacon/strobe for guidance vehicles (follow-me amber
+    /// rotatives, marshaller wands at night/low visibility).
+    /// Stored until the object exists; sent on transitions only.
+    public void SetGroundVehicleLights(string key, bool on)
+    {
+        Enqueue(sc =>
+        {
+            RegisterGroundVehicleDefinitions(sc);
+            if (!_groundVehicles.TryGetValue(key, out var v))
+                return;
+            v.DesiredLights = on;
+            ApplyGroundVehicleLightsLocked(sc, v);
+        });
+    }
+
+    private void ApplyGroundVehicleLightsLocked(SimConnect sc,
+        GroundVehicleState v)
+    {
+        if (v.ObjectId == 0 || v.LightsSent == v.DesiredLights)
+            return;
+        v.LightsSent = v.DesiredLights;
+        foreach (var ev in v.DesiredLights
+                     ? new[] { GvEvent.BeaconOn, GvEvent.StrobesOn }
+                     : new[] { GvEvent.BeaconOff, GvEvent.StrobesOff })
+            sc.TransmitClientEvent(v.ObjectId, ev, 1,
+                TruckGroup.Highest,
+                SIMCONNECT_EVENT_FLAG.GROUPID_IS_PRIORITY);
     }
 
     public void RemoveGroundVehicle(string key)
@@ -2104,6 +2176,8 @@ public class SimConnectClient : IDisposable
                 sender.TransmitClientEvent(data.dwObjectID, ev,
                     1, TruckGroup.Highest,
                     SIMCONNECT_EVENT_FLAG.GROUPID_IS_PRIORITY);
+            if (_groundVehicles.TryGetValue(gvKey, out var litGv))
+                ApplyGroundVehicleLightsLocked(sender, litGv);
             return;
         }
         if (_tugRequestKeys.TryGetValue(data.dwRequestID,

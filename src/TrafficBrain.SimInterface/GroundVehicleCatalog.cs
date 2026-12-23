@@ -8,7 +8,9 @@ public enum GroundVehicleRole
 {
     Catering, BaggageLoader, BaggageCart, BoardingStairs,
     FuelTruck, PushbackTug, LavatoryTruck, PotableWaterTruck,
-    CleaningTruck, DeicingTruck, GroundPowerUnit
+    CleaningTruck, DeicingTruck, GroundPowerUnit,
+    // Test 152 guidance personnel / vehicles.
+    Marshaller, FollowMe, Wingwalker
 }
 
 public sealed record GroundVehicleModel(
@@ -74,6 +76,15 @@ public sealed class GroundVehicleCatalog
         [GroundVehicleRole.GroundPowerUnit] =
             new[] { "ASO_GroundPowerUnit", "Ground Power Unit",
                     "ASO_GPU" },
+        [GroundVehicleRole.Marshaller] =
+            new[] { "ASO_Marshaller", "Marshaller",
+                    "FSDT_Marshaller" },
+        [GroundVehicleRole.FollowMe] =
+            new[] { "ASO_FollowMe", "Asobo_FollowMe",
+                    "FollowMe", "Follow Me" },
+        [GroundVehicleRole.Wingwalker] =
+            new[] { "ASO_GroundCrew", "GroundCrew",
+                    "ASO_Wingwalker", "Wingwalker" },
         [GroundVehicleRole.PushbackTug] =
             new[] { "ASO_Pushback", "ASO_Pushback_Tug",
                     "Pushback Tug", "ASO_Tug01", "Tug",
@@ -206,6 +217,16 @@ public sealed class GroundVehicleCatalog
     private static GroundVehicleRole? Classify(string text)
     {
         var t = text.ToLowerInvariant();
+        // Guidance first: GSX names can also contain generic
+        // crew/vehicle words that would misclassify below.
+        if (t.Contains("marshaller")) return GroundVehicleRole.Marshaller;
+        if (t.Contains("followme") || t.Contains("follow_me") ||
+            t.Contains("follow-me") || t.Contains("follow me"))
+            return GroundVehicleRole.FollowMe;
+        if (t.Contains("wingwalker") || t.Contains("wing_walker") ||
+            t.Contains("wing-walker") || t.Contains("groundcrew") ||
+            t.Contains("ground_crew"))
+            return GroundVehicleRole.Wingwalker;
         if (t.Contains("deic") || t.Contains("de-ic") ||
             t.Contains("anti-ic") || t.Contains("antiic"))
             return GroundVehicleRole.DeicingTruck;
