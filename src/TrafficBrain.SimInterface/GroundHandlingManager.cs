@@ -53,6 +53,12 @@ public sealed class GroundHandlingManager
         public double ElapsedSec;
         public Vehicle? Vehicle;
         public bool Jetway;
+        // Test 150 ordered sequence: a service only runs when every
+        // lower phase is Done. Same phase = parallel, as in a real
+        // turnaround (lavatory/water/unload together, etc.).
+        public int Phase;
+        public GroundVehicleRole? Role;
+        public bool VehicleSpawned;
         public GroundServiceState State =>
             ElapsedSec <= 0 ? GroundServiceState.Pending
             : ElapsedSec >= DurationSec ? GroundServiceState.Done
@@ -67,6 +73,10 @@ public sealed class GroundHandlingManager
         public required AircraftManager Aircraft;
         public List<Service> Services = new();
         public bool VehiclesSpawned;
+        public bool Full;
+        public bool Jetway;
+        public bool DeicingRequired;
+        public bool PushbackStarted;
         public bool DoorsToggled;
         public bool JetwayToggled;
         public DateTime StartedUtc = DateTime.UtcNow;
@@ -97,9 +107,10 @@ public sealed class GroundHandlingManager
         services.Add(new GroundServiceStatus("Tractor de pushback",
             state == AircraftManager.AircraftState.Pushback
                 ? "empujando"
+                : t.PushbackStarted ? "iniciado"
                 : t.Services.All(s => s.State ==
                       GroundServiceState.Done)
-                    ? "listo" : "en espera",
+                    ? "listo" : "en espera (último paso)",
             state == AircraftManager.AircraftState.Pushback
                 ? GroundServiceState.InProgress
                 : t.Services.All(s => s.State ==
@@ -111,6 +122,40 @@ public sealed class GroundHandlingManager
         return new TurnaroundStatus(m.Callsign,
             services.Average(s => s.Progress01), services,
             t.VehiclesSpawned);
+    }
+
+    /// Test 150 FULL TURNAROUND button: ordered GSX/native
+    /// sequence at the gate ending in pushback. Deicing is only
+    /// called in cold/snow (clean-aircraft concept + holdover):
+    /// snow precipitation at <=3 C, or <=0 C frost risk. It runs
+    /// immediately before pushback, per Jon's order, so the
+    /// holdover clock starts as late as possible at the stand.
+    public bool StartFullTurnaround(AircraftManager m, bool jetway,
+        double outsideTempC, int precipState)
+    {
+        if (m.GetState() != AircraftManager.AircraftState.Parked ||
+            m.ObjectId == null)
+        {
+            _logger.LogWarning(
+                "🧰 FULL TURNAROUND ignored: {Callsign} not parked",
+                m.Callsign);
+            return false;
+        }
+        var key = KeyOf(m);
+        if (_active.TryGetValue(key, out var old))
+            WithdrawAll(old, immediate: true);
+        var snow = (precipState & 4) != 0;
+        var deice = (snow && outsideTempC <= 3) ||
+                    outsideTempC <= 0;
+        var t = BuildTurnaround(key, m, jetway, full: true,
+            deicing: deice);
+        _active[key] = t;
+        _logger.LogInformation(
+            "🧰 FULL TURNAROUND {Callsign}: {Count} services in " +
+            "order, deicing {Deice} ({Temp:F0} C, snow={Snow}); " +
+            "pushback last", m.Callsign, t.Services.Count,
+            deice ? "YES" : "not required", outsideTempC, snow);
+        return true;
     }
 
     /// Called every VisualFrame with the live fleet and the user
@@ -162,6 +207,8 @@ public sealed class GroundHandlingManager
             }
             if (inBubble && !t.VehiclesSpawned)
                 SpawnVehicles(t);
+            else if (inBubble && t.VehiclesSpawned)
+                SpawnVehicles(t); // next ordered phase vehicles
             if (!inBubble && t.VehiclesSpawned)
             {
                 WithdrawAll(t, immediate: true);
@@ -177,8 +224,27 @@ public sealed class GroundHandlingManager
                 // Outside the bubble the clock still runs: the
                 // turnaround is real time, only visuals are culled.
                 foreach (var s in t.Services)
-                    s.ElapsedSec = Math.Min(s.DurationSec,
-                        s.ElapsedSec + dt);
+                    if (PhaseActive(t, s))
+                        s.ElapsedSec = Math.Min(s.DurationSec,
+                            s.ElapsedSec + dt);
+            // FULL TURNAROUND ends in pushback, only once every
+            // service is done and its vehicles have withdrawn.
+            if (t.Full && !t.PushbackStarted && inBubble &&
+                t.Services.All(s => s.State ==
+                    GroundServiceState.Done) &&
+                t.Services.All(s => s.Vehicle == null ||
+                    s.Vehicle.Phase == VehiclePhase.Gone) &&
+                (!_cartVehicles.TryGetValue(t.Key, out var cv) ||
+                    cv.Phase == VehiclePhase.Gone) &&
+                (!_extraVehicles.TryGetValue(t.Key, out var ev) ||
+                    ev.Phase == VehiclePhase.Gone))
+            {
+                t.PushbackStarted = true;
+                _logger.LogInformation(
+                    "🧰 FULL TURNAROUND {Callsign} complete: " +
+                    "pushback now", m.Callsign);
+                m.StartTaxiOut();
+            }
         }
         // Deleted/reset aircraft: clean every vehicle.
         foreach (var key in _active.Keys
@@ -196,46 +262,73 @@ public sealed class GroundHandlingManager
         _active.Clear();
     }
 
+    private static bool PhaseActive(Turnaround t, Service s) =>
+        t.Services.Where(x => x.Phase < s.Phase)
+            .All(x => x.State == GroundServiceState.Done);
+
     private Turnaround BuildTurnaround(string key,
-        AircraftManager m, bool jetway)
+        AircraftManager m, bool jetway, bool full = false,
+        bool deicing = false)
     {
         var type = m.Profile.Type;
         var load = m.Profile.Load;
         var size = Math.Clamp(type.LengthMeters / 37.6, 0.6, 2.2);
-        // Durations scale with the actual load and airframe:
-        // an A380 with 500 pax takes far longer than an E190.
-        var t = new Turnaround { Key = key, Aircraft = m };
-        t.Services.Add(new Service
+        var t = new Turnaround
         {
-            Name = jetway ? "Pasarela" : "Escalera",
-            Detail = jetway ? "finger acoplado" : "escalera móvil",
-            DurationSec = 60 * size, Jetway = jetway
-        });
-        t.Services.Add(new Service
-        {
-            Name = "Pasajeros",
-            Detail = $"{load.Passengers} pax desembarque/embarque",
-            DurationSec = (120 + load.Passengers * 1.1) * size
-        });
-        t.Services.Add(new Service
-        {
-            Name = "Equipaje y carga",
-            Detail = $"{load.BaggageKg:F0} kg equipaje · " +
-                     $"{load.CargoKg:F0} kg carga",
-            DurationSec = (150 + load.BaggageKg / 12.0) * size
-        });
-        t.Services.Add(new Service
-        {
-            Name = "Catering",
-            Detail = $"{load.CateringKg:F0} kg",
-            DurationSec = (120 + load.CateringKg / 4.0) * size
-        });
-        t.Services.Add(new Service
-        {
-            Name = "Repostaje",
-            Detail = $"{load.FuelKg:F0} kg block fuel",
-            DurationSec = (150 + load.FuelKg / 45.0) * size
-        });
+            Key = key, Aircraft = m, Full = full, Jetway = jetway,
+            DeicingRequired = deicing
+        };
+        void Add(int phase, string name, string detail,
+            double seconds, GroundVehicleRole? role = null,
+            bool isJetway = false) =>
+            t.Services.Add(new Service
+            {
+                Phase = phase, Name = name, Detail = detail,
+                DurationSec = seconds * size, Role = role,
+                Jetway = isJetway
+            });
+        // Real order (parallel inside each phase): secure/power,
+        // unload + lavatory/water, clean/cater/fuel, load/board,
+        // close/check, deice if cold/snow, pushback last.
+        Add(0, "Calzos y GPU", "calzos, conos, ground power",
+            45, GroundVehicleRole.GroundPowerUnit);
+        Add(0, jetway ? "Pasarela" : "Escalera",
+            jetway ? "finger acoplado" : "escalera móvil", 60,
+            jetway ? null : GroundVehicleRole.BoardingStairs,
+            jetway);
+        Add(1, "Desembarque", $"{load.Passengers} pax",
+            90 + load.Passengers * 0.55);
+        Add(1, "Descarga equipaje",
+            $"{load.BaggageKg:F0} kg equipaje · " +
+            $"{load.CargoKg:F0} kg carga",
+            120 + load.BaggageKg / 16.0,
+            GroundVehicleRole.BaggageLoader);
+        Add(1, "Lavatory", "vaciado aguas residuales", 150,
+            GroundVehicleRole.LavatoryTruck);
+        Add(1, "Agua potable", "relleno tanque agua", 120,
+            GroundVehicleRole.PotableWaterTruck);
+        Add(2, "Limpieza cabina", "cleaning tras desembarque",
+            150 + load.Passengers * 0.5,
+            GroundVehicleRole.CleaningTruck);
+        Add(2, "Catering", $"{load.CateringKg:F0} kg",
+            120 + load.CateringKg / 4.0,
+            GroundVehicleRole.Catering);
+        Add(2, "Repostaje", $"{load.FuelKg:F0} kg block fuel",
+            150 + load.FuelKg / 45.0,
+            GroundVehicleRole.FuelTruck);
+        Add(3, "Carga equipaje",
+            $"{load.BaggageKg:F0} kg equipaje · " +
+            $"{load.CargoKg:F0} kg carga",
+            120 + load.BaggageKg / 16.0,
+            GroundVehicleRole.BaggageLoader);
+        Add(3, "Embarque", $"{load.Passengers} pax",
+            120 + load.Passengers * 0.8);
+        Add(4, "Cierre y checks",
+            "puertas, loadsheet, walkaround", 90);
+        if (full && deicing)
+            Add(5, "Deicing",
+                "fluido antihielo, holdover desde aplicación",
+                240, GroundVehicleRole.DeicingTruck);
         return t;
     }
 
@@ -261,6 +354,19 @@ public sealed class GroundHandlingManager
             // Cart train behind the loader
             GroundVehicleRole.BaggageCart =>
                 (-0.22 * len - 14, span * 0.18 + 6, 0),
+            GroundVehicleRole.GroundPowerUnit =>
+                (0.40 * len, span * 0.14 + 3, 0),
+            // Rear fuselage service panels
+            GroundVehicleRole.LavatoryTruck =>
+                (-0.42 * len, span * 0.14 + 3, -90),
+            GroundVehicleRole.PotableWaterTruck =>
+                (-0.38 * len, -(span * 0.14 + 3), 90),
+            // Rear-left door for cleaning crew
+            GroundVehicleRole.CleaningTruck =>
+                (-0.34 * len, -(span * 0.16 + 4), 90),
+            // Beside the wing, spraying across it
+            GroundVehicleRole.DeicingTruck =>
+                (-0.02 * len, span * 0.5 + 12, 0),
             // Right wing root
             GroundVehicleRole.FuelTruck =>
                 (-0.05 * len, span * 0.25 + 5, 0),
@@ -275,16 +381,17 @@ public sealed class GroundHandlingManager
         var hdg = m.GetHeading();
         var airline = m.Callsign.Length >= 3
             ? m.Callsign[..3] : null;
-        void Attach(Service s, GroundVehicleRole role)
+        Vehicle Attach(Service s, GroundVehicleRole role,
+            string suffix = "", double mirrorRight = 1)
         {
             var (fwd, right, hOff) = Coupling(role, m.Profile.Type);
+            right *= mirrorRight;
             var target = Offset(pos.Lat, pos.Lon, hdg, fwd, right);
-            // Stage 55 m outboard so it drives in visibly.
             var home = Offset(target.Lat, target.Lon, hdg,
                 -20, right >= 0 ? 55 : -55);
             var v = new Vehicle
             {
-                Key = t.Key + "-" + role,
+                Key = t.Key + "-" + role + suffix,
                 Role = role,
                 Lat = home.Lat, Lon = home.Lon,
                 HeadingDeg = Bearing(home, target),
@@ -292,41 +399,51 @@ public sealed class GroundHandlingManager
                 TargetHeadingDeg = (hdg + hOff + 360) % 360,
                 HomeLat = home.Lat, HomeLon = home.Lon
             };
-            s.Vehicle = v;
             _sim.SpawnGroundVehicle(v.Key,
                 GroundVehicleCatalog.Shared.Candidates(role,
                     airline),
                 v.Lat, v.Lon, m.GroundAltitudeFt, v.HeadingDeg);
             v.Spawned = true;
+            return v;
         }
+        // Ordered: only the active phase gets vehicles. Later
+        // phases spawn when their turn comes (SpawnVehicles is
+        // called every frame while in the bubble).
         foreach (var s in t.Services)
         {
-            if (s.State == GroundServiceState.Done) continue;
-            switch (s.Name)
+            if (s.Role is not { } role || s.VehicleSpawned ||
+                s.State == GroundServiceState.Done ||
+                !PhaseActive(t, s))
+                continue;
+            s.VehicleSpawned = true;
+            s.Vehicle = Attach(s, role);
+            if (role == GroundVehicleRole.BaggageLoader)
             {
-                case "Escalera":
-                    Attach(s, GroundVehicleRole.BoardingStairs);
-                    break;
-                case "Equipaje y carga":
-                    Attach(s, GroundVehicleRole.BaggageLoader);
-                    // Cart rides with the baggage service.
-                    var cartSvc = new Service
-                    {
-                        Name = "_cart", Detail = "",
-                        DurationSec = s.DurationSec,
-                        ElapsedSec = s.ElapsedSec
-                    };
+                var cartSvc = new Service
+                {
+                    Name = "_cart", Detail = "",
+                    DurationSec = s.DurationSec,
+                    ElapsedSec = s.ElapsedSec
+                };
+                _cartVehicles[t.Key] =
                     Attach(cartSvc, GroundVehicleRole.BaggageCart);
-                    s.Vehicle!.Key += ""; // loader key stays
-                    _cartVehicles[t.Key] = cartSvc.Vehicle!;
-                    break;
-                case "Catering":
-                    Attach(s, GroundVehicleRole.Catering);
-                    break;
-                case "Repostaje":
-                    Attach(s, GroundVehicleRole.FuelTruck);
-                    break;
             }
+            if (role == GroundVehicleRole.DeicingTruck)
+            {
+                // Second rig on the other wing: both wings get
+                // the same fluid/treatment symmetrically.
+                var other = new Service
+                {
+                    Name = "_deice2", Detail = "",
+                    DurationSec = s.DurationSec,
+                    ElapsedSec = s.ElapsedSec
+                };
+                _extraVehicles[t.Key] =
+                    Attach(other, role, "-L", mirrorRight: -1);
+            }
+            _logger.LogInformation(
+                "🧰 Phase {Phase} {Service}: {Role} dispatched " +
+                "{Callsign}", s.Phase, s.Name, role, m.Callsign);
         }
         if (t.Services.Any(s => s.Jetway) && !t.JetwayToggled &&
             m.ObjectId is { } oid)
@@ -341,6 +458,8 @@ public sealed class GroundHandlingManager
 
     private readonly Dictionary<string, Vehicle> _cartVehicles =
         new();
+    private readonly Dictionary<string, Vehicle> _extraVehicles =
+        new();
 
     private void Tick(Turnaround t, double dt)
     {
@@ -349,20 +468,28 @@ public sealed class GroundHandlingManager
         {
             if (s.Vehicle is { } v)
                 TickVehicle(t, s, v, dt);
-            else
+            else if (PhaseActive(t, s))
                 s.ElapsedSec = Math.Min(s.DurationSec,
                     s.ElapsedSec + dt);
         }
         if (_cartVehicles.TryGetValue(t.Key, out var cart))
         {
-            var bag = t.Services.FirstOrDefault(
-                s => s.Name == "Equipaje y carga");
-            TickVehicle(t, bag, cart, dt);
+            var bag = t.Services.FirstOrDefault(s =>
+                s.Role == GroundVehicleRole.BaggageLoader &&
+                s.State != GroundServiceState.Done);
+            TickVehicle(t, bag, cart, dt, countElapsed: false);
+        }
+        if (_extraVehicles.TryGetValue(t.Key, out var deice2))
+        {
+            var svc = t.Services.FirstOrDefault(s =>
+                s.Role == GroundVehicleRole.DeicingTruck);
+            TickVehicle(t, svc, deice2, dt, countElapsed: false);
         }
         // Doors open while passengers/catering work, close after.
         var working = t.Services.Any(s =>
-            s.State == GroundServiceState.InProgress &&
-            s.Name is "Pasajeros" or "Catering");
+            PhaseActive(t, s) &&
+            s.State != GroundServiceState.Done &&
+            s.Name is "Desembarque" or "Embarque" or "Catering");
         if (working && !t.DoorsToggled && m.ObjectId is { } oid)
         {
             t.DoorsToggled = true;
@@ -386,7 +513,7 @@ public sealed class GroundHandlingManager
     }
 
     private void TickVehicle(Turnaround t, Service? s, Vehicle v,
-        double dt)
+        double dt, bool countElapsed = true)
     {
         var done = s == null ||
             s.State == GroundServiceState.Done;
@@ -405,7 +532,7 @@ public sealed class GroundHandlingManager
         {
             v.SpeedMps = 0;
             v.Anim01 = Math.Min(1, v.Anim01 + dt / 6);
-            if (s != null)
+            if (s != null && countElapsed)
                 s.ElapsedSec = Math.Min(s.DurationSec,
                     s.ElapsedSec + dt);
             if (done && v.Anim01 >= 1)
@@ -485,6 +612,17 @@ public sealed class GroundHandlingManager
             if (cart.Spawned) _sim.RemoveGroundVehicle(cart.Key);
             _cartVehicles.Remove(t.Key);
         }
+        if (_extraVehicles.TryGetValue(t.Key, out var extra))
+        {
+            if (extra.Spawned) _sim.RemoveGroundVehicle(extra.Key);
+            _extraVehicles.Remove(t.Key);
+        }
+        foreach (var s in t.Services)
+            if (s.State != GroundServiceState.Done)
+            {
+                s.Vehicle = null;
+                s.VehicleSpawned = false;
+            }
         t.VehiclesSpawned = false;
     }
 

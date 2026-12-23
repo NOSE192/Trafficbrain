@@ -364,6 +364,8 @@ public class SimConnectClient : IDisposable
         public double TargetLat, TargetLon;
         public double SpeedMps;
         public bool Arrived;
+        public bool Fire;
+        public double AimLat, AimLon;
     }
     private readonly List<FireTruckState> _fireTrucks = new();
     private enum TruckEvent
@@ -381,6 +383,11 @@ public class SimConnectClient : IDisposable
         public double Longitude;
         public double Pitch;
         public double Heading;
+        // Own water VFX command (package still pending, honest):
+        // L:TRAFFICBRAIN_AGUA=1 while a truck is in position on a
+        // fire, aimed at the engines; no visual jet until Jon
+        // creates the VFX in DevMode and pastes its FX_GUID.
+        public double WaterCommand;
     }
 
     /// Current truck positions for minimap markers / siren.
@@ -403,9 +410,16 @@ public class SimConnectClient : IDisposable
             "in EFB > Water Salute", on ? "start" : "cancel", on ? 1 : 0);
     }
 
+    /// Test 150 emergency ring: trucks surround the aircraft
+    /// upwind-biased (ARFF: approach upwind/uphill, protect the
+    /// fuselage and escape path, foam on spill/engines), instead
+    /// of parking beside a threshold. fire=true aims water/foam
+    /// at both engines once in position.
     public void DispatchFireTrucks(
         double lat, double lon, double altFt, double heading, int level,
-        double targetLat = 0, double targetLon = 0)
+        double targetLat = 0, double targetLon = 0,
+        double aircraftHeadingDeg = -1, double windFromDeg = -1,
+        double ringRadiusM = 55, bool fire = false)
     {
         Enqueue(sc =>
         {
@@ -433,6 +447,10 @@ public class SimConnectClient : IDisposable
                     "PLANE HEADING DEGREES TRUE", "degrees",
                     SIMCONNECT_DATATYPE.FLOAT64, 0.0f,
                     SimConnect.SIMCONNECT_UNUSED);
+                sc.AddToDataDefinition((DataDefinition)1910,
+                    "L:TRAFFICBRAIN_AGUA", "bool",
+                    SIMCONNECT_DATATYPE.FLOAT64, 0.0f,
+                    SimConnect.SIMCONNECT_UNUSED);
                 sc.RegisterDataDefineStruct<TruckPositionData>(
                     (DataDefinition)1910);
                 sc.MapClientEventToSimEvent(TruckEvent.FreezeLatLon,
@@ -442,43 +460,73 @@ public class SimConnectClient : IDisposable
                 sc.MapClientEventToSimEvent(TruckEvent.FreezeAtt,
                     "FREEZE_ATTITUDE_SET");
             }
-            var titles = new[] { "ASO_Firetruck02", "Truck Fire Airport Medium" };
-            for (var i = 0; i < titles.Length; i++)
+            var titles = new[] { "ASO_Firetruck02",
+                "Truck Fire Airport Medium", "ASO_Firetruck02",
+                "Truck Fire Airport Medium" };
+            var count = fire || level >= 3 ? 4 : 2;
+            var acHdg = aircraftHeadingDeg >= 0
+                ? aircraftHeadingDeg : heading;
+            // Ring slots relative to aircraft nose, rotated so
+            // the pair covering the fuselage sits upwind.
+            var upwind = windFromDeg >= 0 ? windFromDeg : acHdg;
+            for (var i = 0; i < count; i++)
             {
+                var slotDeg = upwind + i * (360.0 / count) + 45;
+                var slotRad = slotDeg * Math.PI / 180.0;
+                var cLat = targetLat == 0 ? lat : targetLat;
+                var cLon = targetLon == 0 ? lon : targetLon;
+                var tLat = cLat + ringRadiusM *
+                    Math.Cos(slotRad) / 111320.0;
+                var tLon = cLon + ringRadiusM *
+                    Math.Sin(slotRad) / (111320.0 *
+                    Math.Cos(cLat * Math.PI / 180.0));
+                // Spawn upwind outside the ring, drive in.
+                var spawnRad = upwind * Math.PI / 180.0;
+                var sLat = cLat + (ringRadiusM + 350) *
+                    Math.Cos(spawnRad) / 111320.0 +
+                    i * 18 * Math.Cos(spawnRad + Math.PI / 2) /
+                    111320.0;
+                var sLon = cLon + (ringRadiusM + 350) *
+                    Math.Sin(spawnRad) / (111320.0 *
+                    Math.Cos(cLat * Math.PI / 180.0)) +
+                    i * 18 * Math.Sin(spawnRad + Math.PI / 2) /
+                    (111320.0 * Math.Cos(cLat * Math.PI / 180.0));
                 var pos = new SIMCONNECT_DATA_INITPOSITION
                 {
-                    Latitude = lat + i * 0.0002,
-                    Longitude = lon,
-                    Altitude = altFt,
-                    Pitch = 0, Bank = 0, Heading = heading,
+                    Latitude = sLat, Longitude = sLon,
+                    Altitude = altFt, Pitch = 0, Bank = 0,
+                    Heading = (upwind + 180) % 360,
                     OnGround = 1, Airspeed = 0
                 };
                 sc.AICreateSimulatedObject(
                     titles[i], pos, (DataDefinition)(1900 + i));
-                // Park beside the threshold, not on the centreline
-                // and not on top of each other: +/-30 m sideways.
-                var side = i == 0 ? -30.0 : 30.0;
-                var sideRad = (heading + 90) * Math.PI / 180.0;
-                var tLat = (targetLat == 0 ? lat : targetLat)
-                    + side * Math.Cos(sideRad) / 111320.0;
-                var tLon = (targetLon == 0 ? lon : targetLon)
-                    + side * Math.Sin(sideRad)
-                    / (111320.0 * Math.Cos(lat * Math.PI / 180.0));
+                // Aim at the nearer engine (wing root offset).
+                var side = i % 2 == 0 ? -1 : 1;
+                var aimRad = (acHdg + side * 90) *
+                    Math.PI / 180.0;
                 _fireTrucks.Add(new FireTruckState
                 {
-                    Lat = pos.Latitude, Lon = pos.Longitude,
-                    HeadingDeg = heading,
-                    TargetLat = tLat, TargetLon = tLon
+                    Lat = sLat, Lon = sLon,
+                    HeadingDeg = pos.Heading,
+                    TargetLat = tLat, TargetLon = tLon,
+                    Fire = fire,
+                    AimLat = cLat + 14 * Math.Cos(aimRad) /
+                        111320.0,
+                    AimLon = cLon + 14 * Math.Sin(aimRad) /
+                        (111320.0 *
+                        Math.Cos(cLat * Math.PI / 180.0))
                 });
                 _logger.LogInformation(
-                    "🚒 Dispatch {Title} level {Level} to runway", titles[i], level);
+                    "🚒 Ring slot {Slot}: {Title} level {Level} " +
+                    "fire={Fire}", i, titles[i], level, fire);
             }
             if (level >= 2)
                 _logger.LogInformation("🚒 Lights requested (beacon/strobe)");
             if (level >= 3)
                 _logger.LogInformation(
-                    "🚒 Water/siren requested: native trucks may not " +
-                    "support it, will need custom effect");
+                    "🚒 Water/foam on engines when in position " +
+                    "(L:TRAFFICBRAIN_AGUA; own VFX package pending, " +
+                    "no visual jet yet)");
         });
     }
 
@@ -1405,8 +1453,24 @@ public class SimConnectClient : IDisposable
             {
                 t.Arrived = true;
                 t.SpeedMps = 0;
+                // Face the engine aim point and open water/foam.
+                var aLat = (t.AimLat - t.Lat) * 111320.0;
+                var aLon = (t.AimLon - t.Lon) * 111320.0 *
+                    Math.Cos(t.Lat * Math.PI / 180.0);
+                t.HeadingDeg = (Math.Atan2(aLon, aLat) *
+                    180.0 / Math.PI + 360) % 360;
+                _simConnect.SetDataOnSimObject(
+                    (DataDefinition)1910, t.ObjectId,
+                    SIMCONNECT_DATA_SET_FLAG.DEFAULT,
+                    new TruckPositionData
+                    {
+                        Latitude = t.Lat, Longitude = t.Lon,
+                        Pitch = 0, Heading = t.HeadingDeg,
+                        WaterCommand = t.Fire ? 1 : 0
+                    });
                 _logger.LogInformation(
-                    "🚒 Truck arrived at runway holding position");
+                    "🚒 Truck in ring position, aiming at engine; " +
+                    "water={Water}", t.Fire);
                 continue;
             }
             var bearing = (Math.Atan2(dLon, dLat) * 180.0 / Math.PI
@@ -1427,7 +1491,8 @@ public class SimConnectClient : IDisposable
                 new TruckPositionData
                 {
                     Latitude = t.Lat, Longitude = t.Lon,
-                    Pitch = 0, Heading = t.HeadingDeg
+                    Pitch = 0, Heading = t.HeadingDeg,
+                    WaterCommand = 0
                 });
         }
     }
@@ -1999,7 +2064,7 @@ public class SimConnectClient : IDisposable
             data.dwObjectID, data.dwRequestID);
         // Fire trucks are not aircraft: keep their ids for removal
         // on re-dispatch and never report them as aircraft spawns.
-        if (data.dwRequestID is 1900 or 1901)
+        if (data.dwRequestID is >= 1900 and <= 1903)
         {
             var idx = (int)data.dwRequestID - 1900;
             _fireTruckObjectIds[idx] = data.dwObjectID;

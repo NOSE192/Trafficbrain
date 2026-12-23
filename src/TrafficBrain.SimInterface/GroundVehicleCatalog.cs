@@ -7,7 +7,8 @@ namespace TrafficBrain.SimInterface;
 public enum GroundVehicleRole
 {
     Catering, BaggageLoader, BaggageCart, BoardingStairs,
-    FuelTruck, PushbackTug
+    FuelTruck, PushbackTug, LavatoryTruck, PotableWaterTruck,
+    CleaningTruck, DeicingTruck, GroundPowerUnit
 }
 
 public sealed record GroundVehicleModel(
@@ -58,6 +59,21 @@ public sealed class GroundVehicleCatalog
             new[] { "ASO_BoardingStairs", "Boarding Stairs" },
         [GroundVehicleRole.FuelTruck] =
             new[] { "ASO_FuelTruck", "Fuel Truck" },
+        [GroundVehicleRole.LavatoryTruck] =
+            new[] { "ASO_LavatoryTruck", "Lavatory Truck",
+                    "ASO_ToiletTruck" },
+        [GroundVehicleRole.PotableWaterTruck] =
+            new[] { "ASO_WaterTruck", "Water Truck",
+                    "ASO_PotableWaterTruck" },
+        [GroundVehicleRole.CleaningTruck] =
+            new[] { "ASO_CleaningTruck", "Cleaning Truck",
+                    "ASO_CabinCleaning" },
+        [GroundVehicleRole.DeicingTruck] =
+            new[] { "ASO_DeicingTruck", "Deicing Truck",
+                    "ASO_DeIceTruck" },
+        [GroundVehicleRole.GroundPowerUnit] =
+            new[] { "ASO_GroundPowerUnit", "Ground Power Unit",
+                    "ASO_GPU" },
         [GroundVehicleRole.PushbackTug] =
             new[] { "ASO_Pushback", "ASO_Pushback_Tug",
                     "Pushback Tug", "ASO_Tug01", "Tug",
@@ -190,6 +206,17 @@ public sealed class GroundVehicleCatalog
     private static GroundVehicleRole? Classify(string text)
     {
         var t = text.ToLowerInvariant();
+        if (t.Contains("deic") || t.Contains("de-ic") ||
+            t.Contains("anti-ic") || t.Contains("antiic"))
+            return GroundVehicleRole.DeicingTruck;
+        if (t.Contains("lavatory") || t.Contains("toilet") ||
+            t.Contains("waste") || t.Contains("sewage"))
+            return GroundVehicleRole.LavatoryTruck;
+        if (t.Contains("potable") || t.Contains("water"))
+            return GroundVehicleRole.PotableWaterTruck;
+        if (t.Contains("clean")) return GroundVehicleRole.CleaningTruck;
+        if (t.Contains("groundpower") || t.Contains("ground_power") ||
+            t.Contains("gpu")) return GroundVehicleRole.GroundPowerUnit;
         if (t.Contains("catering")) return GroundVehicleRole.Catering;
         if (t.Contains("baggage") &&
             (t.Contains("loader") || t.Contains("belt")))

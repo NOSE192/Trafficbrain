@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 149;
+    private const int TestNumber = 150;
 
     private static SimConnectClient? _simConnect;
     private static GroundHandlingManager? _groundHandling;
@@ -519,7 +519,8 @@ public partial class ProgramH4
                     // suitable stand, clearing the runway.
                     var pos = m.GetPosition();
                     var route = AssignArrivalStand(
-                        pos.Lat, pos.Lon, m.Profile);
+                        pos.Lat, pos.Lon, m.Profile,
+                        recovery: true);
                     if (route == null)
                     {
                         statusText.Text +=
@@ -539,6 +540,25 @@ public partial class ProgramH4
                         "Complete (tras RTO).";
             };
             phaseRow.Children.Add(pushbackButton);
+            var fullTurnaroundButton =
+                MakeButton("🧰 FULL TURNAROUND");
+            fullTurnaroundButton.Click += (s, e) =>
+            {
+                var m = _aircraftManager;
+                if (m == null || _groundHandling == null) return;
+                var jetway = _parkings?.Any(pk =>
+                    pk.HasJetway &&
+                    StandNameOf(pk) == m.OriginStand) ?? false;
+                var ok = _groundHandling.StartFullTurnaround(
+                    m, jetway, _simTemperatureC, _simPrecipState);
+                statusText.Text += ok
+                    ? $"\n\n🧰 FULL TURNAROUND {m.Callsign}: " +
+                      "servicios GSX/nativos en orden, deicing " +
+                      "solo frío/nieve, pushback al final."
+                    : $"\n\n🧰 FULL TURNAROUND: {m.Callsign} " +
+                      "debe estar Parked en gate.";
+            };
+            phaseRow.Children.Add(fullTurnaroundButton);
             foreach (var level in new[] { 1, 2, 3 })
             {
                 var emergButton = MakeButton($"🚒 EMERG {level}");
@@ -575,10 +595,18 @@ public partial class ProgramH4
                         "{Callsign}", _aircraftManager?.Callsign);
                     var (spawnLat, spawnLon) = OffsetMeters(
                         tLat, tLon, rwy.Heading + 180, 400);
+                    var ac = _aircraftManager;
+                    var ring = ac == null ? 55.0 : Math.Max(45.0,
+                        ac.Profile.Type.WingspanMeters * 1.15);
                     _simConnect?.DispatchFireTrucks(
                         spawnLat, spawnLon, _groundAltitudeFt,
                         rwy.Heading, captured,
-                        tLat, tLon);
+                        tLat, tLon,
+                        aircraftHeadingDeg:
+                            ac?.GetHeading() ?? rwy.Heading,
+                        windFromDeg: _simWindDirectionDeg,
+                        ringRadiusM: ring,
+                        fire: captured >= 3);
                     // Mark both trucks on the minimap (red squares);
                     // if they were not spawned, the app just did.
                     DrawFireTruckMarkers(spawnLat, spawnLon);
@@ -3142,7 +3170,8 @@ public partial class ProgramH4
     // the aircraft, free, and reachable by a coherent taxi route.
     private static (List<TaxiNode> Path, string StandName,
         int ParkingId)? AssignArrivalStand(
-            double lat, double lon, AircraftInstance aircraft)
+            double lat, double lon, AircraftInstance aircraft,
+            bool recovery = false)
     {
         if (_taxiGraph == null || _parkings == null) return null;
         var ranked = StandAllocator.RankedStands(
@@ -3162,7 +3191,14 @@ public partial class ProgramH4
         // to the exit, drawing the long grey loop Jon keeps
         // seeing. Route cost below still decides, so a nearer
         // stand only wins when its coherent route is better.
-        var candidates = ranked.Take(12)
+        // Recovery destination by airport size (Test 150):
+        // international (many stands / 2+ runways) -> remote or
+        // maintenance-style stand away from gates, freeing the
+        // terminal; small airport -> nearest suitable stand,
+        // there may be no maintenance apron at all.
+        var international = (_parkings?.Count ?? 0) >= 80 ||
+            _runwayEnds.Count >= 4;
+        var candidates = ranked.Take(recovery ? 48 : 12)
             .Concat(ranked
                 .OrderBy(p => PreparedTaxiGraph.DistanceMeters(
                     p.Latitude, p.Longitude, lat, lon))
@@ -3184,13 +3220,26 @@ public partial class ProgramH4
                        PathLengthMeters(path) +
                        RouteTurnPenaltyMeters(path) +
                        CountRunwayCrossings(path) * 4000.0;
+            if (recovery && international)
+            {
+                // Prefer no-jetway remote stands ~1.2 km out:
+                // maintenance/remote apron, not a contact gate.
+                if (stand.HasJetway) cost += 900;
+                var d = PreparedTaxiGraph.DistanceMeters(
+                    stand.Latitude, stand.Longitude, lat, lon);
+                cost += Math.Abs(d - 1200) * 0.25;
+            }
             if (best == null || cost < best.Value.Cost)
                 best = (path, stand, cost);
         }
         if (best == null) return null;
         _occupiedParkingIds.Add(best.Value.Stand.ParkingId);
         Log.Information(
-            "🅿 Arrival stand {Stand} via {Streets} ({Length:F0} m)",
+            recovery
+                ? "🚜 Recovery tow to {Stand} via {Streets} " +
+                  "({Length:F0} m)"
+                : "🅿 Arrival stand {Stand} via {Streets} " +
+                  "({Length:F0} m)",
             StandAllocator.Describe(best.Value.Stand),
             string.Join(", ", _taxiGraph.RouteTaxiwayNames(best.Value.Path)),
             PathLengthMeters(best.Value.Path));
