@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 133;
+    private const int TestNumber = 134;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -87,6 +87,14 @@ public partial class ProgramH4
     private static double _simWindVelocityKt;
     private static double _simTemperatureC;
     private static double _simLocalTimeSeconds;
+    private static double _simQnhHpa;
+    private static double _simVisibilityMeters;
+    private static int _simPrecipState;
+    private static string _simEnvLogKey = "";
+    internal static string PrecipText(int state) =>
+        (state & 4) != 0 ? "nieve" : (state & 2) != 0 ? "lluvia" : "sin precip.";
+    internal static string SimEnvText() => !_simEnvReceived ? "" :
+        $"QNH {_simQnhHpa:F0} hPa · Vis {(_simVisibilityMeters >= 9999 ? "10+" : (_simVisibilityMeters / 1000.0).ToString("F1"))} km · {PrecipText(_simPrecipState)}";
     // ONE runway configuration per airport (Test 131): every moving
     // spawn uses this end, never the nearest or the dropdown.
     private static (string Name,double Lat,double Lon,double Heading,double Length,double ThrElevFt,double FarElevFt)? _activeRunway;
@@ -104,7 +112,7 @@ public partial class ProgramH4
     private static Ellipse? _userMarker;
     private static List<(string Ident, double Lat, double Lon)>? _nearbyAirports;
     private static readonly Dictionary<AircraftManager, Ellipse> _fleetMarkers = new();
-    private static readonly Dictionary<uint, (double Lat, double Lon, DateTime Seen)> _simTraffic = new();
+    private static readonly Dictionary<uint, (SimConnectClient.SimTrafficInfo Info, DateTime Seen)> _simTraffic = new();
     private static readonly Dictionary<uint, Ellipse> _trafficMarkers = new();
     private static Polyline? _routeLine;
     private static Polyline? _routeCasing;
@@ -258,10 +266,22 @@ public partial class ProgramH4
                     _aircraftManager?.PublishBridgeHeartbeat();
             };
 
-            _simConnect.TrafficPositionReceived += (id, lat, lon) =>
+            _simConnect.TrafficReceived += info =>
             {
+                bool isNew;
                 lock (_simTraffic)
-                    _simTraffic[id] = (lat, lon, DateTime.UtcNow);
+                {
+                    isNew = !_simTraffic.ContainsKey(info.ObjectId);
+                    _simTraffic[info.ObjectId] = (info, DateTime.UtcNow);
+                }
+                if (isNew)
+                    Log.Information(
+                        "📡 Tráfico {Callsign} squawk {Squawk:0000} {Title} " +
+                        "{Alt:F0} ft {Gs:F0} kt hdg {Hdg:F0}° {Ground}",
+                        info.Callsign.Length > 0 ? info.Callsign : "(sin callsign)",
+                        info.Squawk, info.Title, info.AltitudeFt,
+                        info.GroundSpeedKt, info.HeadingDeg,
+                        info.OnGround ? "en tierra" : "en vuelo");
             };
             _simConnect.AircraftSpawned += (s, e) =>
             {
@@ -284,6 +304,18 @@ public partial class ProgramH4
                 _simWindVelocityKt = e.WindVelocityKt;
                 _simTemperatureC = e.TemperatureC;
                 _simLocalTimeSeconds = e.LocalTimeSeconds;
+                _simQnhHpa = e.QnhHpa;
+                _simVisibilityMeters = e.VisibilityMeters;
+                _simPrecipState = e.PrecipState;
+                // Log environment only when it changes materially.
+                var envKey = $"{e.QnhHpa:F0}|{e.VisibilityMeters / 500:F0}|{e.PrecipState}";
+                if (envKey != _simEnvLogKey)
+                {
+                    _simEnvLogKey = envKey;
+                    Log.Information("🌦 Sim env: QNH {Qnh:F0} hPa, visibilidad {Vis:F0} m, {Precip}, viento {WindDir:F0}°/{WindKt:F0} kt, {Temp:F0} °C",
+                        e.QnhHpa, e.VisibilityMeters, PrecipText(e.PrecipState),
+                        e.WindDirectionDeg, e.WindVelocityKt, e.TemperatureC);
+                }
                 if (_runwayEnds.Count > 0 && (DateTime.UtcNow-_runwayEvalAt).TotalSeconds>5)
                 { _runwayEvalAt=DateTime.UtcNow; SelectRunwayInUse(new AircraftInstance(AircraftTypeProfile.A320Neo, FlightLoad.Random(AircraftTypeProfile.A320Neo,new Random(),300))); }
                 foreach (var m in _fleet.ToArray())
@@ -1880,7 +1912,7 @@ public partial class ProgramH4
                     ? $"State: {state}  ·  Sim {Math.Floor(_simLocalTimeSeconds / 3600):F0}:" +
                       $"{Math.Floor(_simLocalTimeSeconds % 3600 / 60):00}  ·  " +
                       $"Wind {_simWindDirectionDeg:F0}°/{_simWindVelocityKt:F0} kt  ·  " +
-                      $"{_simTemperatureC:F0} °C  ·  Fleet {_fleet.Count}"
+                      $"{_simTemperatureC:F0} °C  ·  {SimEnvText()}  ·  Fleet {_fleet.Count}"
                     : $"State: {state}";
                 if (pos.HasValue)
                 {
@@ -4455,7 +4487,7 @@ public partial class ProgramH4
                 _fleetMarkers.Remove(stale);
             }
             // Other sim traffic: yellow dots.
-            List<KeyValuePair<uint, (double Lat, double Lon, DateTime Seen)>> traffic;
+            List<KeyValuePair<uint, (SimConnectClient.SimTrafficInfo Info, DateTime Seen)>> traffic;
             lock (_simTraffic)
                 traffic = _simTraffic.ToList();
             foreach (var (id, t) in traffic)
@@ -4474,9 +4506,16 @@ public partial class ProgramH4
                 }
                 dot.Width = dot.Height = markerSize * 0.8;
                 dot.StrokeThickness = 1.5 / _pixelsPerMeter;
-                var (tx, ty) = ToWorldMeters(t.Lat, t.Lon);
+                var (tx, ty) = ToWorldMeters(t.Info.Latitude, t.Info.Longitude);
                 Canvas.SetLeft(dot, tx - markerSize * 0.4);
                 Canvas.SetTop(dot, ty - markerSize * 0.4);
+                dot.ToolTip =
+                    $"{(t.Info.Callsign.Length > 0 ? t.Info.Callsign : "Tráfico")} · " +
+                    $"squawk {t.Info.Squawk:0000}\n" +
+                    $"{t.Info.Title}\n" +
+                    $"{t.Info.GroundSpeedKt:F0} kt GS · {t.Info.AltitudeFt:F0} ft · " +
+                    $"hdg {t.Info.HeadingDeg:F0}° · VS {t.Info.VerticalSpeedFpm:F0} fpm" +
+                    (t.Info.OnGround ? " · en tierra" : "");
             }
         }
 

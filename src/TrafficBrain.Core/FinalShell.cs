@@ -511,7 +511,8 @@ public partial class ProgramH4
             info.Text = (_airportIdent.Length == 0 ? "Sin aeropuerto" :
                 $"{_airportIdent} {_airportName} · " +
                 (loaded ? $"{_parkings?.Count ?? 0} stands" : "esperando layout") + (_activeRunway.HasValue ? $" · RWY {RunwayDesignator(_activeRunway.Value)} en uso" : "")) +
-                $" · {_userStandText} · {Stage} Test {TestNumber}";
+                $" · {_userStandText}" + (_simEnvReceived ? $" · {SimEnvText()}" : "") +
+                $" · {Stage} Test {TestNumber}";
             statusDot.Fill = loaded ? Brushes.LimeGreen
                 : _airportIdent.Length > 0 ? ShellYellow : Brushes.Gray;
 

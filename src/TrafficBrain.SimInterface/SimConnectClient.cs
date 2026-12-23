@@ -33,6 +33,7 @@ public class SimConnectClient : IDisposable
     private volatile bool _connected;
     private int _connectionAttempts;
     private DateTime _openDeadline;
+    private DateTime _lastTrafficRequest = DateTime.MinValue;
 
     private enum DataDefinition
     {
@@ -201,6 +202,9 @@ public class SimConnectClient : IDisposable
         public double WindVelocityKt;
         public double TemperatureC;
         public double LocalTimeSeconds;
+        public double QnhHpa;          // SEA LEVEL PRESSURE, millibars = hPa
+        public double VisibilityMeters;
+        public double PrecipState;     // mask: 2 rain, 4 snow
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
@@ -214,11 +218,33 @@ public class SimConnectClient : IDisposable
     public event EventHandler<UserPositionEventArgs>? UserPositionReceived;
     public event Action<uint, double, double>? TrafficPositionReceived;
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    /// Full surveillance picture of one sim aircraft (Test 134):
+    /// the SSR/ADS-B equivalent TrafficBrain can actually use.
+    /// Base for TCAS/STCA: position, altitude, speeds, heading,
+    /// vertical speed, on-ground, squawk, callsign and model title.
+    public sealed record SimTrafficInfo(
+        uint ObjectId, double Latitude, double Longitude,
+        double AltitudeFt, double GroundSpeedKt, double IndicatedKt,
+        double HeadingDeg, double VerticalSpeedFpm, bool OnGround,
+        int Squawk, string Callsign, string Title);
+    public event Action<SimTrafficInfo>? TrafficReceived;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
     private struct TrafficData
     {
         public double Latitude;
         public double Longitude;
+        public double AltitudeFt;
+        public double GroundSpeedKt;
+        public double IndicatedKt;
+        public double HeadingDeg;
+        public double VerticalSpeedFpm;
+        public double SimOnGround;
+        public int TransponderCode;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)]
+        public string AtcId;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)]
+        public string Title;
     }
     public event EventHandler<AircraftSpawnedEventArgs>? AircraftSpawned;
     public event EventHandler<string>? ExceptionReceived;
@@ -669,6 +695,12 @@ public class SimConnectClient : IDisposable
 
                     DrainCommandQueue();
 
+                    // Surveillance refresh at 1 Hz on this same pump
+                    // thread (threading unchanged).
+                    if (_connected && _simConnect != null &&
+                        DateTime.UtcNow - _lastTrafficRequest >= TimeSpan.FromSeconds(1))
+                        RequestTrafficSnapshot();
+
                     if (!_connected && DateTime.UtcNow > _openDeadline)
                     {
                         _logger.LogWarning("Connection handshake timeout - no OnRecvOpen after 10 seconds");
@@ -752,6 +784,27 @@ public class SimConnectClient : IDisposable
         }
     }
 
+    private void RequestTrafficSnapshot()
+    {
+        if (_simConnect == null) return;
+        _lastTrafficRequest = DateTime.UtcNow;
+        _simConnect.RequestDataOnSimObjectType(DataRequest.Traffic,
+            DataDefinition.Traffic, 50000, SIMCONNECT_SIMOBJECT_TYPE.AIRCRAFT);
+    }
+
+    // TRANSPONDER CODE may arrive BCD-packed (0x1200 for squawk 1200)
+    // or plain decimal depending on the wrapper/sim build. BCD digits
+    // are all 0-7 in hex; a plain decimal squawk rarely is.
+    private static int DecodeSquawk(int raw)
+    {
+        if (raw <= 0) return 0;
+        var hex = raw.ToString("X");
+        if (hex.Length <= 4 && hex.All(c => c >= '0' && c <= '7') &&
+            int.TryParse(hex, out var bcd) && bcd != raw)
+            return bcd;
+        return raw;
+    }
+
     private void RegisterDataDefinitions()
     {
         if (_simConnect == null) return;
@@ -766,6 +819,11 @@ public class SimConnectClient : IDisposable
         _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "AMBIENT WIND VELOCITY", "knots", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
         _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "AMBIENT TEMPERATURE", "celsius", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
         _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "LOCAL TIME", "seconds", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+        // Environment surveillance (Test 134): QNH, visibility and
+        // precipitation from the sim, same 1 Hz request as wind/temp.
+        _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "SEA LEVEL PRESSURE", "millibars", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+        _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "AMBIENT VISIBILITY", "meters", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+        _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "AMBIENT PRECIP STATE", "mask", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
         _simConnect.RegisterDataDefineStruct<UserPositionData>(DataDefinition.UserPosition);
         _simConnect.RequestDataOnSimObject(DataRequest.UserPosition, DataDefinition.UserPosition,
             SimConnect.SIMCONNECT_OBJECT_ID_USER, SIMCONNECT_PERIOD.SECOND,
@@ -786,12 +844,25 @@ public class SimConnectClient : IDisposable
         _simConnect.AddToDataDefinition(DataDefinition.ObjectInfo, "SIM ON GROUND", "bool", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
         _simConnect.RegisterDataDefineStruct<ObjectInfoData>(DataDefinition.ObjectInfo);
 
-        // All sim traffic within 50 km, for the map (yellow dots).
-        _simConnect.AddToDataDefinition(DataDefinition.Traffic, "PLANE LATITUDE", "degrees", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
-        _simConnect.AddToDataDefinition(DataDefinition.Traffic, "PLANE LONGITUDE", "degrees", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+        // All sim traffic within 50 km (yellow dots + surveillance).
+        // Field order must match TrafficData. RequestDataOnSimObjectType
+        // answers once per object, so the pump re-asks every second.
+        void TrafficField(string name, string units, SIMCONNECT_DATATYPE type) =>
+            _simConnect!.AddToDataDefinition(DataDefinition.Traffic, name, units,
+                type, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+        TrafficField("PLANE LATITUDE", "degrees", SIMCONNECT_DATATYPE.FLOAT64);
+        TrafficField("PLANE LONGITUDE", "degrees", SIMCONNECT_DATATYPE.FLOAT64);
+        TrafficField("PLANE ALTITUDE", "feet", SIMCONNECT_DATATYPE.FLOAT64);
+        TrafficField("GROUND VELOCITY", "knots", SIMCONNECT_DATATYPE.FLOAT64);
+        TrafficField("AIRSPEED INDICATED", "knots", SIMCONNECT_DATATYPE.FLOAT64);
+        TrafficField("PLANE HEADING DEGREES TRUE", "degrees", SIMCONNECT_DATATYPE.FLOAT64);
+        TrafficField("VERTICAL SPEED", "feet per minute", SIMCONNECT_DATATYPE.FLOAT64);
+        TrafficField("SIM ON GROUND", "bool", SIMCONNECT_DATATYPE.FLOAT64);
+        TrafficField("TRANSPONDER CODE:1", "number", SIMCONNECT_DATATYPE.INT32);
+        TrafficField("ATC ID", null!, SIMCONNECT_DATATYPE.STRING64);
+        TrafficField("TITLE", null!, SIMCONNECT_DATATYPE.STRING256);
         _simConnect.RegisterDataDefineStruct<TrafficData>(DataDefinition.Traffic);
-        _simConnect.RequestDataOnSimObjectType(DataRequest.Traffic,
-            DataDefinition.Traffic, 50000, SIMCONNECT_SIMOBJECT_TYPE.AIRCRAFT);
+        RequestTrafficSnapshot();
 
         // Facility Data definition: airport with nested runways.
         foreach (var field in new[]
@@ -1181,6 +1252,12 @@ public class SimConnectClient : IDisposable
             var t = (TrafficData)data.dwData[0];
             TrafficPositionReceived?.Invoke(
                 data.dwObjectID, t.Latitude, t.Longitude);
+            TrafficReceived?.Invoke(new SimTrafficInfo(
+                data.dwObjectID, t.Latitude, t.Longitude, t.AltitudeFt,
+                t.GroundSpeedKt, t.IndicatedKt, t.HeadingDeg,
+                t.VerticalSpeedFpm, t.SimOnGround != 0,
+                DecodeSquawk(t.TransponderCode),
+                (t.AtcId ?? "").Trim(), (t.Title ?? "").Trim()));
             return;
         }
 
@@ -1198,7 +1275,10 @@ public class SimConnectClient : IDisposable
                 WindDirectionDeg = position.WindDirectionDeg,
                 WindVelocityKt = position.WindVelocityKt,
                 TemperatureC = position.TemperatureC,
-                LocalTimeSeconds = position.LocalTimeSeconds
+                LocalTimeSeconds = position.LocalTimeSeconds,
+                QnhHpa = position.QnhHpa,
+                VisibilityMeters = position.VisibilityMeters,
+                PrecipState = (int)position.PrecipState
             });
         }
     }
@@ -1260,6 +1340,9 @@ public class UserPositionEventArgs : EventArgs
     public double WindVelocityKt { get; init; }
     public double TemperatureC { get; init; }
     public double LocalTimeSeconds { get; init; }
+    public double QnhHpa { get; init; }
+    public double VisibilityMeters { get; init; }
+    public int PrecipState { get; init; } // mask: 2 rain, 4 snow
 }
 
 public class AircraftSpawnedEventArgs : EventArgs
