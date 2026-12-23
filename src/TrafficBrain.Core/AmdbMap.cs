@@ -38,7 +38,9 @@ public partial class ProgramH4
     private static readonly Dictionary<string, (bool Blocked, string Reason)>
         _runwayZoneState = new();
 
-    private static readonly List<Line> _amdbCentreLines = new();
+    private static readonly List<Path> _amdbCentreLines = new();
+    private static readonly List<(TextBlock Text, double X, double Y)>
+        _amdbTerminalLabels = new();
     private static readonly List<(Line Solid, Line Dashed, AmdbWaitPoint Point)>
         _amdbHoldVisuals = new();
     private static readonly List<(Border Box, TextBlock Text, double X, double Y)>
@@ -52,9 +54,9 @@ public partial class ProgramH4
     private static readonly List<TextBlock> _amdbRunwayLabels = new();
 
     private static readonly SolidColorBrush AmdbPavement =
-        new(Color.FromRgb(176, 182, 188));
+        new(Color.FromRgb(188, 193, 198));
     private static readonly SolidColorBrush AmdbApronPavement =
-        new(Color.FromRgb(154, 162, 170));
+        new(Color.FromRgb(124, 140, 170));
     private static readonly SolidColorBrush AmdbRunwayFill =
         new(Color.FromRgb(47, 51, 56));
     private static readonly SolidColorBrush AmdbYellow =
@@ -73,6 +75,14 @@ public partial class ProgramH4
         new(Color.FromArgb(10, 120, 170, 255));
     private static readonly SolidColorBrush AmdbApronBusyFill =
         new(Color.FromArgb(34, 255, 170, 60));
+    // Test 136: inferred terminal blocks. Facility Data has no
+    // buildings, so these are drawn from gate clusters (see
+    // BuildInferredTerminals) in the dark grey of the Navigraph
+    // photo Jon sent, over the blue-grey apron.
+    private static readonly SolidColorBrush AmdbTerminalFill =
+        new(Color.FromRgb(54, 60, 69));
+    private static readonly SolidColorBrush AmdbTerminalStroke =
+        new(Color.FromRgb(96, 106, 120));
 
     // ---- topology: built once per layout, before graph prepare ----
 
@@ -520,6 +530,203 @@ public partial class ProgramH4
         Log.Information("🗺 Mapa {Mode}", on ? "AMDB" : "satélite");
     }
 
+
+    // Test 136: one Path per width group instead of a Line per
+    // edge. Round caps + round joins + a disc at every node make
+    // junctions read as one smoothed ribbon of pavement (and one
+    // continuous yellow centreline) instead of segmented sticks,
+    // including where a taxiway crosses the runway.
+    private static void AddSmoothEdges(
+        IEnumerable<TaxiEdge> edges, Func<TaxiEdge, Brush> brushOf,
+        Func<TaxiEdge, double> widthOf, bool nodeDiscs,
+        List<Path>? collect = null)
+    {
+        if (_amdbLayer == null || _taxiNodes == null) return;
+        var groups = new Dictionary<(Brush, double), PathGeometry>();
+        var nodeWidth = new Dictionary<string, (Brush, double)>();
+        foreach (var edge in edges)
+        {
+            if (!_taxiNodes.TryGetValue(edge.FromNodeId, out var a) ||
+                !_taxiNodes.TryGetValue(edge.ToNodeId, out var b))
+                continue;
+            var brush = brushOf(edge);
+            var width = Math.Round(widthOf(edge) * 2) / 2.0;
+            var key = (brush, width);
+            if (!groups.TryGetValue(key, out var geo))
+                groups[key] = geo = new PathGeometry();
+            var (x1, y1) = ToWorldMeters(a.Latitude, a.Longitude);
+            var (x2, y2) = ToWorldMeters(b.Latitude, b.Longitude);
+            var figure = new PathFigure
+            {
+                StartPoint = new Point(x1, y1), IsClosed = false
+            };
+            figure.Segments.Add(new LineSegment(
+                new Point(x2, y2), true));
+            geo.Figures.Add(figure);
+            if (nodeDiscs)
+                foreach (var id in new[] { edge.FromNodeId, edge.ToNodeId })
+                    if (!nodeWidth.TryGetValue(id, out var cur) ||
+                        width > cur.Item2)
+                        nodeWidth[id] = (brush, width);
+        }
+        foreach (var ((brush, width), geo) in groups)
+        {
+            if (nodeDiscs)
+                foreach (var (id, (nb, nw)) in nodeWidth)
+                {
+                    if (nb != brush || Math.Abs(nw - width) > 0.01)
+                        continue;
+                    if (!_taxiNodes.TryGetValue(id, out var n))
+                        continue;
+                    var (x, y) = ToWorldMeters(n.Latitude, n.Longitude);
+                    geo.AddGeometry(new EllipseGeometry(
+                        new Point(x, y), width / 2, width / 2));
+                }
+            geo.Freeze();
+            var path = new Path
+            {
+                Data = geo, Stroke = brush, StrokeThickness = width,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                StrokeLineJoin = PenLineJoin.Round,
+                Fill = nodeDiscs ? brush : null,
+                IsHitTestVisible = false
+            };
+            collect?.Add(path);
+            _amdbLayer.Children.Add(path);
+        }
+    }
+
+    private static List<Point> ConvexHull(List<Point> points)
+    {
+        var pts = points.Distinct()
+            .OrderBy(p => p.X).ThenBy(p => p.Y).ToList();
+        if (pts.Count < 3) return pts;
+        double Cross(Point o, Point a, Point b) =>
+            (a.X - o.X) * (b.Y - o.Y) - (a.Y - o.Y) * (b.X - o.X);
+        var hull = new List<Point>();
+        foreach (var pt in pts.Concat(pts.AsEnumerable().Reverse()))
+        {
+            while (hull.Count >= 2 &&
+                   Cross(hull[^2], hull[^1], pt) <= 0)
+                hull.RemoveAt(hull.Count - 1);
+            hull.Add(pt);
+        }
+        hull.RemoveAt(hull.Count - 1);
+        return hull;
+    }
+
+    // Clusters of points within linkMeters of each other
+    // (single-linkage), keeping only clusters of minCount+.
+    private static List<List<Point>> ClusterPoints(
+        List<Point> points, double linkMeters, int minCount)
+    {
+        var parent = Enumerable.Range(0, points.Count).ToArray();
+        int Find(int i) => parent[i] == i ? i : parent[i] = Find(parent[i]);
+        for (var i = 0; i < points.Count; i++)
+            for (var j = i + 1; j < points.Count; j++)
+            {
+                var dx = points[i].X - points[j].X;
+                var dy = points[i].Y - points[j].Y;
+                if (dx * dx + dy * dy <= linkMeters * linkMeters)
+                    parent[Find(i)] = Find(j);
+            }
+        return points.Select((pt, i) => (pt, Root: Find(i)))
+            .GroupBy(t => t.Root)
+            .Select(g => g.Select(t => t.pt).ToList())
+            .Where(c => c.Count >= minCount).ToList();
+    }
+
+    // Rounded blob over a point cluster: hull polygon stroked
+    // thick with round joins in its own fill colour, which
+    // expands and softens the outline in one step.
+    private static Polygon? ClusterBlob(
+        List<Point> cluster, double expandMeters,
+        Brush fill, Brush? stroke = null)
+    {
+        var hull = ConvexHull(cluster);
+        if (hull.Count < 3) return null;
+        return new Polygon
+        {
+            Points = new PointCollection(hull),
+            Fill = fill, Stroke = stroke ?? fill,
+            StrokeThickness = expandMeters * 2,
+            StrokeLineJoin = PenLineJoin.Round,
+            IsHitTestVisible = false
+        };
+    }
+
+    // Apron areas + terminal blocks, inferred: Facility Data
+    // gives parkings, not buildings. Apron = blue-grey blob over
+    // each parking cluster. Terminal = dark block behind the
+    // nose of clustered gates (jetway/gate types), where the
+    // building stands in the photo; open ramp clusters get
+    // apron only. Inference, labelled as such in the log.
+    private static void BuildInferredApronsAndTerminals()
+    {
+        if (_amdbLayer == null || _parkings == null) return;
+        var all = _parkings.Select(st =>
+        {
+            var (x, y) = ToWorldMeters(st.Latitude, st.Longitude);
+            return new Point(x, y);
+        }).ToList();
+        var aprons = 0;
+        foreach (var cluster in ClusterPoints(all, 220, 3))
+        {
+            var blob = ClusterBlob(cluster, 55, AmdbApronPavement);
+            if (blob == null) continue;
+            _amdbLayer.Children.Add(blob);
+            aprons++;
+        }
+        var gateHeads = _parkings
+            .Where(st => st.HasJetway ||
+                         (st.Type?.StartsWith("G") ?? false))
+            .Select(st =>
+            {
+                var (x, y) = ToWorldMeters(st.Latitude, st.Longitude);
+                var h = st.Heading * Math.PI / 180.0;
+                var reach = Math.Clamp(st.Radius ?? 25, 15, 45) + 18;
+                // Canvas Y is -north: nose direction (sin h, cos h)
+                // in east/north becomes (sin h, -cos h) on canvas.
+                return new Point(x + Math.Sin(h) * reach,
+                                 y - Math.Cos(h) * reach);
+            }).ToList();
+        var terminals = 0;
+        foreach (var cluster in ClusterPoints(gateHeads, 170, 4))
+        {
+            var blob = ClusterBlob(cluster, 26, AmdbTerminalFill);
+            if (blob == null) continue;
+            _amdbLayer.Children.Add(blob);
+            _amdbLayer.Children.Add(new Polygon
+            {
+                Points = blob.Points, Fill = Brushes.Transparent,
+                Stroke = AmdbTerminalStroke, StrokeThickness = 52,
+                StrokeLineJoin = PenLineJoin.Round,
+                Opacity = 0.35, IsHitTestVisible = false
+            });
+            terminals++;
+            if (cluster.Count >= 8)
+            {
+                var cx = cluster.Average(p => p.X);
+                var cy = cluster.Average(p => p.Y);
+                var label = new TextBlock
+                {
+                    Text = "Terminal",
+                    Foreground = new SolidColorBrush(
+                        Color.FromRgb(210, 218, 228)),
+                    FontWeight = FontWeights.SemiBold,
+                    IsHitTestVisible = false
+                };
+                _amdbTerminalLabels.Add((label, cx, cy));
+                _amdbLayer.Children.Add(label);
+            }
+        }
+        Log.Information(
+            "🗺 AMDB: {Aprons} apron areas, {Terminals} terminal " +
+            "blocks inferred from gate clusters (Facility Data " +
+            "has no buildings)", aprons, terminals);
+    }
+
     private static void BuildAmdbLayer()
     {
         if (_amdbLayer == null || _amdbBuilt) return;
@@ -532,9 +739,19 @@ public partial class ProgramH4
         _amdbRunwayZones.Clear();
         _amdbApronVisuals.Clear();
         _amdbRunwayLabels.Clear();
+        _amdbTerminalLabels.Clear();
 
-        // Apron/pushback zones under everything: stand disc plus
-        // the manoeuvre corridor behind the parked heading.
+        // Antialiasing on, no pixel snapping: the smoothed
+        // Navigraph look Jon asked for, not aliased sticks.
+        RenderOptions.SetEdgeMode(_amdbLayer, EdgeMode.Unspecified);
+        _amdbLayer.SnapsToDevicePixels = false;
+        _amdbLayer.UseLayoutRounding = false;
+        TextOptions.SetTextFormattingMode(
+            _amdbLayer, TextFormattingMode.Ideal);
+
+        // Apron areas + inferred terminal blocks first, then
+        // apron/pushback zones over them.
+        BuildInferredApronsAndTerminals();
         foreach (var zone in _amdbApronZones)
         {
             var (bx, by) = LocalMeters(zone.CenterLat, zone.CenterLon);
@@ -547,70 +764,27 @@ public partial class ProgramH4
                 zone.Radius * 2.4, Math.Min(zone.Radius * 2, 75),
                 AmdbApronFreeFill,
                 new SolidColorBrush(Color.FromArgb(36, 120, 170, 255)));
+            poly.StrokeLineJoin = PenLineJoin.Round;
             _amdbApronVisuals.Add((poly, zone));
             _amdbLayer.Children.Add(poly);
         }
 
-        // Taxiway pavement at real width, then yellow centrelines.
-        if (_taxiEdges != null && _taxiNodes != null)
-        {
-            foreach (var edge in _taxiEdges)
-            {
-                if (edge.PathType is "RUNWAY") continue;
-                if (!_taxiNodes.TryGetValue(edge.FromNodeId, out var a) ||
-                    !_taxiNodes.TryGetValue(edge.ToNodeId, out var b))
-                    continue;
-                var (x1, y1) = ToWorldMeters(a.Latitude, a.Longitude);
-                var (x2, y2) = ToWorldMeters(b.Latitude, b.Longitude);
-                _amdbLayer.Children.Add(new Line
-                {
-                    X1 = x1, Y1 = y1, X2 = x2, Y2 = y2,
-                    Stroke = edge.PathType == "PARKING"
-                        ? AmdbApronPavement : AmdbPavement,
-                    StrokeThickness = Math.Clamp(edge.Width, 7.5, 60),
-                    StrokeStartLineCap = PenLineCap.Round,
-                    StrokeEndLineCap = PenLineCap.Round,
-                    IsHitTestVisible = false
-                });
-            }
-            foreach (var edge in _taxiEdges)
-            {
-                if (edge.PathType is "RUNWAY" or "PARKING") continue;
-                if (!_taxiNodes.TryGetValue(edge.FromNodeId, out var a) ||
-                    !_taxiNodes.TryGetValue(edge.ToNodeId, out var b))
-                    continue;
-                var (x1, y1) = ToWorldMeters(a.Latitude, a.Longitude);
-                var (x2, y2) = ToWorldMeters(b.Latitude, b.Longitude);
-                var centre = new Line
-                {
-                    X1 = x1, Y1 = y1, X2 = x2, Y2 = y2,
-                    Stroke = AmdbYellow, IsHitTestVisible = false
-                };
-                _amdbCentreLines.Add(centre);
-                _amdbLayer.Children.Add(centre);
-            }
-        }
-
-        // Runway protection zones, then the runway itself.
+        // Runway pavement + markings UNDER the taxiways: where a
+        // taxiway crosses or joins the runway its pavement and
+        // yellow centreline run continuous over the dark runway,
+        // as in the photo. Protection zone between the two.
         foreach (var rwy in _amdbRunways)
         {
-            var zone = ZonePolygon(
+            var slab = ZonePolygon(
                 rwy.CenterLat, rwy.CenterLon, rwy.Heading,
-                rwy.Length + 120, rwy.Width + 90,
-                AmdbZoneFreeFill, AmdbZoneFreeStroke);
-            _amdbRunwayZones.Add((zone, rwy));
-            _amdbLayer.Children.Add(zone);
-        }
-        foreach (var rwy in _amdbRunways)
-        {
-            _amdbLayer.Children.Add(ZonePolygon(
-                rwy.CenterLat, rwy.CenterLon, rwy.Heading,
-                rwy.Length, rwy.Width, AmdbRunwayFill, Brushes.White));
+                rwy.Length, rwy.Width, AmdbRunwayFill, AmdbRunwayFill);
+            slab.StrokeThickness = 3;
+            slab.StrokeLineJoin = PenLineJoin.Round;
+            _amdbLayer.Children.Add(slab);
             var (cx, cy) = LocalMeters(rwy.CenterLat, rwy.CenterLon);
             var h = rwy.Heading * Math.PI / 180.0;
             var along = (X: Math.Sin(h), Y: Math.Cos(h));
             var cross = (X: Math.Cos(h), Y: -Math.Sin(h));
-            // Centreline dashes (world-sized: 30 m dash, 20 m gap).
             var centre = new Line
             {
                 X1 = cx - along.X * rwy.Length / 2,
@@ -619,10 +793,11 @@ public partial class ProgramH4
                 Y2 = -(cy + along.Y * rwy.Length / 2),
                 Stroke = Brushes.White, StrokeThickness = 0.9,
                 StrokeDashArray = new DoubleCollection { 33, 22 },
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
                 IsHitTestVisible = false
             };
             _amdbLayer.Children.Add(centre);
-            // Threshold bars + designator at each end.
             foreach (var (sign, name) in new[]
                      { (-1, rwy.Primary), (1, rwy.Secondary) })
             {
@@ -642,6 +817,8 @@ public partial class ProgramH4
                         Y2 = -(ty + cross.Y * off +
                                along.Y * sign * 18),
                         Stroke = Brushes.White, StrokeThickness = 1.8,
+                        StrokeStartLineCap = PenLineCap.Round,
+                        StrokeEndLineCap = PenLineCap.Round,
                         IsHitTestVisible = false
                     });
                 }
@@ -656,6 +833,38 @@ public partial class ProgramH4
                 _amdbRunwayLabels.Add(label);
                 _amdbLayer.Children.Add(label);
             }
+        }
+        foreach (var rwy in _amdbRunways)
+        {
+            var zone = ZonePolygon(
+                rwy.CenterLat, rwy.CenterLon, rwy.Heading,
+                rwy.Length + 120, rwy.Width + 90,
+                AmdbZoneFreeFill, AmdbZoneFreeStroke);
+            zone.StrokeLineJoin = PenLineJoin.Round;
+            _amdbRunwayZones.Add((zone, rwy));
+            _amdbLayer.Children.Add(zone);
+        }
+
+        // Taxiway pavement over the runway, smoothed ribbons at
+        // real width; parking connectors in apron blue-grey and
+        // a touch wider so stands melt into the apron.
+        if (_taxiEdges != null)
+        {
+            AddSmoothEdges(
+                _taxiEdges.Where(e => e.PathType != "RUNWAY"),
+                e => e.PathType == "PARKING"
+                    ? AmdbApronPavement : AmdbPavement,
+                e => e.PathType == "PARKING"
+                    ? Math.Clamp(e.Width, 14, 60)
+                    : Math.Clamp(e.Width, 7.5, 60),
+                nodeDiscs: true);
+            // One continuous yellow centreline over everything,
+            // runway crossings included.
+            AddSmoothEdges(
+                _taxiEdges.Where(e =>
+                    e.PathType is "TAXI" or "PATH"),
+                _ => AmdbYellow, _ => 0.45,
+                nodeDiscs: true, collect: _amdbCentreLines);
         }
 
         // Hold-short double lines across the taxiway.
@@ -778,6 +987,17 @@ public partial class ProgramH4
                 _amdbLayer.Children.Add(label);
             }
         }
+        // Labels back on top of the pavement ribbons.
+        foreach (var label in _amdbRunwayLabels)
+        {
+            _amdbLayer.Children.Remove(label);
+            _amdbLayer.Children.Add(label);
+        }
+        foreach (var (label, _, _) in _amdbTerminalLabels)
+        {
+            _amdbLayer.Children.Remove(label);
+            _amdbLayer.Children.Add(label);
+        }
         RefreshAmdbStrokes();
     }
 
@@ -785,7 +1005,7 @@ public partial class ProgramH4
     {
         if (!_amdbBuilt) return;
         foreach (var line in _amdbCentreLines)
-            line.StrokeThickness = 1.4 / _pixelsPerMeter;
+            line.StrokeThickness = Math.Max(0.45, 1.4 / _pixelsPerMeter);
         foreach (var (poly, _) in _amdbRunwayZones)
             poly.StrokeThickness = 1.2 / _pixelsPerMeter;
         foreach (var (poly, _) in _amdbApronVisuals)
@@ -821,6 +1041,14 @@ public partial class ProgramH4
                 3.0 / _pixelsPerMeter, 1.0 / _pixelsPerMeter);
             Canvas.SetLeft(text, x + 8.0 / _pixelsPerMeter);
             Canvas.SetTop(text, y - 6.0 / _pixelsPerMeter);
+        }
+        foreach (var (text, x, y) in _amdbTerminalLabels)
+        {
+            text.Visibility = _pixelsPerMeter < 0.03
+                ? Visibility.Collapsed : Visibility.Visible;
+            text.FontSize = 12.0 / _pixelsPerMeter;
+            Canvas.SetLeft(text, x - 30.0 / _pixelsPerMeter);
+            Canvas.SetTop(text, y - 8.0 / _pixelsPerMeter);
         }
         foreach (var label in _amdbRunwayLabels)
         {
