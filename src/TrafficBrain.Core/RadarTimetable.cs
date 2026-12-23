@@ -326,13 +326,17 @@ public partial class ProgramH4
                 .Select(a => a.Ident)
                 .Where(i => i != _airportIdent).Take(8).ToList();
             var types = new[] { "A320", "B737", "A20N", "B738" };
+            // Predicted board only: varied airline prefixes so the
+            // brand tiles show; rows stay marked PREVISTO.
+            var prefixes = new[]
+                { "QTR", "IBE", "RYR", "VLG", "DLH", "AFR", "BAW", "KLM" };
             for (var i = 0; i < gates.Count; i++)
             {
                 var stand = StandLabel(gates[i]);
                 var place = places.Count > 0
                     ? places[i % places.Count] : "CIRCUITO LOCAL";
                 var type = types[i % types.Length];
-                var callsign = $"TBR{100 + i * 7}";
+                var callsign = $"{prefixes[i % prefixes.Length]}{100 + i * 7}";
                 var row = new ShellBoardRow(SimClock(6 + i * 11),
                     "PREVISTO", type, callsign, place, stand,
                     Predicted: true);

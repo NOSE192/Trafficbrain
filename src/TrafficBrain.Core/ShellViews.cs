@@ -729,9 +729,141 @@ internal sealed record ShellBoardRow(
 internal sealed record ShellStandRow(
     string Stand, IReadOnlyList<string> Chips);
 
-// Fixed timetable (Test 143): Llegadas / Partidas like an airport
-// board, plus the stand cronograma. No ATC yet: rows come from
-// the real fleet, or are marked PREVISTO from real stands.
+// Airline brand tiles (Test 144): generated locally from the
+// callsign prefix — brand colour + code/name, no downloaded or
+// copied logos and no external dependency. Unknown prefixes get
+// a deterministic colour from their letters.
+internal static class ShellAirlineTiles
+{
+    private sealed record Brand(string Name, string Bg, string Fg,
+        string Accent);
+
+    private static readonly Dictionary<string, Brand> Known = new()
+    {
+        ["QTR"] = new("QATAR", "#5C0632", "#FFFFFF", "#C9A86A"),
+        ["IBE"] = new("IBERIA", "#D71920", "#FFFFFF", "#FFC72C"),
+        ["VLG"] = new("VUELING", "#FFCC00", "#333333", "#6E6E6E"),
+        ["RYR"] = new("RYANAIR", "#073590", "#FFFFFF", "#F1C933"),
+        ["EZY"] = new("EASYJET", "#FF6600", "#FFFFFF", "#FFFFFF"),
+        ["EJU"] = new("EASYJET", "#FF6600", "#FFFFFF", "#FFFFFF"),
+        ["WZZ"] = new("WIZZ AIR", "#C6007E", "#FFFFFF", "#06038D"),
+        ["DLH"] = new("LUFTHANSA", "#05164D", "#FFFFFF", "#FFAD00"),
+        ["AFR"] = new("AIR FRANCE", "#002157", "#FFFFFF", "#ED1C24"),
+        ["KLM"] = new("KLM", "#00A1DE", "#FFFFFF", "#003A70"),
+        ["BAW"] = new("BRITISH", "#075AAA", "#FFFFFF", "#EB2226"),
+        ["UAE"] = new("EMIRATES", "#D71920", "#FFFFFF", "#C9A86A"),
+        ["ETD"] = new("ETIHAD", "#BD8B13", "#FFFFFF", "#5C0632"),
+        ["THY"] = new("TURKISH", "#E81932", "#FFFFFF", "#FFFFFF"),
+        ["SWR"] = new("SWISS", "#DA291C", "#FFFFFF", "#FFFFFF"),
+        ["AUA"] = new("AUSTRIAN", "#D81E05", "#FFFFFF", "#FFFFFF"),
+        ["SAS"] = new("SAS", "#000099", "#FFFFFF", "#FFFFFF"),
+        ["FIN"] = new("FINNAIR", "#0B1560", "#FFFFFF", "#FFFFFF"),
+        ["TAP"] = new("TAP", "#008C4A", "#FFFFFF", "#E30613"),
+        ["AEA"] = new("AIR EUROPA", "#005EB8", "#FFFFFF", "#E4002B"),
+        ["ANE"] = new("AIR NOSTRUM", "#D71920", "#FFFFFF", "#FFC72C"),
+        ["IBB"] = new("BINTER", "#009444", "#FFFFFF", "#FFC72C"),
+        ["TRA"] = new("TRANSAVIA", "#00A651", "#FFFFFF", "#0B2C5F"),
+        ["NAX"] = new("NORWEGIAN", "#D81939", "#FFFFFF", "#00205B"),
+        ["LOT"] = new("LOT", "#11397E", "#FFFFFF", "#FFFFFF"),
+        ["EIN"] = new("AER LINGUS", "#006272", "#FFFFFF", "#C4D600"),
+        ["ICE"] = new("ICELANDAIR", "#001E46", "#FFFFFF", "#FFD200"),
+        ["AAL"] = new("AMERICAN", "#0078D2", "#FFFFFF", "#C30019"),
+        ["UAL"] = new("UNITED", "#002244", "#FFFFFF", "#00B2D6"),
+        ["DAL"] = new("DELTA", "#003366", "#FFFFFF", "#E01933"),
+        ["ACA"] = new("AIR CANADA", "#F01428", "#FFFFFF", "#FFFFFF"),
+        ["AMX"] = new("AEROMEXICO", "#0B1F4A", "#FFFFFF", "#E4002B"),
+        ["AVA"] = new("AVIANCA", "#E4002B", "#FFFFFF", "#FFFFFF"),
+        ["LAN"] = new("LATAM", "#1B0088", "#FFFFFF", "#E4002B"),
+        ["GLO"] = new("GOL", "#FF7A00", "#FFFFFF", "#FFFFFF"),
+        ["AZU"] = new("AZUL", "#0033A0", "#FFFFFF", "#00A3E0"),
+        ["CPA"] = new("CATHAY", "#005D63", "#FFFFFF", "#FFFFFF"),
+        ["SIA"] = new("SINGAPORE", "#F99F1C", "#1B2A4A", "#00266B"),
+        ["ANA"] = new("ANA", "#0A2A6B", "#FFFFFF", "#00A3E0"),
+        ["JAL"] = new("JAPAN", "#C80000", "#FFFFFF", "#FFFFFF"),
+        ["KAL"] = new("KOREAN", "#00256C", "#FFFFFF", "#E4002B"),
+        ["CSN"] = new("CHINA SOUTH.", "#0033A0", "#FFFFFF", "#E4002B"),
+        ["CCA"] = new("AIR CHINA", "#C80000", "#FFFFFF", "#FFFFFF"),
+        ["CES"] = new("CHINA EAST.", "#0033A0", "#FFFFFF", "#E4002B"),
+        ["QFA"] = new("QANTAS", "#E40000", "#FFFFFF", "#FFFFFF"),
+        ["ANZ"] = new("AIR NZ", "#111111", "#FFFFFF", "#FFFFFF"),
+        ["ETH"] = new("ETHIOPIAN", "#078930", "#FFFFFF", "#FCDD09"),
+        ["MSR"] = new("EGYPTAIR", "#003366", "#FFFFFF", "#C9A86A"),
+        ["RAM"] = new("ROYAL AIR MAROC", "#C1272D", "#FFFFFF", "#006233"),
+        ["SVA"] = new("SAUDIA", "#006C35", "#FFFFFF", "#C9A86A"),
+        ["FDX"] = new("FEDEX", "#4D148C", "#FFFFFF", "#FF6600"),
+        ["UPS"] = new("UPS", "#351C15", "#FFB500", "#FFB500"),
+        ["CLX"] = new("CARGOLUX", "#E4002B", "#FFFFFF", "#0033A0"),
+        ["TBR"] = new("TRAFFICBRAIN", "#FFC72C", "#1C1704", "#1A1F28"),
+    };
+
+    private static readonly string[] FallbackBg =
+        { "#33526B", "#5B3A6E", "#2E6E5E", "#7A4A21",
+          "#6E2E3A", "#3A5E8C", "#546E2E", "#704214" };
+
+    public static string PrefixOf(string callsign)
+    {
+        var letters = new string(callsign
+            .TakeWhile(char.IsLetter).ToArray()).ToUpperInvariant();
+        return letters.Length >= 3 ? letters[..3]
+            : letters.Length > 0 ? letters : "—";
+    }
+
+    private static SolidColorBrush Brush(string hex)
+    {
+        var brush = new SolidColorBrush(
+            (Color)ColorConverter.ConvertFromString(hex));
+        brush.Freeze();
+        return brush;
+    }
+
+    public static Border Tile(string callsign)
+    {
+        var prefix = PrefixOf(callsign);
+        var brand = Known.TryGetValue(prefix, out var known)
+            ? known
+            : new Brand(prefix,
+                FallbackBg[Math.Abs(prefix.GetHashCode())
+                    % FallbackBg.Length],
+                "#FFFFFF", "#FFFFFF");
+        var stack = new StackPanel
+        {
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Center
+        };
+        var code = ShellTheme.Label(prefix, 17, Brush(brand.Fg),
+            bold: true, font: ShellTheme.Display);
+        code.HorizontalAlignment = HorizontalAlignment.Center;
+        stack.Children.Add(code);
+        var name = ShellTheme.Label(brand.Name, 7.5,
+            Brush(brand.Fg), bold: true);
+        name.HorizontalAlignment = HorizontalAlignment.Center;
+        name.TextAlignment = TextAlignment.Center;
+        name.TextWrapping = TextWrapping.Wrap;
+        stack.Children.Add(name);
+        var grid = new Grid();
+        grid.Children.Add(stack);
+        var stripe = new Border
+        {
+            Height = 5, Background = Brush(brand.Accent),
+            VerticalAlignment = VerticalAlignment.Bottom
+        };
+        grid.Children.Add(stripe);
+        return new Border
+        {
+            Width = 58, Height = 58,
+            Background = Brush(brand.Bg),
+            CornerRadius = new CornerRadius(4),
+            ClipToBounds = true,
+            ToolTip = brand.Name,
+            Child = grid
+        };
+    }
+}
+
+// Fixed timetable (Tests 143-144): Llegadas / Partidas side by
+// side like an airport board, brand tile per flight, plus the
+// stand cronograma. No ATC yet: rows come from the real fleet,
+// or are marked PREVISTO from real stands.
 internal sealed class ShellTimetableView
 {
     private readonly StackPanel _list = new()
@@ -739,7 +871,7 @@ internal sealed class ShellTimetableView
     private readonly TextBlock _note = ShellTheme.Label("", 11.5,
         ShellTheme.Ink2);
     private readonly Dictionary<string, Button> _tabs = new();
-    private string _tab = "arrivals";
+    private string _tab = "board";
     private string _key = "";
     private (List<ShellBoardRow> Arrivals, List<ShellBoardRow> Departures,
         List<ShellStandRow> Stands, bool Predicted) _data =
@@ -756,8 +888,7 @@ internal sealed class ShellTimetableView
         };
         foreach (var (id, label) in new[]
                  {
-                     ("arrivals", "LLEGADAS"),
-                     ("departures", "PARTIDAS"),
+                     ("board", "LLEGADAS / PARTIDAS"),
                      ("stands", "CRONOGRAMA")
                  })
         {
@@ -778,6 +909,7 @@ internal sealed class ShellTimetableView
         dock.Children.Add(new ScrollViewer
         {
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
             Content = _list
         });
         Root = ShellTheme.Isolate(dock);
@@ -799,10 +931,8 @@ internal sealed class ShellTimetableView
             ? "Tablero previsto desde stands reales: aún no hay ATC ni planificador de vuelos."
             : "Vuelos reales de TrafficBrain. Con ATC, este tablero planificará la secuencia.";
         var key = _tab + "|" + string.Join(";",
-            (_tab == "arrivals" ? _data.Arrivals
-                : _tab == "departures" ? _data.Departures
-                : new List<ShellBoardRow>())
-            .Select(r => $"{r.Time}{r.Callsign}{r.Status}{r.Stand}")) +
+            _data.Arrivals.Concat(_data.Departures)
+                .Select(r => $"{r.Time}{r.Callsign}{r.Status}{r.Stand}")) +
             (_tab == "stands"
                 ? string.Join(";", _data.Stands.Select(s =>
                     s.Stand + string.Join(",", s.Chips)))
@@ -811,66 +941,117 @@ internal sealed class ShellTimetableView
         _key = key;
         _list.Children.Clear();
         if (_tab == "stands") RenderStands();
-        else RenderBoard(_tab == "arrivals"
-            ? _data.Arrivals : _data.Departures);
+        else RenderBoard();
     }
 
-    private void RenderBoard(List<ShellBoardRow> rows)
+    // Two columns at once, like Jon's capture: LLEGADAS left,
+    // PARTIDAS right, brand tile at the right edge of each row.
+    private void RenderBoard()
     {
-        if (rows.Count == 0)
+        var grid = new Grid { MinWidth = 820 };
+        grid.ColumnDefinitions.Add(new ColumnDefinition());
+        grid.ColumnDefinitions.Add(new ColumnDefinition
+            { Width = new GridLength(1) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition());
+        grid.RowDefinitions.Add(new RowDefinition
+            { Height = GridLength.Auto });
+        void Header(string text, int col)
         {
-            _list.Children.Add(ShellTheme.Label(
-                "Sin vuelos en esta lista todavía.", 12.5,
-                ShellTheme.Ink2));
-            return;
+            var label = ShellTheme.Label(text, 17, bold: true,
+                font: ShellTheme.Display);
+            label.HorizontalAlignment = HorizontalAlignment.Center;
+            label.Margin = new Thickness(0, 6, 0, 8);
+            Grid.SetColumn(label, col);
+            grid.Children.Add(label);
         }
-        foreach (var r in rows)
+        Header("LLEGADAS", 0);
+        Header("PARTIDAS", 2);
+        var divider = new Border { Background = ShellTheme.Line };
+        Grid.SetColumn(divider, 1);
+        Grid.SetRowSpan(divider, 1000);
+        grid.Children.Add(divider);
+
+        var rows = Math.Max(_data.Arrivals.Count,
+            _data.Departures.Count);
+        for (var i = 0; i < rows; i++)
         {
-            var grid = new Grid { Margin = new Thickness(12, 9, 12, 9) };
-            grid.ColumnDefinitions.Add(new ColumnDefinition
-                { Width = GridLength.Auto });
-            grid.ColumnDefinitions.Add(new ColumnDefinition());
-            grid.ColumnDefinitions.Add(new ColumnDefinition
-                { Width = GridLength.Auto });
-            for (var i = 0; i < 2; i++)
-                grid.RowDefinitions.Add(new RowDefinition
-                    { Height = GridLength.Auto });
-            void Place(FrameworkElement el, int row, int col,
-                bool right = false)
-            {
-                Grid.SetRow(el, row);
-                Grid.SetColumn(el, col);
-                if (right) el.HorizontalAlignment =
-                    HorizontalAlignment.Right;
-                grid.Children.Add(el);
-            }
-            var time = ShellTheme.Label(r.Time, 19,
-                font: ShellTheme.Display);
-            time.Margin = new Thickness(0, 0, 14, 0);
-            Place(time, 0, 0);
-            Place(ShellTheme.Label(r.Status, 12, ShellTheme.Ok,
-                bold: true), 0, 1);
-            Place(ShellTheme.Label(r.Type, 13, ShellTheme.Ink2,
-                font: ShellTheme.Display), 0, 2, right: true);
-            var place = ShellTheme.Label(
-                $"{(_tab == "arrivals" ? "ORIGEN" : "DESTINO")}: {r.Place}",
-                12, ShellTheme.Warn);
-            place.Margin = new Thickness(0, 3, 0, 0);
-            Place(place, 1, 1);
-            var callsign = ShellTheme.Label(r.Callsign, 17, bold: true,
-                font: ShellTheme.Display);
-            callsign.Margin = new Thickness(0, 2, 0, 0);
-            Place(callsign, 1, 2, right: true);
-            _list.Children.Add(new Border
-            {
-                Background = ShellTheme.Raised,
-                BorderBrush = ShellTheme.Line,
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(6),
-                Margin = new Thickness(0, 0, 0, 6),
-                Child = grid
-            });
+            grid.RowDefinitions.Add(new RowDefinition
+                { Height = GridLength.Auto });
+            if (i < _data.Arrivals.Count)
+                AddFlight(grid, _data.Arrivals[i], i + 1, 0, true);
+            if (i < _data.Departures.Count)
+                AddFlight(grid, _data.Departures[i], i + 1, 2, false);
         }
+        if (rows == 0)
+        {
+            var empty = ShellTheme.Label(
+                "Sin vuelos todavía.", 12.5, ShellTheme.Ink2);
+            empty.Margin = new Thickness(12, 12, 0, 0);
+            Grid.SetRow(empty, 1);
+            grid.Children.Add(empty);
+        }
+        _list.Children.Add(grid);
+    }
+
+    private static void AddFlight(Grid board, ShellBoardRow r,
+        int row, int col, bool arrival)
+    {
+        var grid = new Grid { Margin = new Thickness(10, 8, 10, 8) };
+        grid.ColumnDefinitions.Add(new ColumnDefinition
+            { Width = new GridLength(62) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition());
+        grid.ColumnDefinitions.Add(new ColumnDefinition
+            { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition
+            { Width = GridLength.Auto });
+        for (var i = 0; i < 2; i++)
+            grid.RowDefinitions.Add(new RowDefinition
+                { Height = GridLength.Auto });
+        void Place(FrameworkElement el, int gr, int gc,
+            bool right = false, int span = 1)
+        {
+            Grid.SetRow(el, gr);
+            Grid.SetColumn(el, gc);
+            if (span > 1) Grid.SetRowSpan(el, span);
+            if (right) el.HorizontalAlignment =
+                HorizontalAlignment.Right;
+            grid.Children.Add(el);
+        }
+        var amber = ShellTheme.Warn;
+        Place(ShellTheme.Label(r.Time, 20, amber,
+            font: ShellTheme.Display), 0, 0);
+        var status = ShellTheme.Label(r.Status, 12.5, ShellTheme.Ok,
+            bold: true);
+        status.Margin = new Thickness(4, 4, 0, 0);
+        status.TextWrapping = TextWrapping.Wrap;
+        Place(status, 0, 1);
+        Place(ShellTheme.Label(r.Type, 14, ShellTheme.Ok,
+            font: ShellTheme.Display), 0, 2, right: true);
+        var place = ShellTheme.Label(
+            $"{(arrival ? "ORIGEN" : "DESTINO")}:\n{r.Place}",
+            12.5, amber, bold: true);
+        place.Margin = new Thickness(0, 2, 0, 0);
+        Grid.SetColumnSpan(place, 2);
+        Place(place, 1, 0);
+        var callsign = ShellTheme.Label(r.Callsign, 19, bold: true,
+            font: ShellTheme.Display);
+        callsign.Margin = new Thickness(6, 2, 10, 0);
+        Place(callsign, 1, 2, right: true);
+        var tile = ShellAirlineTiles.Tile(r.Callsign);
+        tile.Margin = new Thickness(2, 0, 0, 0);
+        tile.VerticalAlignment = VerticalAlignment.Center;
+        Place(tile, 0, 3, span: 2);
+
+        var card = new Border
+        {
+            Background = ShellTheme.Raised,
+            BorderBrush = ShellTheme.Line,
+            BorderThickness = new Thickness(0, 0, 0, 1),
+            Child = grid
+        };
+        Grid.SetRow(card, row);
+        Grid.SetColumn(card, col);
+        board.Children.Add(card);
     }
 
     private void RenderStands()
@@ -878,7 +1059,8 @@ internal sealed class ShellTimetableView
         if (_data.Stands.Count == 0)
         {
             _list.Children.Add(ShellTheme.Label(
-                "Sin stands cargados todavía.", 12.5, ShellTheme.Ink2));
+                "Sin stands cargados todavía.", 12.5,
+                ShellTheme.Ink2));
             return;
         }
         foreach (var s in _data.Stands)

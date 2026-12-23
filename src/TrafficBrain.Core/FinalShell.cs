@@ -625,7 +625,7 @@ public partial class ProgramH4
             {
                 ShellPanel.Traffic => ("Tráfico", _traffic.Root, 340d),
                 ShellPanel.Airport => ("Aeropuerto", _airport.Root, 340d),
-                ShellPanel.Timetable => ("Horarios", _timetable.Root, 540d),
+                ShellPanel.Timetable => ("Horarios", _timetable.Root, 920d),
                 ShellPanel.Log => ("Registro en vivo", _logView.Root, 540d),
                 ShellPanel.Settings => ("Ajustes", _settings.Root, 340d),
                 _ => ("", null!, 0d)
