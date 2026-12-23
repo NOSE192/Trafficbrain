@@ -402,6 +402,7 @@ public class AircraftManager
     /// Sim object id once spawned (audit 137: lets the map keep
     /// our own aircraft out of the yellow external-traffic layer).
     public uint? ObjectId { get { lock (_sync) return _aircraftObjectId; } }
+    public double GroundAltitudeFt => _groundAltitudeFt;
     private AircraftState _state = AircraftState.NotSpawned;
     private DateTime _lastKinematicUpdate = DateTime.MinValue;
     private DateTime _stateEntryTime = DateTime.MinValue;
@@ -431,6 +432,28 @@ public class AircraftManager
     private List<TaxiNode>? _lineUpPath;
     private int _lineUpIndex;
     private int _currentWaypointIndex = 0;
+
+    // ---- Pushback / tow (Test 147) ----
+    /// Ground priority: lower wins a nose-to-nose; the other
+    /// aircraft is towed backwards to clear the taxiway.
+    public int GroundPriority { get; set; } = 999;
+    private bool _pushbackDone;
+    private List<TaxiNode>? _towPath;
+    private int _towIndex;
+    private double _towFinalHeading;
+    private double _towStartHeading;
+    private double _towTotalMeters;
+    private double _towDoneMeters;
+    private AircraftState _towResumeState = AircraftState.TaxiOut;
+    private int _towResumeWaypointIndex;
+    private bool _towWaitClear;
+    // Test 148: aircraft waits for the tug to couple before
+    // moving, and for it to unhitch/drive clear before taxi.
+    private bool _towWaitTugClear;
+    private DateTime _tugWaitSinceUtc = DateTime.MinValue;
+    private string _towStandName = "";
+    private DateTime? _deadlockSince;
+    private DateTime _yieldCooldownUntil = DateTime.MinValue;
     
     // Spawn parameters
     private int _spawnAttemptIndex = 0;
@@ -613,6 +636,11 @@ public class AircraftManager
         GoAround,
         LineUp,
         RejectedTakeoff,
+        // Test 147: tug work. Pushback = moving backwards under
+        // tow (gate departure, nose-to-nose yield); Towing =
+        // pulled forwards to a stand (RTO / emergency recovery).
+        Pushback,
+        Towing,
         Complete
     }
 
@@ -1087,6 +1115,7 @@ public class AircraftManager
     {
         _taxiPath = path;
         _currentWaypointIndex = 0;
+        _pushbackDone = false;
         _logger.LogInformation("Taxi path set: {Count} waypoints", path.Count);
     }
     
@@ -1135,13 +1164,348 @@ public class AircraftManager
     
     public void StartTaxiOut()
     {
-        if (_state == AircraftState.Parked && _taxiPath != null && _taxiPath.Count > 0)
+        lock (_sync)
         {
+            if (_state != AircraftState.Parked || _taxiPath == null ||
+                _taxiPath.Count == 0)
+                return;
+            // Test 147: a nose-in gate aircraft cannot turn out
+            // through the terminal. If the taxi route leaves
+            // roughly behind the nose, the tug pushes it back
+            // along the lead-out line first, swinging the nose
+            // onto the taxi direction; confirmed taxi then runs
+            // unchanged from that node. Nose-out stands (route
+            // ahead of the nose) taxi straight out as before.
+            if (!_pushbackDone && _taxiPath.Count >= 2)
+            {
+                var leadBearing = Bearing(_currentLat, _currentLon,
+                    _taxiPath[1].Latitude, _taxiPath[1].Longitude);
+                var rel = Math.Abs(WrapAngle(
+                    leadBearing - _currentHeading));
+                if (rel > 90.0)
+                {
+                    BeginPushbackLocked();
+                    return;
+                }
+                _logger.LogInformation(
+                    "🚜 Nose-out stand: no pushback needed");
+            }
+            _pushbackDone = true;
             _state = AircraftState.TaxiOut;
             _stateEntryTime = DateTime.UtcNow;
             _currentWaypointIndex = 0;
             _logger.LogInformation("▶ State: TaxiOut");
         }
+    }
+
+    // Caller holds _sync. Build the reverse tow along the first
+    // ~70 m of the taxi route (interpolating a sparse segment),
+    // ending nose-aligned with the route direction there.
+    private void BeginPushbackLocked()
+    {
+        var path = _taxiPath!;
+        var tow = new List<TaxiNode>();
+        var travelled = 0.0;
+        var prevLat = _currentLat;
+        var prevLon = _currentLon;
+        var endIndex = 1;
+        for (var i = 1; i < path.Count; i++)
+        {
+            var seg = Distance(prevLat, prevLon,
+                path[i].Latitude, path[i].Longitude);
+            if (travelled + seg >= 70.0 && seg > 0)
+            {
+                var f = (70.0 - travelled) / seg;
+                tow.Add(new TaxiNode
+                {
+                    NodeId = "PB-END",
+                    Latitude = prevLat +
+                        (path[i].Latitude - prevLat) * f,
+                    Longitude = prevLon +
+                        (path[i].Longitude - prevLon) * f,
+                    NodeType = "TAXI"
+                });
+                endIndex = i;
+                travelled = 70.0;
+                break;
+            }
+            tow.Add(path[i]);
+            travelled += seg;
+            prevLat = path[i].Latitude;
+            prevLon = path[i].Longitude;
+            endIndex = i;
+            if (travelled >= 70.0) break;
+        }
+        if (tow.Count == 0 || travelled < 15.0)
+        {
+            // Route too short to push: fall back to plain taxi.
+            _pushbackDone = true;
+            _state = AircraftState.TaxiOut;
+            _stateEntryTime = DateTime.UtcNow;
+            _currentWaypointIndex = 0;
+            return;
+        }
+        var next = path[Math.Min(endIndex + 1, path.Count - 1)];
+        _towFinalHeading = Bearing(tow[^1].Latitude,
+            tow[^1].Longitude, next.Latitude, next.Longitude);
+        _towPath = tow;
+        _towIndex = 0;
+        _towStartHeading = _currentHeading;
+        _towTotalMeters = travelled;
+        _towDoneMeters = 0;
+        _towResumeState = AircraftState.TaxiOut;
+        _towResumeWaypointIndex = endIndex;
+        _towWaitClear = false;
+        _state = AircraftState.Pushback;
+        _stateEntryTime = DateTime.UtcNow;
+        _logger.LogInformation(
+            "🚜 PUSHBACK {Callsign}: {Meters:F0} m back, nose " +
+            "{From:F0}° -> {To:F0}° onto taxi route",
+            Callsign, travelled, _towStartHeading,
+            _towFinalHeading);
+        DispatchTugLocked();
+    }
+
+    /// Tow a stopped aircraft (RTO / emergency) forwards along
+    /// a taxi route to a remote stand, clearing the runway
+    /// instead of despawning it. Path from the caller, which
+    /// owns the graph and stand allocation.
+    public bool StartTowToStand(List<TaxiNode> path,
+                                string standName)
+    {
+        lock (_sync)
+        {
+            if (_state is not (AircraftState.Complete or
+                    AircraftState.Parked or
+                    AircraftState.HoldingShort) ||
+                path.Count < 2)
+            {
+                _logger.LogWarning(
+                    "🚜 Tow ignored in state {State}", _state);
+                return false;
+            }
+            _towPath = path;
+            _towIndex = 0;
+            _towStandName = standName;
+            _towWaitClear = false;
+            _currentSpeedKts = 0;
+            _state = AircraftState.Towing;
+            _stateEntryTime = DateTime.UtcNow;
+            _logger.LogInformation(
+                "🚜 TOW {Callsign} to {Stand} ({Count} nodes)",
+                Callsign, standName, path.Count);
+            DispatchTugLocked();
+            return true;
+        }
+    }
+
+    private string TugKey => Callsign + "-" + _requestOffset;
+
+    private void DispatchTugLocked()
+    {
+        if (UseLiveTrafficBridge) return;
+        // The tug drives itself to the nose gear and couples
+        // (Test 148); if no tug title exists in this sim the
+        // pushback still moves (invisible tug, logged).
+        _tugWaitSinceUtc = DateTime.UtcNow;
+        _towWaitTugClear = false;
+        _simConnect.DispatchTug(TugKey, _currentLat, _currentLon,
+            _groundAltitudeFt, _currentHeading,
+            Profile.Type.NoseGearOffsetMeters,
+            Profile.Type.IcaoType, () =>
+            {
+                lock (_sync)
+                    return (_currentLat, _currentLon,
+                        _currentHeading,
+                        _state is AircraftState.Pushback or
+                            AircraftState.Towing);
+            }, airlineIcao: Callsign.Length >= 3
+                ? Callsign[..3] : null);
+    }
+
+    // Unhitch + withdraw (aircraft waits for TugClear where
+    // it is about to taxi). Despawn removes immediately.
+    private void ReleaseTugLocked() =>
+        _simConnect.ReleaseTug(TugKey);
+
+    private bool TugReadyLocked()
+    {
+        if (UseLiveTrafficBridge ||
+            _simConnect.TugCoupled(TugKey))
+            return true;
+        if ((DateTime.UtcNow - _tugWaitSinceUtc)
+                .TotalSeconds > 75)
+        {
+            _logger.LogWarning(
+                "🚜 {Callsign}: tug never coupled, proceeding " +
+                "without it", Callsign);
+            return true;
+        }
+        return false;
+    }
+
+    // Reverse tow movement shared by gate pushback and the
+    // nose-to-nose yield: translate backwards along the tow
+    // path at walking pace while the nose swings to the final
+    // heading in proportion to distance covered.
+    private void UpdatePushback(double dt)
+    {
+        if (_towWaitTugClear)
+        {
+            _currentSpeedKts = 0;
+            if (_simConnect.TugClear(TugKey) ||
+                (DateTime.UtcNow - _tugWaitSinceUtc)
+                    .TotalSeconds > 30)
+            {
+                _towWaitTugClear = false;
+                _pushbackDone = true;
+                _currentWaypointIndex = _towResumeWaypointIndex;
+                _state = _towResumeState;
+                _stateEntryTime = DateTime.UtcNow;
+                _logger.LogInformation(
+                    "🚜 {Callsign}: tug clear, resuming {State}",
+                    Callsign, _state);
+            }
+            return;
+        }
+        if (_towWaitClear)
+        {
+            _currentSpeedKts = 0;
+            // Yield complete once the other aircraft has passed
+            // (nothing head-on within 90 m any more).
+            var blocked = _traffic.Any(t =>
+                t.State is AircraftState.TaxiOut or
+                    AircraftState.TaxiIn &&
+                Distance(_currentLat, _currentLon, t.Lat, t.Lon)
+                    < 60.0);
+            if (!blocked)
+            {
+                _towWaitClear = false;
+                _towWaitTugClear = true;
+                _tugWaitSinceUtc = DateTime.UtcNow;
+                ReleaseTugLocked();
+                _logger.LogInformation(
+                    "🚜 {Callsign} clear of traffic, tug " +
+                    "unhitching", Callsign);
+            }
+            return;
+        }
+        if (!TugReadyLocked())
+        {
+            _currentSpeedKts = 0;
+            return;
+        }
+        if (_towPath == null || _towIndex >= _towPath.Count)
+        {
+            FinishPushbackLocked();
+            return;
+        }
+        var target = _towPath[_towIndex];
+        var dist = Distance(_currentLat, _currentLon,
+            target.Latitude, target.Longitude);
+        if (dist < 1.5)
+        {
+            _towIndex++;
+            return;
+        }
+        var remaining = Math.Max(0.0,
+            _towTotalMeters - _towDoneMeters);
+        // ~3 kt pushback, easing to a stop at the end.
+        var wantKts = Math.Min(3.0,
+            Math.Sqrt(2 * 0.25 * remaining) / 0.514444);
+        _currentSpeedKts = Approach(_currentSpeedKts, wantKts,
+            1.5 * dt);
+        var step = Math.Min(dist,
+            _currentSpeedKts * 0.514444 * dt);
+        if (step > 0)
+        {
+            _currentLat += (target.Latitude - _currentLat) *
+                step / dist;
+            _currentLon += (target.Longitude - _currentLon) *
+                step / dist;
+            _towDoneMeters += step;
+        }
+        var frac = _towTotalMeters > 0
+            ? Math.Clamp(_towDoneMeters / _towTotalMeters, 0, 1)
+            : 1.0;
+        // Ease the swing: slow at both ends, like a real tug
+        // turning the nose gear.
+        var eased = frac * frac * (3 - 2 * frac);
+        var swing = WrapAngle(_towFinalHeading - _towStartHeading);
+        _currentHeading = NormalizeHeading(
+            _towStartHeading + swing * eased);
+        _steeringInputDeg = Math.Clamp(swing * 0.5, -65, 65);
+        _yawRateDegSec = 0;
+        _currentAlt = GroundPlaneAltitudeFt;
+        _verticalSpeedFpm = 0;
+        if (_towIndex >= _towPath.Count - 1 && dist < 2.0)
+            FinishPushbackLocked();
+    }
+
+    private void FinishPushbackLocked()
+    {
+        _currentSpeedKts = 0;
+        _currentHeading = _towFinalHeading;
+        _steeringInputDeg = 0;
+        if (_deadlockYielding && !_towWaitClear)
+        {
+            // Nose-to-nose yield: stay put (tug attached) until
+            // the priority aircraft has gone past.
+            _towWaitClear = true;
+            _deadlockYielding = false;
+            _logger.LogInformation(
+                "🚜 {Callsign} yielded, waiting for traffic to pass",
+                Callsign);
+            return;
+        }
+        _towWaitTugClear = true;
+        _tugWaitSinceUtc = DateTime.UtcNow;
+        ReleaseTugLocked();
+        _logger.LogInformation(
+            "🚜 Pushback complete {Callsign}: nose {Hdg:F0}°, " +
+            "waiting for tug to unhitch and clear",
+            Callsign, _currentHeading);
+    }
+
+    private bool _deadlockYielding;
+
+    // Forward tow to a stand at walking pace, nose following
+    // the route like taxi but without engine taxi logic.
+    private void UpdateTowing(double dt)
+    {
+        if (!TugReadyLocked())
+        {
+            _currentSpeedKts = 0;
+            return;
+        }
+        if (_towPath == null || _towIndex >= _towPath.Count)
+        {
+            FinishTowLocked();
+            return;
+        }
+        var target = _towPath[_towIndex];
+        var dist = Distance(_currentLat, _currentLon,
+            target.Latitude, target.Longitude);
+        if (dist < 8.0)
+        {
+            _towIndex++;
+            return;
+        }
+        var bearing = Bearing(_currentLat, _currentLon,
+            target.Latitude, target.Longitude);
+        MoveWithDesiredHeading(bearing, 5.0, dt, onGround: true);
+    }
+
+    private void FinishTowLocked()
+    {
+        _currentSpeedKts = 0;
+        OriginStand = _towStandName;
+        _state = AircraftState.Complete;
+        _stateEntryTime = DateTime.UtcNow;
+        ReleaseTugLocked();
+        _logger.LogInformation(
+            "🚜 Tow complete {Callsign}: parked at {Stand}, " +
+            "runway/taxiway clear", Callsign, _towStandName);
     }
 
     public void SetRunwayAxis(double thresholdLat, double thresholdLon,
@@ -1339,7 +1703,8 @@ public class AircraftManager
     // Plane awareness: snapshots of the other fleet aircraft,
     // refreshed by Program every frame.
     public sealed record TrafficSnapshot(
-        double Lat, double Lon, AircraftState State, double SpeedKts);
+        double Lat, double Lon, AircraftState State, double SpeedKts,
+        double Heading = 0, int Priority = 999);
     private List<TrafficSnapshot> _traffic = new();
     public void SetTraffic(List<TrafficSnapshot> traffic)
     { lock (_sync) _traffic = traffic; }
@@ -1358,7 +1723,8 @@ public class AircraftManager
             if (t.State is AircraftState.TakingOff or
                 AircraftState.Takeoff or AircraftState.Rollout or
                 AircraftState.RunwayExit or AircraftState.Landing or
-                AircraftState.LineUp or AircraftState.RejectedTakeoff)
+                AircraftState.LineUp or AircraftState.RejectedTakeoff or
+                AircraftState.Towing or AircraftState.Pushback)
                 return true;
             if (t.State is AircraftState.FinalApproach or
                 AircraftState.Final or AircraftState.Base or
@@ -1486,6 +1852,12 @@ public class AircraftManager
                 case AircraftState.RejectedTakeoff:
                     UpdateRejectedTakeoff(dt);
                     break;
+                case AircraftState.Pushback:
+                    UpdatePushback(dt);
+                    break;
+                case AircraftState.Towing:
+                    UpdateTowing(dt);
+                    break;
                 case AircraftState.GoAround:
                     UpdateGoAround(dt);
                     break;
@@ -1547,6 +1919,7 @@ public class AircraftManager
             AircraftState.Final or AircraftState.FinalApproach or
             AircraftState.Landing or AircraftState.GoAround => 1 | 2 | 4 | 8 | 32,
             AircraftState.Rollout or AircraftState.RejectedTakeoff => 1 | 2 | 16 | 32,
+            AircraftState.Pushback or AircraftState.Towing => 1 | 2 | 32,
             AircraftState.Complete => 1,
             _ => 0
         };
@@ -2756,6 +3129,85 @@ public class AircraftManager
             : straight;
     }
 
+    // Caller holds _sync (kinematics). Reverse along the route
+    // already driven, ~90 m or to the route start, then wait.
+    private void BeginDeadlockYieldLocked()
+    {
+        var tow = new List<TaxiNode>();
+        var travelled = 0.0;
+        var prevLat = _currentLat;
+        var prevLon = _currentLon;
+        if (_taxiPath != null)
+        {
+            for (var i = _currentWaypointIndex - 1;
+                 i >= 0 && travelled < 90.0; i--)
+            {
+                travelled += Distance(prevLat, prevLon,
+                    _taxiPath[i].Latitude, _taxiPath[i].Longitude);
+                tow.Add(_taxiPath[i]);
+                prevLat = _taxiPath[i].Latitude;
+                prevLon = _taxiPath[i].Longitude;
+            }
+        }
+        if (tow.Count == 0 || travelled < 25.0)
+        {
+            // No route behind (just started): straight back.
+            var back = (_currentHeading + 180.0) *
+                Math.PI / 180.0;
+            tow = new List<TaxiNode>
+            {
+                new()
+                {
+                    NodeId = "YIELD-BACK",
+                    Latitude = _currentLat +
+                        70.0 * Math.Cos(back) / 111320.0,
+                    Longitude = _currentLon +
+                        70.0 * Math.Sin(back) /
+                        (111320.0 * Math.Cos(
+                            _currentLat * Math.PI / 180.0)),
+                    NodeType = "TAXI"
+                }
+            };
+            travelled = 70.0;
+        }
+        // Pull sideways into a bay at the end: reversing along
+        // the centreline alone leaves the yielder exactly where
+        // the priority aircraft needs to drive through.
+        var side = (_currentHeading + 90.0) * Math.PI / 180.0;
+        var lastTow = tow[^1];
+        tow.Add(new TaxiNode
+        {
+            NodeId = "YIELD-BAY",
+            Latitude = lastTow.Latitude +
+                28.0 * Math.Cos(side) / 111320.0,
+            Longitude = lastTow.Longitude +
+                28.0 * Math.Sin(side) /
+                (111320.0 * Math.Cos(
+                    lastTow.Latitude * Math.PI / 180.0)),
+            NodeType = "TAXI"
+        });
+        travelled += 28.0;
+        _towPath = tow;
+        _towIndex = 0;
+        _towStartHeading = _currentHeading;
+        _towFinalHeading = _currentHeading;
+        _towTotalMeters = travelled;
+        _towDoneMeters = 0;
+        _towResumeState = _state;
+        _towResumeWaypointIndex = _currentWaypointIndex;
+        _towWaitClear = false;
+        _deadlockYielding = true;
+        _yieldCooldownUntil = DateTime.UtcNow.AddSeconds(45);
+        _currentSpeedKts = 0;
+        _state = AircraftState.Pushback;
+        _stateEntryTime = DateTime.UtcNow;
+        _logger.LogWarning(
+            "🚜 NOSE-TO-NOSE: {Callsign} (priority {Prio}) " +
+            "towed back {Meters:F0} m to let traffic pass",
+            Callsign, GroundPriority, travelled);
+        DispatchTugLocked();
+    }
+
     private void MoveToward(double targetLat, double targetLon, double bearing, double speedKts, double dt, bool onGround)
     {
         // Smooth steering: yaw rate proportional to heading error (turns
@@ -2770,6 +3222,48 @@ public class AircraftManager
     private void MoveWithDesiredHeading(double desiredHeading, double speedKts,
                                         double dt, bool onGround)
     {
+        // Nose-to-nose deadlock (Test 147): two aircraft head-on
+        // on one taxiway both used to stop forever. The lower
+        // priority one is towed backwards ~90 m along its own
+        // route and waits; the priority one holds until clear.
+        if (onGround && _state is AircraftState.TaxiOut or
+            AircraftState.TaxiIn)
+        {
+            foreach (var t in _traffic)
+            {
+                if (t.State is not (AircraftState.TaxiOut or
+                        AircraftState.TaxiIn))
+                    continue;
+                var d = Distance(_currentLat, _currentLon,
+                    t.Lat, t.Lon);
+                if (d > 100) continue;
+                var bearingTo = Bearing(_currentLat, _currentLon,
+                    t.Lat, t.Lon);
+                var headOn =
+                    Math.Abs(WrapAngle(bearingTo -
+                        _currentHeading)) < 25.0 &&
+                    Math.Abs(WrapAngle(t.Heading -
+                        _currentHeading)) > 150.0;
+                if (!headOn) continue;
+                speedKts = 0;
+                if (GroundPriority > t.Priority &&
+                    d < 80 && t.SpeedKts < 4 &&
+                    DateTime.UtcNow > _yieldCooldownUntil)
+                {
+                    _deadlockSince ??= DateTime.UtcNow;
+                    if ((DateTime.UtcNow - _deadlockSince.Value)
+                            .TotalSeconds > 3.0)
+                    {
+                        _deadlockSince = null;
+                        BeginDeadlockYieldLocked();
+                        return;
+                    }
+                }
+                else if (GroundPriority <= t.Priority)
+                    _deadlockSince = null;
+            }
+            if (speedKts > 0) _deadlockSince = null;
+        }
         // Follow the aircraft ahead: keep ~80 m, stop if it stops.
         if (onGround && _state is AircraftState.TaxiOut or
             AircraftState.TaxiIn or AircraftState.RunwayExit)
@@ -2778,6 +3272,12 @@ public class AircraftManager
             {
                 var d = Distance(_currentLat, _currentLon, t.Lat, t.Lon);
                 if (d > 120) continue;
+                // A yielding aircraft pulled into a bay (Test
+                // 147) must not stop the priority aircraft
+                // beside it; only a real proximity does.
+                if (t.State is AircraftState.Pushback or
+                        AircraftState.Towing && d >= 35)
+                    continue;
                 var bearingTo = Bearing(_currentLat, _currentLon, t.Lat, t.Lon);
                 if (Math.Abs(WrapAngle(bearingTo - _currentHeading)) > 35)
                     continue;
@@ -2844,7 +3344,7 @@ public class AircraftManager
     private bool IsOnGroundState() =>
         (_state is AircraftState.Parked or AircraftState.TaxiOut or AircraftState.TaxiIn
             or AircraftState.RunwayExit or AircraftState.AwaitingStand
-            or AircraftState.HoldingShort or AircraftState.Rollout or AircraftState.RejectedTakeoff or AircraftState.Complete) ||
+            or AircraftState.HoldingShort or AircraftState.Rollout or AircraftState.RejectedTakeoff or AircraftState.Pushback or AircraftState.Towing or AircraftState.Complete) ||
         ((_state == AircraftState.TakingOff || _state == AircraftState.Takeoff) &&
             !_liftoffSent) ||
         (_state == AircraftState.Landing && _currentAlt <= GroundPlaneAltitudeFt + 5);
@@ -2871,6 +3371,8 @@ public class AircraftManager
                 AircraftState.TaxiOut or AircraftState.TaxiIn or
             AircraftState.RunwayExit or AircraftState.AwaitingStand => "taxi",
                 AircraftState.HoldingShort => "holding_short",
+                AircraftState.Pushback => "pushback",
+                AircraftState.Towing => "towing",
                 AircraftState.Takeoff or AircraftState.TakingOff => "takeoff",
                 AircraftState.Climb => "climb",
                 AircraftState.Cruise or AircraftState.Airborne => "cruise",
@@ -3122,6 +3624,7 @@ public class AircraftManager
     
     public void Despawn()
     {
+        _simConnect.RemoveTug(TugKey);
         UnsubscribeObjectInfo();
         if (_aircraftObjectId.HasValue)
         {
@@ -3174,6 +3677,11 @@ public class AircraftManager
             _verticalSpeedFpm = 0;
             _yawRateDegSec = 0;
             _spawnAttemptIndex = 0;
+            _towPath = null;
+            _towWaitClear = false;
+            _towWaitTugClear = false;
+            _deadlockYielding = false;
+            _pushbackDone = false;
         }
 
         if (UseLiveTrafficBridge)

@@ -497,6 +497,893 @@ public class SimConnectClient : IDisposable
         });
     }
 
+
+    // ---- Generic ground vehicles (Test 149 turnaround) ----
+    // Same takeover pattern as trucks/tug: AIReleaseControl +
+    // freeze, position written per frame by GroundHandlingManager.
+    // VELOCITY BODY Z is written ONLY for these ground vehicles
+    // (wheel-spin animation); aircraft velocity writes stay off
+    // (Test 7 magnet). Animation simvars are the documented
+    // ground-service vars; a model without the animation simply
+    // ignores them. Candidate titles retry on CREATE_OBJECT_FAILED.
+    private sealed class GroundVehicleState
+    {
+        public uint ObjectId;
+        public string[] Titles = Array.Empty<string>();
+        public int TitleIndex;
+        public double Lat, Lon, AltFt, HeadingDeg;
+        public DateTime AskedAtUtc;
+        public volatile bool Failed;
+    }
+    private readonly ConcurrentDictionary<string, GroundVehicleState>
+        _groundVehicles = new();
+    private readonly Dictionary<uint, string> _gvRequestKeys = new();
+    private uint _nextGvRequest = 2100;
+    private bool _gvDefsRegistered;
+    private enum GvEvent
+    {
+        ToggleJetway = 2180, ToggleExit = 2181
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct GroundVehicleData
+    {
+        public double Latitude;
+        public double Longitude;
+        public double Pitch;
+        public double Heading;
+        public double VelocityBodyZ;      // feet/second
+        public double CateringOpen;       // percent
+        public double BaggageRampY;       // feet
+        public double BoardingRampEnd;    // percent
+        public double FuelHoseDeployed;   // bool as double
+    }
+
+    public bool GroundVehicleFailed(string key) =>
+        _groundVehicles.TryGetValue(key, out var v) && v.Failed;
+    public bool GroundVehicleReady(string key) =>
+        _groundVehicles.TryGetValue(key, out var v) &&
+        v.ObjectId != 0;
+
+    public void SpawnGroundVehicle(string key, string[] titles,
+        double lat, double lon, double altFt, double heading)
+    {
+        Enqueue(sc =>
+        {
+            if (_groundVehicles.TryGetValue(key, out var old) &&
+                old.ObjectId != 0)
+                sc.AIRemoveObject(old.ObjectId, (DataRequest)2195);
+            RegisterGroundVehicleDefinitions(sc);
+            var v = new GroundVehicleState
+            {
+                Titles = titles, Lat = lat, Lon = lon,
+                AltFt = altFt, HeadingDeg = heading,
+                AskedAtUtc = DateTime.UtcNow
+            };
+            _groundVehicles[key] = v;
+            CreateGroundVehicleLocked(sc, key, v);
+        });
+    }
+
+    private void RegisterGroundVehicleDefinitions(SimConnect sc)
+    {
+        if (_gvDefsRegistered) return;
+        _gvDefsRegistered = true;
+        void Add(string name, string unit) =>
+            sc.AddToDataDefinition((DataDefinition)2190, name, unit,
+                SIMCONNECT_DATATYPE.FLOAT64, 0.0f,
+                SimConnect.SIMCONNECT_UNUSED);
+        Add("PLANE LATITUDE", "degrees");
+        Add("PLANE LONGITUDE", "degrees");
+        Add("PLANE PITCH DEGREES", "degrees");
+        Add("PLANE HEADING DEGREES TRUE", "degrees");
+        Add("VELOCITY BODY Z", "feet per second");
+        Add("CATERINGTRUCK OPEN", "percent");
+        Add("BAGGAGELOADER END RAMP Y", "feet");
+        Add("BOARDINGRAMP END POSITION", "percent");
+        Add("FUELTRUCK HOSE DEPLOYED", "bool");
+        sc.RegisterDataDefineStruct<GroundVehicleData>(
+            (DataDefinition)2190);
+        sc.MapClientEventToSimEvent(GvEvent.ToggleJetway,
+            "TOGGLE_JETWAY");
+        sc.MapClientEventToSimEvent(GvEvent.ToggleExit,
+            "TOGGLE_AIRCRAFT_EXIT");
+        sc.MapClientEventToSimEvent(TruckEvent.FreezeLatLon,
+            "FREEZE_LATITUDE_LONGITUDE_SET");
+        sc.MapClientEventToSimEvent(TruckEvent.FreezeAlt,
+            "FREEZE_ALTITUDE_SET");
+        sc.MapClientEventToSimEvent(TruckEvent.FreezeAtt,
+            "FREEZE_ATTITUDE_SET");
+    }
+
+    private void CreateGroundVehicleLocked(SimConnect sc,
+        string key, GroundVehicleState v)
+    {
+        if (v.TitleIndex >= v.Titles.Length)
+        {
+            v.Failed = true;
+            _logger.LogWarning(
+                "🧰 No ground vehicle title for {Key} " +
+                "(GSX/native absent); service continues invisible",
+                key);
+            return;
+        }
+        var request = _nextGvRequest++;
+        if (_nextGvRequest > 2179) _nextGvRequest = 2100;
+        _gvRequestKeys[request] = key;
+        v.AskedAtUtc = DateTime.UtcNow;
+        sc.AICreateSimulatedObject(v.Titles[v.TitleIndex],
+            new SIMCONNECT_DATA_INITPOSITION
+            {
+                Latitude = v.Lat, Longitude = v.Lon,
+                Altitude = v.AltFt, Pitch = 0, Bank = 0,
+                Heading = v.HeadingDeg, OnGround = 1, Airspeed = 0
+            }, (DataDefinition)request);
+        _logger.LogInformation("🧰 Vehicle {Title} requested {Key}",
+            v.Titles[v.TitleIndex], key);
+    }
+
+    /// Per-frame write from the pump thread (VisualFrame).
+    public void UpdateGroundVehicle(string key, double lat,
+        double lon, double heading, double speedMps,
+        double cateringOpen01, double baggageRamp01,
+        double boardingRamp01, double fuelHose01)
+    {
+        if (_simConnect == null ||
+            !_groundVehicles.TryGetValue(key, out var v) ||
+            v.ObjectId == 0)
+            return;
+        v.Lat = lat; v.Lon = lon; v.HeadingDeg = heading;
+        _simConnect.SetDataOnSimObject((DataDefinition)2190,
+            v.ObjectId, SIMCONNECT_DATA_SET_FLAG.DEFAULT,
+            new GroundVehicleData
+            {
+                Latitude = lat, Longitude = lon, Pitch = 0,
+                Heading = heading,
+                VelocityBodyZ = speedMps * 3.28084,
+                CateringOpen = cateringOpen01 * 100,
+                BaggageRampY = baggageRamp01 * 12,
+                BoardingRampEnd = boardingRamp01 * 100,
+                FuelHoseDeployed = fuelHose01
+            });
+    }
+
+    public void RemoveGroundVehicle(string key)
+    {
+        Enqueue(sc =>
+        {
+            if (!_groundVehicles.TryRemove(key, out var v)) return;
+            if (v.ObjectId != 0)
+                sc.AIRemoveObject(v.ObjectId, (DataRequest)2195);
+        });
+    }
+
+    /// Jetway / aircraft exit toggles on an AI aircraft object.
+    public void ToggleJetway(uint aircraftObjectId) =>
+        Enqueue(sc =>
+        {
+            RegisterGroundVehicleDefinitions(sc);
+            sc.TransmitClientEvent(aircraftObjectId,
+                GvEvent.ToggleJetway, 1, TruckGroup.Highest,
+                SIMCONNECT_EVENT_FLAG.GROUPID_IS_PRIORITY);
+        });
+
+    public void ToggleAircraftExit(uint aircraftObjectId,
+        uint exitIndex = 0) =>
+        Enqueue(sc =>
+        {
+            RegisterGroundVehicleDefinitions(sc);
+            sc.TransmitClientEvent(aircraftObjectId,
+                GvEvent.ToggleExit, exitIndex, TruckGroup.Highest,
+                SIMCONNECT_EVENT_FLAG.GROUPID_IS_PRIORITY);
+        });
+
+    // ---- Pushback tug (147/148; Test 149 GSX/native catalog) ----
+    // Titles come from GroundVehicleCatalog: GSX vehicles scanned
+    // from Community (airline match first), native MSFS titles as
+    // fallback. No external GLB/package needed. If none exists the
+    // pushback still moves with an invisible tug (logged).
+    //
+    // The tug is a vehicle with its own physics, not a marker
+    // glued to the nose: it spawns at a staging point beside the
+    // nose gear, drives in with Ackermann steering (wheelbase
+    // 6.83 m measured on the model, steer clamp/rate, accel and
+    // braking limits), aligns ahead of the gear and reverses the
+    // cradle onto it at walking pace. Only then does the aircraft
+    // move (AircraftManager waits for TugCoupled). Coupled, the
+    // receiver point is rigidly at the nose gear: position from
+    // the gear, heading tracking the aircraft with a rate limit,
+    // speed/steer derived from the gear's motion. Release is an
+    // unhitch (drive forward until the gear leaves the cradle),
+    // a turn away and a drive-off before despawn; the aircraft
+    // waits for TugClear before taxiing.
+    //
+    // Geometry of Jon's model (measured from the GLB): 9.21 m
+    // long, receiver/cradle centre ~0.84 m ahead of the origin
+    // towards -Z, forks opening at +0.55 m behind the origin,
+    // cab/front at -8.04 m, rear at +1.17 m, front axle -6.83 m,
+    // rear axle at the origin. So the origin sits in the cradle
+    // where the nose gear goes, the body extends ahead of the
+    // gear under the nose, and tug heading = aircraft heading
+    // when coupled (Test 147 had it backwards at +180).
+    private string[] TugTitlesFor(string? airline) =>
+        GroundVehicleCatalog.Shared.Candidates(
+            GroundVehicleRole.PushbackTug, airline);
+
+    private enum TugPhase
+    {
+        Approach,   // arc drive to the align point ahead
+        Coupling,   // reversing the cradle onto the gear
+        Coupled,    // rigid at the nose gear
+        Unhitching, // driving forward out of the cradle
+        Withdrawing,// turning away and driving off
+        Done
+    }
+
+    private sealed class TugState
+    {
+        public uint ObjectId;
+        public int TitleIndex;
+        public string[] Titles = Array.Empty<string>();
+        public DateTime AskedAtUtc;
+        public volatile bool Failed;
+        public double AltFt;
+        public double NoseGearOffsetM = 13.5;
+        public string AircraftType = "";
+        public Func<(double Lat, double Lon, double Heading,
+            bool Active)> Follow = () => (0, 0, 0, false);
+        // Vehicle state (receiver/cradle point is the origin).
+        public TugPhase Phase = TugPhase.Approach;
+        public double Lat, Lon, HeadingDeg;
+        public double SpeedMps;      // signed: + forward
+        public double SteerDeg;
+        public DateTime PhaseSinceUtc = DateTime.UtcNow;
+        public volatile bool Coupled;
+        public volatile bool Clear;
+        public bool LightsOn;
+        public double LastGearLat, LastGearLon;
+        public bool HasLastGear;
+        public double WithdrawLat, WithdrawLon;
+        public bool HasWithdrawTarget;
+        public int ApproachSeg;
+    }
+
+    private readonly ConcurrentDictionary<string, TugState> _tugs =
+        new();
+    private readonly Dictionary<uint, string> _tugRequestKeys =
+        new();
+    private uint _nextTugRequest = 1950;
+    private bool _tugDefsRegistered;
+    private double _lastTugSimTime = -1;
+
+    private enum TugEvent
+    {
+        LandingOn = 1970, LandingOff = 1971,
+        StrobesOn = 1972, StrobesOff = 1973
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct TugLightsData
+    {
+        public double Headlight; // LIGHT HEADLIGHT INTENSITY
+        public double Backlight; // LIGHT BACKLIGHT INTENSITY
+        public double Gyrolight; // LIGHT GYROLIGHT INTENSITY
+    }
+
+    /// True once the cradle is on the nose gear (or the tug is
+    /// invisible/failed, so the aircraft is never wedged).
+    public bool TugCoupled(string key) =>
+        !_tugs.TryGetValue(key, out var tug) || tug.Coupled ||
+        tug.Failed;
+
+    /// True once the tug has unhitched and driven clear (or is
+    /// gone/invisible), so the aircraft may taxi.
+    public bool TugClear(string key) =>
+        !_tugs.TryGetValue(key, out var tug) || tug.Clear ||
+        tug.Failed;
+
+    // Point offset from a lat/lon: forward/right metres in the
+    // frame of headingDeg. Returns lat/lon.
+    private static (double Lat, double Lon) OffsetPoint(
+        double lat, double lon, double headingDeg,
+        double forwardM, double rightM)
+    {
+        var h = headingDeg * Math.PI / 180.0;
+        var north = forwardM * Math.Cos(h) - rightM * Math.Sin(h);
+        var east = forwardM * Math.Sin(h) + rightM * Math.Cos(h);
+        return (lat + north / 111320.0,
+            lon + east / (111320.0 *
+                Math.Cos(lat * Math.PI / 180.0)));
+    }
+
+    private static double TugDistanceM(
+        double lat1, double lon1, double lat2, double lon2)
+    {
+        var north = (lat2 - lat1) * 111320.0;
+        var east = (lon2 - lon1) * 111320.0 *
+            Math.Cos(lat1 * Math.PI / 180.0);
+        return Math.Sqrt(north * north + east * east);
+    }
+
+    private static double TugBearingDeg(
+        double lat1, double lon1, double lat2, double lon2)
+    {
+        var north = (lat2 - lat1) * 111320.0;
+        var east = (lon2 - lon1) * 111320.0 *
+            Math.Cos(lat1 * Math.PI / 180.0);
+        return (Math.Atan2(east, north) * 180.0 / Math.PI + 360)
+            % 360;
+    }
+
+    private static double WrapDeg(double deg) =>
+        ((deg + 540) % 360) - 180;
+
+    /// Dispatch a tug to an aircraft: it spawns at a staging
+    /// point beside/ahead of the nose gear and drives itself in.
+    /// follow() returns the aircraft reference position/heading
+    /// and whether tow is still wanted; noseGearOffsetM is the
+    /// gear's distance ahead of that reference point, per type.
+    public void DispatchTug(string key, double lat, double lon,
+        double altFt, double heading, double noseGearOffsetM,
+        string aircraftType,
+        Func<(double Lat, double Lon, double Heading,
+            bool Active)> follow, string? airlineIcao = null)
+    {
+        Enqueue(sc =>
+        {
+            if (_tugs.TryGetValue(key, out var old) &&
+                old.ObjectId != 0)
+                sc.AIRemoveObject(old.ObjectId, (DataRequest)1965);
+            RegisterTugDefinitions(sc);
+            // Nose gear point, then staging ahead-right of it.
+            // The approach is an arc (see ApproachPath) ending
+            // 16 m ahead of the gear aligned with the aircraft,
+            // then a straight reverse onto the cradle. Beside
+            // the nose, not in front of it: at a nose-in gate
+            // the terminal is ahead.
+            var gear = OffsetPoint(lat, lon, heading,
+                noseGearOffsetM, 0);
+            var staging = OffsetPoint(gear.Lat, gear.Lon, heading,
+                30.0, 24.0);
+            var preCouple = OffsetPoint(gear.Lat, gear.Lon,
+                heading, 22.0, 22.0);
+            var tug = new TugState
+            {
+                AltFt = altFt, Follow = follow,
+                NoseGearOffsetM = noseGearOffsetM,
+                AircraftType = aircraftType,
+                Lat = staging.Lat, Lon = staging.Lon,
+                HeadingDeg = TugBearingDeg(staging.Lat,
+                    staging.Lon, preCouple.Lat, preCouple.Lon),
+                AskedAtUtc = DateTime.UtcNow,
+                Titles = TugTitlesFor(airlineIcao)
+            };
+            _tugs[key] = tug;
+            _logger.LogInformation(
+                "🚜 Tug dispatched for {Key} ({Type}): nose gear " +
+                "{Offset:F1} m ahead of datum, staging beside " +
+                "the gear, driving in", key, aircraftType,
+                noseGearOffsetM);
+            CreateTugLocked(sc, key, tug);
+        });
+    }
+
+    private void RegisterTugDefinitions(SimConnect sc)
+    {
+        if (_tugDefsRegistered) return;
+        _tugDefsRegistered = true;
+        foreach (var name in new[]
+                 {
+                     "PLANE LATITUDE", "PLANE LONGITUDE",
+                     "PLANE PITCH DEGREES",
+                     "PLANE HEADING DEGREES TRUE"
+                 })
+            sc.AddToDataDefinition((DataDefinition)1960, name,
+                "degrees", SIMCONNECT_DATATYPE.FLOAT64, 0.0f,
+                SimConnect.SIMCONNECT_UNUSED);
+        sc.RegisterDataDefineStruct<TruckPositionData>(
+            (DataDefinition)1960);
+        // Lights: intensity simvars + landing/strobe events,
+        // written only on transitions (DATA_ERROR lesson).
+        foreach (var name in new[]
+                 {
+                     "LIGHT HEADLIGHT INTENSITY",
+                     "LIGHT BACKLIGHT INTENSITY",
+                     "LIGHT GYROLIGHT INTENSITY"
+                 })
+            sc.AddToDataDefinition((DataDefinition)1961, name,
+                "percent over 100", SIMCONNECT_DATATYPE.FLOAT64,
+                0.0f, SimConnect.SIMCONNECT_UNUSED);
+        sc.RegisterDataDefineStruct<TugLightsData>(
+            (DataDefinition)1961);
+        sc.MapClientEventToSimEvent(TruckEvent.FreezeLatLon,
+            "FREEZE_LATITUDE_LONGITUDE_SET");
+        sc.MapClientEventToSimEvent(TruckEvent.FreezeAlt,
+            "FREEZE_ALTITUDE_SET");
+        sc.MapClientEventToSimEvent(TruckEvent.FreezeAtt,
+            "FREEZE_ATTITUDE_SET");
+        sc.MapClientEventToSimEvent(TugEvent.LandingOn,
+            "LANDING_LIGHTS_ON");
+        sc.MapClientEventToSimEvent(TugEvent.LandingOff,
+            "LANDING_LIGHTS_OFF");
+        sc.MapClientEventToSimEvent(TugEvent.StrobesOn,
+            "STROBES_ON");
+        sc.MapClientEventToSimEvent(TugEvent.StrobesOff,
+            "STROBES_OFF");
+    }
+
+    private void CreateTugLocked(SimConnect sc, string key,
+        TugState tug)
+    {
+        var request = _nextTugRequest++;
+        if (_nextTugRequest > 1959) _nextTugRequest = 1950;
+        _tugRequestKeys[request] = key;
+        tug.AskedAtUtc = DateTime.UtcNow;
+        var pos = new SIMCONNECT_DATA_INITPOSITION
+        {
+            Latitude = tug.Lat, Longitude = tug.Lon,
+            Altitude = tug.AltFt,
+            Pitch = 0, Bank = 0, Heading = tug.HeadingDeg,
+            OnGround = 1, Airspeed = 0
+        };
+        sc.AICreateSimulatedObject(
+            tug.Titles[tug.TitleIndex], pos, (DataDefinition)request);
+        _logger.LogInformation(
+            "🚜 Tug {Title} requested for {Key}",
+            tug.Titles[tug.TitleIndex], key);
+    }
+
+    private void SetTugLights(TugState tug, bool on)
+    {
+        if (_simConnect == null || tug.ObjectId == 0 ||
+            tug.LightsOn == on)
+            return;
+        tug.LightsOn = on;
+        var v = on ? 1.0 : 0.0;
+        _simConnect.SetDataOnSimObject((DataDefinition)1961,
+            tug.ObjectId, SIMCONNECT_DATA_SET_FLAG.DEFAULT,
+            new TugLightsData
+            {
+                Headlight = v, Backlight = v,
+                Gyrolight = v
+            });
+        foreach (var ev in on
+                     ? new[] { TugEvent.LandingOn, TugEvent.StrobesOn }
+                     : new[] { TugEvent.LandingOff, TugEvent.StrobesOff })
+            _simConnect.TransmitClientEvent(tug.ObjectId, ev, 1,
+                TruckGroup.Highest,
+                SIMCONNECT_EVENT_FLAG.GROUPID_IS_PRIORITY);
+        _logger.LogInformation(
+            "🚜 Tug lights {State} (beacon/head/tail)",
+            on ? "ON" : "OFF");
+    }
+
+    /// Release = unhitch and withdraw, not despawn in place.
+    /// The aircraft waits for TugClear. If the tug never coupled
+    /// (approach aborted) it just drives off from where it is.
+    public void ReleaseTug(string key)
+    {
+        Enqueue(sc =>
+        {
+            if (!_tugs.TryGetValue(key, out var tug)) return;
+            if (tug.Failed || tug.ObjectId == 0)
+            {
+                tug.Clear = true;
+                _tugs.TryRemove(key, out _);
+                return;
+            }
+            if (tug.Phase is TugPhase.Unhitching or
+                TugPhase.Withdrawing or TugPhase.Done)
+                return;
+            tug.Phase = tug.Coupled
+                ? TugPhase.Unhitching : TugPhase.Withdrawing;
+            tug.PhaseSinceUtc = DateTime.UtcNow;
+            tug.Coupled = false;
+            _logger.LogInformation(
+                "🚜 Tug unhitching from {Key}", key);
+        });
+    }
+
+    /// Immediate removal (despawn/reset): no withdrawal drive.
+    public void RemoveTug(string key)
+    {
+        Enqueue(sc =>
+        {
+            if (!_tugs.TryRemove(key, out var tug)) return;
+            if (tug.ObjectId != 0)
+                sc.AIRemoveObject(tug.ObjectId, (DataRequest)1965);
+            _logger.LogInformation("🚜 Tug removed {Key}", key);
+        });
+    }
+
+    // Approach arc in aircraft frame (forward/right metres
+    // from the nose gear), as lat/lon points.
+    private static List<(double Lat, double Lon)> ApproachPath(
+        (double Lat, double Lon) gear, double heading)
+    {
+        var offsets = new List<(double Fwd, double Right)>
+            { (30, 24), (22, 22) };
+        for (var a = 0; a >= -180; a -= 10)
+        {
+            var rad = a * Math.PI / 180.0;
+            offsets.Add((16 + 11 * Math.Sin(rad),
+                11 + 11 * Math.Cos(rad)));
+        }
+        return offsets.Select(o => OffsetPoint(gear.Lat,
+            gear.Lon, heading, o.Fwd, o.Right)).ToList();
+    }
+
+    // Tug position in the aircraft frame at the gear:
+    // forward/right metres.
+    private static (double Fwd, double Right) LocalFrame(
+        (double Lat, double Lon) gear, double heading,
+        double lat, double lon)
+    {
+        var north = (lat - gear.Lat) * 111320.0;
+        var east = (lon - gear.Lon) * 111320.0 *
+            Math.Cos(gear.Lat * Math.PI / 180.0);
+        var h = heading * Math.PI / 180.0;
+        return (east * Math.Sin(h) + north * Math.Cos(h),
+            east * Math.Cos(h) - north * Math.Sin(h));
+    }
+
+    // Pure-pursuit carrot 6 m ahead along the path from the
+    // nearest projection (segment index only moves forward),
+    // plus path metres remaining.
+    private static ((double Lat, double Lon) Carrot,
+        double Remaining) PathCarrot(TugState tug,
+        List<(double Lat, double Lon)> path)
+    {
+        var cum = new double[path.Count];
+        for (var i = 1; i < path.Count; i++)
+            cum[i] = cum[i - 1] + TugDistanceM(path[i - 1].Lat,
+                path[i - 1].Lon, path[i].Lat, path[i].Lon);
+        var bestDist = double.MaxValue;
+        var bestSeg = tug.ApproachSeg;
+        var bestAlong = 0.0;
+        for (var i = tug.ApproachSeg;
+             i < Math.Min(path.Count - 1, tug.ApproachSeg + 8);
+             i++)
+        {
+            // Project in local metres around the segment start.
+            var a = path[i];
+            var b = path[i + 1];
+            var vx = (b.Lon - a.Lon) * 111320.0 *
+                Math.Cos(a.Lat * Math.PI / 180.0);
+            var vy = (b.Lat - a.Lat) * 111320.0;
+            var px = (tug.Lon - a.Lon) * 111320.0 *
+                Math.Cos(a.Lat * Math.PI / 180.0);
+            var py = (tug.Lat - a.Lat) * 111320.0;
+            var len2 = vx * vx + vy * vy;
+            var t = len2 > 0
+                ? Math.Clamp((px * vx + py * vy) / len2, 0, 1)
+                : 0;
+            var dx = px - vx * t;
+            var dy = py - vy * t;
+            var d = Math.Sqrt(dx * dx + dy * dy);
+            if (d < bestDist)
+            {
+                bestDist = d;
+                bestSeg = i;
+                bestAlong = cum[i] + Math.Sqrt(len2) * t;
+            }
+        }
+        tug.ApproachSeg = bestSeg;
+        var carrotAlong = Math.Min(cum[^1], bestAlong + 6);
+        var ci = bestSeg;
+        while (ci < path.Count - 2 && cum[ci + 1] < carrotAlong)
+            ci++;
+        var segLen = cum[ci + 1] - cum[ci];
+        var f = segLen > 0 ? (carrotAlong - cum[ci]) / segLen : 0;
+        var carrot = (path[ci].Lat +
+                (path[ci + 1].Lat - path[ci].Lat) * f,
+            path[ci].Lon +
+                (path[ci + 1].Lon - path[ci].Lon) * f);
+        return (carrot, cum[^1] - bestAlong);
+    }
+
+    // Ackermann bicycle model: steer towards a target point,
+    // speed limited by braking distance to it. Wheelbase is
+    // the model's front-to-rear axle distance (6.83 m).
+    private void DriveTugTowards(TugState tug,
+        double targetLat, double targetLon, double maxSpeedMps,
+        double dt, bool reverse = false, bool stopAtTarget = true)
+    {
+        const double wheelbaseM = 6.83;
+        var dist = TugDistanceM(tug.Lat, tug.Lon,
+            targetLat, targetLon);
+        var bearing = TugBearingDeg(tug.Lat, tug.Lon,
+            targetLat, targetLon);
+        // In reverse the nose points away from travel: steer
+        // the rear towards the target.
+        var desiredHeading = reverse
+            ? (bearing + 180) % 360 : bearing;
+        var headingErr = WrapDeg(desiredHeading - tug.HeadingDeg);
+        // Reverse Ackermann: front wheels steer opposite to
+        // the desired nose rotation while backing up.
+        var wantSteer = Math.Clamp(
+            (reverse ? -headingErr : headingErr) * 1.2, -32, 32);
+        tug.SteerDeg += Math.Clamp(wantSteer - tug.SteerDeg,
+            -45 * dt, 45 * dt);
+        // Brake so it can stop at the target (a = 1.1 m/s^2),
+        // and slow right down when badly misaligned.
+        var wantSpeed = stopAtTarget
+            ? Math.Min(maxSpeedMps,
+                Math.Sqrt(2 * 1.1 * Math.Max(0, dist - 0.3)))
+            : maxSpeedMps;
+        if (Math.Abs(headingErr) > 60)
+            wantSpeed = Math.Min(wantSpeed, 0.8);
+        var wantSigned = reverse ? -wantSpeed : wantSpeed;
+        tug.SpeedMps += Math.Clamp(wantSigned - tug.SpeedMps,
+            -1.1 * dt, 0.8 * dt);
+        var yawRateDeg = tug.SpeedMps / wheelbaseM *
+            Math.Tan(tug.SteerDeg * Math.PI / 180.0) *
+            180.0 / Math.PI;
+        tug.HeadingDeg = (tug.HeadingDeg + yawRateDeg * dt + 360)
+            % 360;
+        var h = tug.HeadingDeg * Math.PI / 180.0;
+        tug.Lat += tug.SpeedMps * dt * Math.Cos(h) / 111320.0;
+        tug.Lon += tug.SpeedMps * dt * Math.Sin(h) /
+            (111320.0 * Math.Cos(tug.Lat * Math.PI / 180.0));
+    }
+
+    private void SetTugPhase(TugState tug, TugPhase phase,
+        string key, string why)
+    {
+        tug.Phase = phase;
+        tug.PhaseSinceUtc = DateTime.UtcNow;
+        _logger.LogInformation("🚜 Tug {Key}: {Phase} ({Why})",
+            key, phase, why);
+    }
+
+    /// Tug movement engine. Pump thread, visual frame.
+    public void UpdateTugs(double simTime)
+    {
+        if (_tugs.Count == 0 || _simConnect == null) return;
+        var dt = _lastTugSimTime < 0
+            ? 0.016
+            : Math.Clamp(simTime - _lastTugSimTime, 0, 0.1);
+        _lastTugSimTime = simTime;
+        foreach (var (key, tug) in _tugs.ToList())
+        {
+            var (lat, lon, heading, active) = tug.Follow();
+            // A title the sim never answers for: try the next
+            // candidate, then invisible (coupled virtually).
+            if (tug.ObjectId == 0 && !tug.Failed &&
+                (DateTime.UtcNow - tug.AskedAtUtc)
+                    .TotalSeconds > 8)
+            {
+                if (tug.TitleIndex + 1 < tug.Titles.Length)
+                {
+                    tug.TitleIndex++;
+                    CreateTugLocked(_simConnect, key, tug);
+                }
+                else
+                {
+                    tug.Failed = true;
+                    tug.Coupled = true;
+                    tug.Clear = true;
+                    _logger.LogWarning(
+                        "🚜 No tug title in this sim " +
+                        "(no GSX/native title); pushback continues " +
+                        "with invisible tug for {Key}", key);
+                }
+                continue;
+            }
+            if (tug.Failed) continue;
+            if (!active && tug.Phase is TugPhase.Approach or
+                    TugPhase.Coupling)
+            {
+                // Aircraft no longer wants tow before coupling:
+                // drive off instead of vanishing.
+                SetTugPhase(tug, TugPhase.Withdrawing, key,
+                    "tow cancelled before coupling");
+            }
+            var gear = OffsetPoint(lat, lon, heading,
+                tug.NoseGearOffsetM, 0);
+            switch (tug.Phase)
+            {
+                case TugPhase.Approach:
+                {
+                    // Pure-pursuit along an arc that ends 16 m
+                    // ahead of the gear heading along the
+                    // aircraft axis: staging ahead-right, south
+                    // along the right side, then a clockwise
+                    // arc (centre 16 ahead / 11 right, r 11)
+                    // through beside the gear to the align
+                    // point. Simulated offline: couples in
+                    // ~37 s at any aircraft heading; point
+                    // pursuit orbited the waypoint instead.
+                    var path = ApproachPath(gear, heading);
+                    var (carrot, remaining) = PathCarrot(tug, path);
+                    DriveTugTowards(tug, carrot.Lat, carrot.Lon,
+                        3.5, dt, stopAtTarget: false);
+                    if (remaining < 4)
+                        tug.SpeedMps = Math.Min(tug.SpeedMps, 1.2);
+                    var align = path[^1];
+                    if (TugDistanceM(tug.Lat, tug.Lon,
+                            align.Lat, align.Lon) < 1.5 &&
+                        Math.Abs(WrapDeg(heading -
+                            tug.HeadingDeg)) < 30)
+                        SetTugPhase(tug, TugPhase.Coupling, key,
+                            "aligned ahead of gear, reversing " +
+                            "cradle on");
+                    else if ((DateTime.UtcNow - tug.PhaseSinceUtc)
+                                 .TotalSeconds > 60)
+                        SetTugPhase(tug, TugPhase.Coupling, key,
+                            "approach timeout, coupling anyway");
+                    break;
+                }
+                case TugPhase.Coupling:
+                {
+                    // Reverse along the aircraft axis with a
+                    // lateral controller: desired heading tilts
+                    // by the sideways offset from the axis.
+                    // Point pursuit in reverse is trailer-
+                    // unstable and missed the gear sideways.
+                    var (fwd, right) = LocalFrame(gear, heading,
+                        tug.Lat, tug.Lon);
+                    var desired = (heading +
+                        Math.Clamp(right * 3, -15, 15) + 360) % 360;
+                    var err = WrapDeg(desired - tug.HeadingDeg);
+                    var wantSteer = Math.Clamp(-err * 1.2, -32, 32);
+                    tug.SteerDeg += Math.Clamp(
+                        wantSteer - tug.SteerDeg, -45 * dt, 45 * dt);
+                    var want = Math.Min(0.9,
+                        Math.Sqrt(2 * 0.5 * Math.Max(0, fwd - 0.2)));
+                    tug.SpeedMps += Math.Clamp(-want - tug.SpeedMps,
+                        -1.1 * dt, 0.8 * dt);
+                    var yawRate = tug.SpeedMps / 6.83 *
+                        Math.Tan(tug.SteerDeg * Math.PI / 180.0) *
+                        180.0 / Math.PI;
+                    tug.HeadingDeg = (tug.HeadingDeg +
+                        yawRate * dt + 360) % 360;
+                    var hRad = tug.HeadingDeg * Math.PI / 180.0;
+                    tug.Lat += tug.SpeedMps * dt *
+                        Math.Cos(hRad) / 111320.0;
+                    tug.Lon += tug.SpeedMps * dt * Math.Sin(hRad) /
+                        (111320.0 * Math.Cos(
+                            tug.Lat * Math.PI / 180.0));
+                    if (fwd < 0.4 && Math.Abs(right) < 1.2)
+                    {
+                        tug.SpeedMps = 0;
+                        tug.Coupled = true;
+                        tug.HasLastGear = false;
+                        SetTugPhase(tug, TugPhase.Coupled, key,
+                            $"cradle on nose gear, offset " +
+                            $"{tug.NoseGearOffsetM:F1} m " +
+                            $"({tug.AircraftType}), lateral " +
+                            $"{right:F2} m");
+                    }
+                    else if ((DateTime.UtcNow - tug.PhaseSinceUtc)
+                                 .TotalSeconds > 40)
+                    {
+                        // Never wedge the aircraft: accept the
+                        // coupling and let the rigid phase snap
+                        // the last metres (logged, honest).
+                        tug.Coupled = true;
+                        tug.HasLastGear = false;
+                        SetTugPhase(tug, TugPhase.Coupled, key,
+                            "coupling timeout, accepting");
+                    }
+                    break;
+                }
+                case TugPhase.Coupled:
+                {
+                    // Rigid cradle constraint: receiver at the
+                    // gear. Speed/steer derived from gear motion
+                    // so the physics state stays truthful.
+                    if (tug.HasLastGear && dt > 0)
+                    {
+                        var moved = TugDistanceM(tug.LastGearLat,
+                            tug.LastGearLon, gear.Lat, gear.Lon);
+                        var dir = TugBearingDeg(tug.LastGearLat,
+                            tug.LastGearLon, gear.Lat, gear.Lon);
+                        var along = moved / dt * Math.Cos(
+                            WrapDeg(dir - heading) *
+                            Math.PI / 180.0);
+                        tug.SpeedMps += Math.Clamp(
+                            along - tug.SpeedMps, -2 * dt, 2 * dt);
+                    }
+                    tug.LastGearLat = gear.Lat;
+                    tug.LastGearLon = gear.Lon;
+                    tug.HasLastGear = true;
+                    tug.Lat = gear.Lat;
+                    tug.Lon = gear.Lon;
+                    var err = WrapDeg(heading - tug.HeadingDeg);
+                    tug.SteerDeg = Math.Clamp(err * 1.5, -32, 32);
+                    tug.HeadingDeg = (tug.HeadingDeg +
+                        Math.Clamp(err, -20 * dt, 20 * dt) + 360)
+                        % 360;
+                    break;
+                }
+                case TugPhase.Unhitching:
+                {
+                    // Drive forward until the gear is out of the
+                    // cradle (receiver 9 m ahead of it), then
+                    // turn away. Forward, because the cradle
+                    // opens at the rear.
+                    var clearPoint = OffsetPoint(gear.Lat, gear.Lon,
+                        heading, 9.0, 0);
+                    DriveTugTowards(tug, clearPoint.Lat,
+                        clearPoint.Lon, 1.5, dt);
+                    if (TugDistanceM(tug.Lat, tug.Lon,
+                            gear.Lat, gear.Lon) > 8.5)
+                    {
+                        tug.Clear = true;
+                        SetTugPhase(tug, TugPhase.Withdrawing,
+                            key, "gear clear of cradle");
+                    }
+                    else if ((DateTime.UtcNow - tug.PhaseSinceUtc)
+                                 .TotalSeconds > 25)
+                    {
+                        tug.Clear = true;
+                        SetTugPhase(tug, TugPhase.Withdrawing,
+                            key, "unhitch timeout");
+                    }
+                    break;
+                }
+                case TugPhase.Withdrawing:
+                {
+                    // Away to the right of the aircraft axis and
+                    // off; lights out once well clear, then
+                    // despawn. Target is fixed from the gear at
+                    // phase entry via the follow position, which
+                    // is parked by then.
+                    // Fixed target: the aircraft taxis away once
+                    // clear, a gear-relative target would make
+                    // the tug chase it across the apron.
+                    if (!tug.HasWithdrawTarget)
+                    {
+                        var away = OffsetPoint(gear.Lat, gear.Lon,
+                            heading, 16.0, 34.0);
+                        tug.WithdrawLat = away.Lat;
+                        tug.WithdrawLon = away.Lon;
+                        tug.HasWithdrawTarget = true;
+                    }
+                    DriveTugTowards(tug, tug.WithdrawLat,
+                        tug.WithdrawLon, 4.5, dt);
+                    var distGear = TugDistanceM(tug.Lat, tug.Lon,
+                        gear.Lat, gear.Lon);
+                    if (distGear > 30)
+                    {
+                        tug.Clear = true;
+                        SetTugLights(tug, false);
+                        SetTugPhase(tug, TugPhase.Done, key,
+                            "clear and driving off");
+                    }
+                    else if ((DateTime.UtcNow - tug.PhaseSinceUtc)
+                                 .TotalSeconds > 40)
+                    {
+                        tug.Clear = true;
+                        SetTugLights(tug, false);
+                        SetTugPhase(tug, TugPhase.Done, key,
+                            "withdrawal timeout");
+                    }
+                    break;
+                }
+                case TugPhase.Done:
+                {
+                    if (tug.ObjectId != 0)
+                        _simConnect.AIRemoveObject(tug.ObjectId,
+                            (DataRequest)1965);
+                    _tugs.TryRemove(key, out _);
+                    _logger.LogInformation(
+                        "🚜 Tug withdrawn and removed {Key}", key);
+                    continue;
+                }
+            }
+            if (tug.ObjectId == 0) continue;
+            _simConnect.SetDataOnSimObject((DataDefinition)1960,
+                tug.ObjectId, SIMCONNECT_DATA_SET_FLAG.DEFAULT,
+                new TruckPositionData
+                {
+                    Latitude = tug.Lat, Longitude = tug.Lon,
+                    Pitch = 0, Heading = tug.HeadingDeg
+                });
+        }
+    }
+
     /// Drive the trucks to their target. Pump thread only
     /// (called from the VisualFrame handler). ~12 m/s cruise,
     /// gentle accel/braking, heading turns towards the target;
@@ -1062,6 +1949,47 @@ public class SimConnectClient : IDisposable
             _suppressedExceptions = 0;
         }
         else _suppressedExceptions++;
+        if (exceptionName.Contains("CREATE_OBJECT_FAILED"))
+        {
+            // A pending tug title that does not exist in this
+            // install: try the next candidate, then give up
+            // gracefully (invisible tug, pushback still moves).
+            var gvPending = _groundVehicles
+                .Where(x => x.Value.ObjectId == 0 &&
+                            !x.Value.Failed &&
+                            (DateTime.UtcNow - x.Value.AskedAtUtc)
+                                .TotalSeconds <= 10)
+                .OrderByDescending(x => x.Value.AskedAtUtc)
+                .FirstOrDefault();
+            if (gvPending.Value != null)
+            {
+                gvPending.Value.TitleIndex++;
+                CreateGroundVehicleLocked(sender, gvPending.Key,
+                    gvPending.Value);
+            }
+            else foreach (var (key, tug) in _tugs.ToList())
+            {
+                if (tug.ObjectId != 0 || tug.Failed) continue;
+                if ((DateTime.UtcNow - tug.AskedAtUtc)
+                        .TotalSeconds > 10) continue;
+                if (tug.TitleIndex + 1 < tug.Titles.Length)
+                {
+                    tug.TitleIndex++;
+                    CreateTugLocked(sender, key, tug);
+                }
+                else
+                {
+                    tug.Failed = true;
+                    tug.Coupled = true;
+                    tug.Clear = true;
+                    _logger.LogWarning(
+                        "🚜 No tug title in this sim " +
+                        "(no GSX/native title); pushback continues " +
+                        "with invisible tug for {Key}", key);
+                }
+                break;
+            }
+        }
         ExceptionReceived?.Invoke(this, exceptionName);
     }
 
@@ -1089,6 +2017,53 @@ public class SimConnectClient : IDisposable
                 sender.TransmitClientEvent(data.dwObjectID, ev,
                     1, TruckGroup.Highest,
                     SIMCONNECT_EVENT_FLAG.GROUPID_IS_PRIORITY);
+            return;
+        }
+        if (_gvRequestKeys.TryGetValue(data.dwRequestID,
+                out var gvKey))
+        {
+            if (_groundVehicles.TryGetValue(gvKey, out var gv))
+            {
+                gv.ObjectId = data.dwObjectID;
+                _logger.LogInformation(
+                    "🧰 Vehicle {Title} created {Key}",
+                    gv.Titles[gv.TitleIndex], gvKey);
+            }
+            sender.AIReleaseControl(data.dwObjectID,
+                (DataRequest)2196);
+            foreach (var ev in new[]
+                     {
+                         TruckEvent.FreezeLatLon, TruckEvent.FreezeAlt,
+                         TruckEvent.FreezeAtt
+                     })
+                sender.TransmitClientEvent(data.dwObjectID, ev,
+                    1, TruckGroup.Highest,
+                    SIMCONNECT_EVENT_FLAG.GROUPID_IS_PRIORITY);
+            return;
+        }
+        if (_tugRequestKeys.TryGetValue(data.dwRequestID,
+                out var tugKey))
+        {
+            if (_tugs.TryGetValue(tugKey, out var tug))
+            {
+                tug.ObjectId = data.dwObjectID;
+                _logger.LogInformation(
+                    "🚜 Tug {Title} created for {Key}, driving " +
+                    "to the nose gear",
+                    tug.Titles[tug.TitleIndex], tugKey);
+            }
+            sender.AIReleaseControl(data.dwObjectID,
+                (DataRequest)1966);
+            foreach (var ev in new[]
+                     {
+                         TruckEvent.FreezeLatLon, TruckEvent.FreezeAlt,
+                         TruckEvent.FreezeAtt
+                     })
+                sender.TransmitClientEvent(data.dwObjectID, ev,
+                    1, TruckGroup.Highest,
+                    SIMCONNECT_EVENT_FLAG.GROUPID_IS_PRIORITY);
+            if (_tugs.TryGetValue(tugKey, out var litTug))
+                SetTugLights(litTug, true);
             return;
         }
         AircraftSpawned?.Invoke(this, new AircraftSpawnedEventArgs

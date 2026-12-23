@@ -1,0 +1,208 @@
+using System.Text.Json;
+using Microsoft.Extensions.Logging;
+
+namespace TrafficBrain.SimInterface;
+
+/// Ground-service roles TrafficBrain can dispatch (Test 149).
+public enum GroundVehicleRole
+{
+    Catering, BaggageLoader, BaggageCart, BoardingStairs,
+    FuelTruck, PushbackTug
+}
+
+public sealed record GroundVehicleModel(
+    string Title, GroundVehicleRole Role, string? IcaoAirline,
+    string Source);
+
+/// <summary>
+/// Catalog of ground vehicles actually installed on Jon's machine.
+/// Scans every fsdreamteam-gsx-pro* package in Community (any GSX
+/// version, present or future: folder pattern, not a version pin),
+/// reads title/icao_airline from each SimObjects\GroundVehicles
+/// sim.cfg and classifies by role keywords. Native MSFS titles are
+/// always appended as fallback, so without GSX the same code path
+/// still spawns vehicles. Results cache to JSON next to the exe
+/// (same pattern as ModelCatalog); a stale cache only ever costs a
+/// CREATE_OBJECT_FAILED retry down the candidate list.
+/// No external model files are shipped or needed.
+/// </summary>
+public sealed class GroundVehicleCatalog
+{
+    private readonly ILogger _logger;
+    private readonly List<GroundVehicleModel> _models = new();
+    private readonly object _sync = new();
+
+    /// Process-wide catalog; Program loads it at startup, engines
+    /// read candidates from it. Starts native-only.
+    public static GroundVehicleCatalog Shared { get; set; } =
+        new(Microsoft.Extensions.Logging.Abstractions
+            .NullLogger.Instance);
+
+    public GroundVehicleCatalog(ILogger logger) => _logger = logger;
+
+    public bool GsxFound { get; private set; }
+    public int Count { get { lock (_sync) return _models.Count; } }
+
+    // Native MSFS 2024 titles (undocumented; vary by install, hence
+    // candidate lists with CREATE_OBJECT_FAILED fallthrough).
+    private static readonly Dictionary<GroundVehicleRole, string[]>
+        NativeTitles = new()
+    {
+        [GroundVehicleRole.Catering] =
+            new[] { "ASO_CateringTruck", "Catering Truck" },
+        [GroundVehicleRole.BaggageLoader] =
+            new[] { "ASO_BaggageLoader", "Baggage Loader" },
+        [GroundVehicleRole.BaggageCart] =
+            new[] { "ASO_BaggageCart", "Baggage Cart" },
+        [GroundVehicleRole.BoardingStairs] =
+            new[] { "ASO_BoardingStairs", "Boarding Stairs" },
+        [GroundVehicleRole.FuelTruck] =
+            new[] { "ASO_FuelTruck", "Fuel Truck" },
+        [GroundVehicleRole.PushbackTug] =
+            new[] { "ASO_Pushback", "ASO_Pushback_Tug",
+                    "Pushback Tug", "ASO_Tug01", "Tug",
+                    "Ground Tug" },
+    };
+
+    /// Ordered spawn candidates for a role: GSX livery matching the
+    /// flight's airline first, then other GSX, then native titles.
+    public string[] Candidates(GroundVehicleRole role,
+        string? airlineIcao = null)
+    {
+        List<GroundVehicleModel> gsx;
+        lock (_sync)
+            gsx = _models.Where(m => m.Role == role).ToList();
+        var ordered = gsx
+            .OrderByDescending(m => airlineIcao != null &&
+                string.Equals(m.IcaoAirline, airlineIcao,
+                    StringComparison.OrdinalIgnoreCase))
+            .ThenBy(m => m.Title, StringComparer.OrdinalIgnoreCase)
+            .Select(m => m.Title)
+            .Concat(NativeTitles[role])
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        return ordered;
+    }
+
+    /// Scan the given Community roots (Steam/Store/custom). Safe to
+    /// run on a background thread; never throws.
+    public void Load(IEnumerable<string> communityRoots,
+        string? cachePath = null)
+    {
+        try
+        {
+            if (cachePath != null && File.Exists(cachePath) &&
+                (DateTime.UtcNow - File.GetLastWriteTimeUtc(cachePath))
+                    .TotalDays < 7)
+            {
+                var cached = JsonSerializer.Deserialize
+                    <List<GroundVehicleModel>>(
+                        File.ReadAllText(cachePath));
+                if (cached is { Count: > 0 })
+                {
+                    lock (_sync)
+                    {
+                        _models.Clear();
+                        _models.AddRange(cached);
+                        GsxFound = true;
+                    }
+                    _logger.LogInformation(
+                        "🧰 Ground vehicles: {Count} GSX models " +
+                        "from cache", cached.Count);
+                    return;
+                }
+            }
+
+            var found = new List<GroundVehicleModel>();
+            foreach (var root in communityRoots.Distinct(
+                         StringComparer.OrdinalIgnoreCase))
+            {
+                if (!Directory.Exists(root)) continue;
+                foreach (var pkg in Directory.EnumerateDirectories(
+                             root, "fsdreamteam-gsx-pro*"))
+                {
+                    var vehiclesDir = Path.Combine(pkg,
+                        "SimObjects", "GroundVehicles");
+                    if (!Directory.Exists(vehiclesDir)) continue;
+                    foreach (var cfg in Directory.EnumerateFiles(
+                                 vehiclesDir, "sim.cfg",
+                                 SearchOption.AllDirectories))
+                    {
+                        try { ParseSimCfg(cfg, found); }
+                        catch (Exception ex)
+                        {
+                            _logger.LogDebug(ex,
+                                "🧰 Skipping unreadable {Cfg}", cfg);
+                        }
+                    }
+                }
+            }
+            lock (_sync)
+            {
+                _models.Clear();
+                _models.AddRange(found);
+                GsxFound = found.Count > 0;
+            }
+            _logger.LogInformation(
+                "🧰 Ground vehicles: {Count} GSX models scanned " +
+                "({Roles}); native fallback always on",
+                found.Count,
+                string.Join(", ", found.GroupBy(m => m.Role)
+                    .Select(g => $"{g.Key}×{g.Count()}")));
+            if (cachePath != null && found.Count > 0)
+                File.WriteAllText(cachePath,
+                    JsonSerializer.Serialize(found,
+                        new JsonSerializerOptions
+                            { WriteIndented = true }));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex,
+                "🧰 Ground vehicle scan failed; native titles only");
+        }
+    }
+
+    private static void ParseSimCfg(string cfgPath,
+        List<GroundVehicleModel> into)
+    {
+        var folder = Path.GetFileName(
+            Path.GetDirectoryName(cfgPath) ?? "");
+        string? title = null, airline = null;
+        foreach (var raw in File.ReadLines(cfgPath))
+        {
+            var line = raw.Trim();
+            var eq = line.IndexOf('=');
+            if (eq < 0) continue;
+            var key = line[..eq].Trim().ToLowerInvariant();
+            var value = line[(eq + 1)..].Trim()
+                .Trim('"').Split(';')[0].Trim();
+            if (key == "title" && title == null) title = value;
+            else if (key == "icao_airline") airline = value;
+        }
+        if (string.IsNullOrWhiteSpace(title)) return;
+        var role = Classify(folder + " " + title);
+        if (role == null) return;
+        into.Add(new GroundVehicleModel(title, role.Value,
+            string.IsNullOrWhiteSpace(airline) ? null : airline,
+            "GSX"));
+    }
+
+    private static GroundVehicleRole? Classify(string text)
+    {
+        var t = text.ToLowerInvariant();
+        if (t.Contains("catering")) return GroundVehicleRole.Catering;
+        if (t.Contains("baggage") &&
+            (t.Contains("loader") || t.Contains("belt")))
+            return GroundVehicleRole.BaggageLoader;
+        if (t.Contains("baggage") || t.Contains("cart") ||
+            t.Contains("dolly"))
+            return GroundVehicleRole.BaggageCart;
+        if (t.Contains("stair") || t.Contains("boarding"))
+            return GroundVehicleRole.BoardingStairs;
+        if (t.Contains("fuel")) return GroundVehicleRole.FuelTruck;
+        if (t.Contains("pushback") || t.Contains("towbar") ||
+            t.Contains("tug"))
+            return GroundVehicleRole.PushbackTug;
+        return null;
+    }
+}

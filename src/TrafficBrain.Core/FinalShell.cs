@@ -55,6 +55,7 @@ public partial class ProgramH4
         private readonly ShellTimetableView _timetable = new();
         private readonly ShellFlightPlanView _flightPlan = new();
         private readonly ShellWelcomeCard _welcome = new();
+        private readonly ShellFlightCardView _flightCard = new();
 
         private ShellPanel _panel = ShellPanel.None;
         private bool _showTestPanel;
@@ -393,6 +394,12 @@ public partial class ProgramH4
             mapHost.Children.Add(ShellTheme.Isolate(_pausedBadge));
 
             mapHost.Children.Add(_welcome.Root);
+            _flightCard.CloseRequested += () =>
+            {
+                _flightCardVisible = false;
+                _flightCard.Hide();
+            };
+            mapHost.Children.Add(_flightCard.Root);
         }
 
         // Faint chart grid, visible whenever there is no satellite imagery.
@@ -689,6 +696,7 @@ public partial class ProgramH4
         {
             if (index < 0 || index >= _fleet.Count) return;
             if (index < engine.Fleet.Items.Count) engine.Fleet.SelectedIndex = index;
+            _flightCardVisible = true;
             var position = _fleet[index].GetPosition();
             if (position.Lat != 0 || position.Lon != 0)
             {
@@ -815,6 +823,79 @@ public partial class ProgramH4
             _scaleText.Text = round >= 1000 ? $"{round / 1000:0.#} km" : $"{round:0} m";
         }
 
+
+        private static ShellFlightCard FlightCardSnapshot(
+            TrafficBrain.SimInterface.AircraftManager m)
+        {
+            var state = m.GetState().ToString();
+            var (_, label) = ShellPhase.Describe(state);
+            var status = state switch
+            {
+                "Parked" or "Complete" => "EN ESCALA · SERVICIOS",
+                "Pushback" => "EN PUSHBACK",
+                "TaxiOut" or "HoldingShort" or "LineUp" =>
+                    "RODANDO A PISTA",
+                "Final" or "FinalApproach" => "EN FINAL",
+                "GoAround" => "MOTOR Y AL AIRE",
+                "Climb" or "Cruise" or "Airborne" =>
+                    "EN RUTA Y A TIEMPO",
+                _ => label.ToUpperInvariant()
+            };
+            var plan = m.CurrentFlightPlan;
+            var pos = m.GetPosition();
+            double totalKm, remainingKm;
+            if (plan != null)
+            {
+                totalKm = plan.TotalDistanceMeters / 1000;
+                remainingKm = Math.Min(totalKm, DistKm(pos,
+                    plan.Destination.Latitude,
+                    plan.Destination.Longitude));
+            }
+            else
+            {
+                totalKm = Math.Max(1, DistKm(
+                    (_originLat, _originLon), pos) * 2);
+                remainingKm = totalKm / 2;
+            }
+            var flownKm = Math.Max(0, totalKm - remainingKm);
+            var progress = totalKm <= 0 ? 0
+                : Math.Clamp(flownKm / totalKm, 0, 1);
+            var eet = plan?.EstimatedEnrouteTime ??
+                TimeSpan.FromMinutes(totalKm / 12);
+            var elapsed = m.DepartureTime is { } dep
+                ? DateTime.Now - dep
+                : TimeSpan.FromTicks(
+                    (long)(eet.Ticks * progress));
+            if (elapsed < TimeSpan.Zero) elapsed = TimeSpan.Zero;
+            var remaining = eet - elapsed;
+            if (remaining < TimeSpan.Zero)
+                remaining = TimeSpan.Zero;
+            static string Fmt(TimeSpan t) =>
+                $"{(int)t.TotalHours} h {t.Minutes:00} min";
+            return new ShellFlightCard(
+                m.Callsign, m.Profile.Type.Model,
+                m.Profile.Type.IcaoType, status,
+                state != "GoAround",
+                m.RouteFrom, m.RouteTo, m.OriginStand,
+                m.DepartureTime?.ToString("HH:mm") ?? "--:--",
+                m.ArrivalTime?.ToString("HH:mm") ?? "--:--",
+                progress, flownKm, remainingKm,
+                Fmt(elapsed), Fmt(eet), Fmt(remaining),
+                _groundHandling?.StatusFor(m));
+        }
+
+        private static double DistKm(
+            (double Lat, double Lon) a, double lat, double lon)
+        {
+            var n = (lat - a.Lat) * 111.32;
+            var e = (lon - a.Lon) * 111.32 *
+                Math.Cos(a.Lat * Math.PI / 180);
+            return Math.Sqrt(n * n + e * e);
+        }
+        private static double DistKm(
+            (double Lat, double Lon) a,
+            (double Lat, double Lon) b) => DistKm(a, b.Lat, b.Lon);
+
         private void Refresh()
         {
             var connected = _simConnect is { IsConnected: true };
@@ -871,6 +952,15 @@ public partial class ProgramH4
             _radarButton.IsEnabled = loaded;
             _radarButton.Tag = _radarMode ? "on" : null;
             UpdateRadarLayer();
+            if (_flightCardVisible &&
+                _selectedAircraft >= 0 &&
+                _selectedAircraft < _fleet.Count &&
+                _fleet[_selectedAircraft].GetState().ToString()
+                    != "NotSpawned")
+                _flightCard.Update(FlightCardSnapshot(
+                    _fleet[_selectedAircraft]));
+            else if (_flightCardVisible)
+                _flightCard.Hide();
             if (_tileLayer != null && !_amdbMode)
                 _tileLayer.Opacity = _dimmed ? 0.3 : 0.92;
             UpdateAmdbZones();

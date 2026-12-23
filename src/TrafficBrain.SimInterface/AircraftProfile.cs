@@ -65,6 +65,17 @@ public sealed record AircraftTypeProfile(
         _ => 25.0
     };
 
+    /// Nose-gear distance ahead of the reference datum, for
+    /// the pushback tug cradle (Test 148). Datum sits ~48% of
+    /// length from the nose (map icon convention), nose gear
+    /// ~12% (A320: 4.5 m of 37.6 m), so the gear is ~36% of
+    /// length ahead of datum: A320 13.5 m, B738 14.2 m,
+    /// A388 26.2 m, ATR 9.8 m. Estimate per type until real
+    /// gear stations are supplied with the FSLTL profiles;
+    /// Jon verifies the cradle sits on the wheel in the sim.
+    public double NoseGearOffsetMeters =>
+        Math.Clamp(0.36 * LengthMeters, 2.5, 28.0);
+
     /// Stand radius the aircraft needs: half the wingspan plus a
     /// wingtip clearance margin. Parking radius in the sim data is
     /// half the space the spot offers.

@@ -41,9 +41,12 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 146;
+    private const int TestNumber = 149;
 
     private static SimConnectClient? _simConnect;
+    private static GroundHandlingManager? _groundHandling;
+    // Flight card (Test 149): shown on map click / traffic pick.
+    internal static bool _flightCardVisible;
     private static readonly List<AircraftManager> _fleet = new();
     private static int _selectedAircraft;
     private static int _nextRequestOffset;
@@ -218,6 +221,33 @@ public partial class ProgramH4
                 _airportIdent);
 
             _simConnect = new SimConnectClient(loggerFactory.CreateLogger<SimConnectClient>(), "TrafficBrain-H4");
+            // Test 149: GSX/native ground vehicles + turnaround.
+            GroundVehicleCatalog.Shared = new GroundVehicleCatalog(
+                loggerFactory.CreateLogger<GroundVehicleCatalog>());
+            _groundHandling = new GroundHandlingManager(
+                loggerFactory.CreateLogger<GroundHandlingManager>(),
+                _simConnect);
+            var communityRoots = new[]
+            {
+                configuration["ModelCatalog:CommunityFolderPath"]
+                    ?? "",
+                System.IO.Path.Combine(
+                    Environment.GetFolderPath(
+                        Environment.SpecialFolder.ApplicationData),
+                    "Microsoft Flight Simulator 2024",
+                    "Packages", "Community"),
+                System.IO.Path.Combine(
+                    Environment.GetFolderPath(
+                        Environment.SpecialFolder.LocalApplicationData),
+                    "Packages",
+                    "Microsoft.Limitless_8wekyb3d8bbwe",
+                    "LocalCache", "Packages", "Community"),
+            };
+            _ = System.Threading.Tasks.Task.Run(() =>
+                GroundVehicleCatalog.Shared.Load(communityRoots,
+                    System.IO.Path.Combine(
+                        AppDomain.CurrentDomain.BaseDirectory,
+                        "ground-vehicles-cache.json")));
             var firstManager = new AircraftManager(
                 loggerFactory.CreateLogger<AircraftManager>(), _simConnect, _nextRequestOffset);
             _nextRequestOffset += 10;
@@ -250,17 +280,29 @@ public partial class ProgramH4
                 if (!_paused)
                 {
                     var fleet = _fleet.ToArray();
+                    for (var i = 0; i < fleet.Length; i++)
+                        fleet[i].GroundPriority = i;
                     foreach (var m in fleet)
-                        m.SetTraffic(fleet.Where(o => o != m).Select(o =>
+                        m.SetTraffic(fleet
+                            .Select((o, idx) => (o, idx))
+                            .Where(x => x.o != m).Select(x =>
                         {
-                            var pos = o.GetPosition();
+                            var pos = x.o.GetPosition();
                             return new AircraftManager.TrafficSnapshot(
-                                pos.Lat, pos.Lon, o.GetState(),
-                                o.GetSpeedKts());
+                                pos.Lat, pos.Lon, x.o.GetState(),
+                                x.o.GetSpeedKts(),
+                                x.o.GetHeading(), x.idx);
                         }).ToList());
                     foreach (var m in fleet)
                         m.UpdateKinematics(simTime);
                     _simConnect.UpdateFireTrucks(simTime);
+                    _simConnect.UpdateTugs(simTime);
+                    _groundHandling?.Update(simTime, fleet,
+                        _userPosition,
+                        m => _parkings?.Any(pk =>
+                            pk.HasJetway &&
+                            StandNameOf(pk) == m.OriginStand)
+                            ?? false);
                 }
                 else
                     // Bridge mode: keep the JSON snapshot fresh while
@@ -459,6 +501,44 @@ public partial class ProgramH4
             rtoButton.Click += (s, e) =>
                 _aircraftManager?.RequestRejectedTakeoff();
             phaseRow.Children.Add(rtoButton);
+            var pushbackButton = MakeButton("🚜 PUSHBACK");
+            pushbackButton.Click += (s, e) =>
+            {
+                var m = _aircraftManager;
+                if (m == null) return;
+                var state = m.GetState();
+                if (state == AircraftManager.AircraftState.Parked)
+                {
+                    // Test pushback from the gate, then taxi.
+                    m.StartTaxiOut();
+                }
+                else if (state ==
+                    AircraftManager.AircraftState.Complete)
+                {
+                    // RTO / emergency recovery: tow to a free
+                    // suitable stand, clearing the runway.
+                    var pos = m.GetPosition();
+                    var route = AssignArrivalStand(
+                        pos.Lat, pos.Lon, m.Profile);
+                    if (route == null)
+                    {
+                        statusText.Text +=
+                            "\n\n🚜 Sin stand libre para remolcar.";
+                        return;
+                    }
+                    m.StartTowToStand(route.Value.Path,
+                        route.Value.StandName);
+                    statusText.Text +=
+                        $"\n\n🚜 Remolcando {m.Callsign} a " +
+                        $"{route.Value.StandName}";
+                }
+                else
+                    statusText.Text +=
+                        $"\n\n🚜 PUSHBACK: {m.Callsign} está en " +
+                        $"{state}; vale en Parked (gate) o " +
+                        "Complete (tras RTO).";
+            };
+            phaseRow.Children.Add(pushbackButton);
             foreach (var level in new[] { 1, 2, 3 })
             {
                 var emergButton = MakeButton($"🚒 EMERG {level}");
@@ -1561,7 +1641,8 @@ public partial class ProgramH4
                 DrawLineUp(lineUp.Route);
                 DrawFlightPlan(flightPlan);
                 CentreMapOn(path[0].Latitude, path[0].Longitude, pixelsPerMeter: 0.08);
-                m.SpawnAtParking(path[0].Latitude, path[0].Longitude, heading);
+                m.SpawnAtParking(path[0].Latitude, path[0].Longitude,
+                    stand?.Heading ?? heading);
                 BeginPhase(Phase.Pattern,
                     $"GATE→GATE: stand {m.OriginStand} → taxi via {string.Join(", ", _taxiGraph.RouteTaxiwayNames(taxiPath))} → RWY {RunwayDesignator(rwy)} → circuit → land → stand\n" +
                     $"Flight plan: {flightPlan.Summary()}\n" +
@@ -1607,7 +1688,8 @@ public partial class ProgramH4
                 m.SetTaxiPath(path);
                 DrawRoute(path);
                 CentreMapOn(path[0].Latitude, path[0].Longitude, pixelsPerMeter: 0.15);
-                m.SpawnAtParking(path[0].Latitude, path[0].Longitude, heading);
+                m.SpawnAtParking(path[0].Latitude, path[0].Longitude,
+                    stand?.Heading ?? heading);
 
                 BeginPhase(Phase.Taxi,
                     $"TAXI Phase: {m.Callsign} {startNode.NodeId} -> {endNode.NodeId} ({path.Count} nodes, orange route)");
@@ -1872,8 +1954,42 @@ public partial class ProgramH4
             };
             _mapCanvas.MouseLeftButtonUp += (s, e) =>
             {
+                var wasDragging = dragging;
                 dragging = false;
                 _mapCanvas.ReleaseMouseCapture();
+                // Test 149: a click (not a pan) on an aircraft
+                // selects it and opens its flight card.
+                var pos = e.GetPosition(_mapCanvas);
+                if (!wasDragging ||
+                    Math.Abs(pos.X - dragStart.X) +
+                    Math.Abs(pos.Y - dragStart.Y) > 6)
+                    return;
+                var wx = _centerX +
+                    (pos.X - _mapCanvas.ActualWidth / 2) /
+                    _pixelsPerMeter;
+                var wy = _centerY +
+                    (pos.Y - _mapCanvas.ActualHeight / 2) /
+                    _pixelsPerMeter;
+                var best = -1;
+                var bestPx = 28.0;
+                for (var i = 0; i < _fleet.Count; i++)
+                {
+                    var fp = _fleet[i].GetPosition();
+                    if (fp.Lat == 0 && fp.Lon == 0) continue;
+                    var (fx, fy) = ToWorldMeters(fp.Lat, fp.Lon);
+                    var px = Math.Sqrt(
+                        Math.Pow((fx - wx) * _pixelsPerMeter, 2) +
+                        Math.Pow((fy - wy) * _pixelsPerMeter, 2));
+                    if (px < bestPx) { bestPx = px; best = i; }
+                }
+                if (best >= 0)
+                {
+                    _selectedAircraft = best;
+                    _flightCardVisible = true;
+                    if (fleetList.Items.Count > best)
+                        fleetList.SelectedIndex = best;
+                    RedrawSelectedRoute();
+                }
             };
 
             // UI refresh timer only (33 ms). Kinematics are driven by the
@@ -3367,6 +3483,9 @@ public partial class ProgramH4
     }
 
     // ------------------------------------------------------------------- map
+
+    private static string StandNameOf(Parking pk) =>
+        $"{pk.Name ?? "stand"} {pk.Number}{pk.Suffix}".Trim();
 
     private static (double X, double Y) ToWorldMeters(double lat, double lon)
     {
