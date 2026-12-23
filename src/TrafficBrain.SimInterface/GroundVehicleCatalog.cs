@@ -10,7 +10,11 @@ public enum GroundVehicleRole
     FuelTruck, PushbackTug, LavatoryTruck, PotableWaterTruck,
     CleaningTruck, DeicingTruck, GroundPowerUnit,
     // Test 152 guidance personnel / vehicles.
-    Marshaller, FollowMe, Wingwalker
+    Marshaller, FollowMe, Wingwalker,
+    // Test 153 stand equipment / conditional services. Appended
+    // at the end so cached catalogs keep their enum numbers.
+    AirConditioningUnit, AirStartUnit, Cobus, UldLoader,
+    ChocksCones
 }
 
 public sealed record GroundVehicleModel(
@@ -75,7 +79,24 @@ public sealed class GroundVehicleCatalog
                     "ASO_DeIceTruck" },
         [GroundVehicleRole.GroundPowerUnit] =
             new[] { "ASO_GroundPowerUnit", "Ground Power Unit",
-                    "ASO_GPU" },
+                    "ASO_GPU", "FSDT_GPU" },
+        [GroundVehicleRole.AirConditioningUnit] =
+            new[] { "ASO_AirConditioningUnit",
+                    "Air Conditioning Unit", "ASO_ACU",
+                    "FSDT_ACU", "ASO_PCA" },
+        [GroundVehicleRole.AirStartUnit] =
+            new[] { "ASO_AirStartUnit", "Air Start Unit",
+                    "ASO_ASU", "FSDT_ASU" },
+        [GroundVehicleRole.Cobus] =
+            new[] { "ASO_Cobus", "Cobus", "ASO_AirportBus",
+                    "Airport Bus", "FSDT_Cobus" },
+        [GroundVehicleRole.UldLoader] =
+            new[] { "ASO_UldLoader", "ULD Loader",
+                    "ASO_CargoLoader", "Cargo Loader",
+                    "FSDT_ULDLoader" },
+        [GroundVehicleRole.ChocksCones] =
+            new[] { "ASO_Chocks", "Chocks", "ASO_SafetyCones",
+                    "Safety Cones", "FSDT_Chocks" },
         [GroundVehicleRole.Marshaller] =
             new[] { "ASO_Marshaller", "Marshaller",
                     "FSDT_Marshaller" },
@@ -227,6 +248,32 @@ public sealed class GroundVehicleCatalog
             t.Contains("wing-walker") || t.Contains("groundcrew") ||
             t.Contains("ground_crew"))
             return GroundVehicleRole.Wingwalker;
+        // Test 153 equipment first: several names also contain
+        // generic words (bus/loader/unit) classified below.
+        if (t.Contains("chock") || t.Contains("safetycone") ||
+            t.Contains("safety_cone") || t.Contains("cone"))
+            return GroundVehicleRole.ChocksCones;
+        if (t.Contains("cobus") || t.Contains("airportbus") ||
+            t.Contains("airport_bus") ||
+            t.Contains("passengerbus") ||
+            t.Contains("passenger_bus"))
+            return GroundVehicleRole.Cobus;
+        if (t.Contains("uld") || t.Contains("cargo_loader") ||
+            t.Contains("cargoloader") ||
+            t.Contains("container_loader") ||
+            t.Contains("maindeck"))
+            return GroundVehicleRole.UldLoader;
+        if (t.Contains("aircondition") ||
+            t.Contains("air_condition") ||
+            t.Contains("preconditioned") || t.Contains("_acu") ||
+            t.Contains("acu_") || t.Contains("_pca") ||
+            t.Contains("pca_"))
+            return GroundVehicleRole.AirConditioningUnit;
+        if (t.Contains("airstart") || t.Contains("air_start") ||
+            t.Contains("starterunit") ||
+            t.Contains("starter_unit") || t.Contains("_asu") ||
+            t.Contains("asu_"))
+            return GroundVehicleRole.AirStartUnit;
         if (t.Contains("deic") || t.Contains("de-ic") ||
             t.Contains("anti-ic") || t.Contains("antiic"))
             return GroundVehicleRole.DeicingTruck;

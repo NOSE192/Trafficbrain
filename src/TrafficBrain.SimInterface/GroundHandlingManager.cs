@@ -60,6 +60,10 @@ public sealed class GroundHandlingManager
         public int Phase;
         public GroundVehicleRole? Role;
         public bool VehicleSpawned;
+        // Test 153: GPU/chocks/jetway-stairs-cobus/ACU stay
+        // docked for the whole scale and only withdraw in the
+        // departure preparation (GPU last of all).
+        public bool PersistentUntilDeparture;
         public GroundServiceState State =>
             ElapsedSec <= 0 ? GroundServiceState.Pending
             : ElapsedSec >= DurationSec ? GroundServiceState.Done
@@ -77,6 +81,22 @@ public sealed class GroundHandlingManager
         public bool Full;
         public bool Jetway;
         public bool DeicingRequired;
+        public bool AcuRequired;
+        public bool LongServices;
+        public bool International;
+        public double EstimatedGroundMinutes;
+        public bool UldRequired;
+        public bool ApuInop;
+        public bool ArrivalShutdownDone;
+        public bool JetwayConnected;
+        public bool DeparturePrepStarted;
+        public double ApuTimerSec = -1;
+        public bool ApuReady;
+        public Vehicle? AsuVehicle;
+        public bool AsuSpawned;
+        public double AsuTimerSec = -1;
+        public bool EnginesStarted;
+        public bool GpuReleaseStarted;
         public bool PushbackStarted;
         public bool DoorsToggled;
         public bool JetwayToggled;
@@ -127,23 +147,54 @@ public sealed class GroundHandlingManager
         var services = t.Services.Select(s =>
             new GroundServiceStatus(s.Name, s.Detail, s.State,
                 s.Progress)).ToList();
-        // Pushback readiness is part of the checklist.
+        // Departure power + pushback readiness (Test 153):
+        // APU/ASU first, GPU disconnected last, then pushback.
         var state = m.GetState();
+        var mainDone = t.Services.All(s => s.State ==
+            GroundServiceState.Done);
+        services.Add(new GroundServiceStatus(
+            t.ApuInop ? "ASU (APU inop)" : "APU",
+            t.EnginesStarted ? "motores arrancados"
+                : t.ApuReady ? "en línea"
+                : t.DeparturePrepStarted ? "arrancando"
+                : t.ApuInop ? "camión de arranque al salir"
+                : "arranque antes de retirar GPU",
+            t.EnginesStarted || t.ApuReady
+                ? GroundServiceState.Done
+                : t.DeparturePrepStarted
+                    ? GroundServiceState.InProgress
+                    : GroundServiceState.Pending,
+            t.EnginesStarted || t.ApuReady ? 1
+                : t.DeparturePrepStarted ? 0.5 : 0));
+        services.Add(new GroundServiceStatus("Retirada GPU",
+            t.PushbackStarted ? "desconectada"
+                : t.GpuReleaseStarted
+                    ? "desconectando (último vehículo)"
+                    : m.GroundPowerConnected
+                        ? "conectada, se retira la última"
+                        : "esperando conexión",
+            t.PushbackStarted ? GroundServiceState.Done
+                : t.GpuReleaseStarted
+                    ? GroundServiceState.InProgress
+                    : GroundServiceState.Pending,
+            t.PushbackStarted ? 1
+                : t.GpuReleaseStarted ? 0.5 : 0));
         services.Add(new GroundServiceStatus("Tractor de pushback",
             state == AircraftManager.AircraftState.Pushback
                 ? "empujando"
                 : t.PushbackStarted ? "iniciado"
-                : t.Services.All(s => s.State ==
-                      GroundServiceState.Done)
-                    ? "listo" : "en espera (último paso)",
-            state == AircraftManager.AircraftState.Pushback
+                : t.DeparturePrepStarted
+                    ? "preparación de salida"
+                    : mainDone ? "listo tras APU/GPU"
+                    : "en espera (último paso)",
+            state == AircraftManager.AircraftState.Pushback ||
+                t.DeparturePrepStarted
                 ? GroundServiceState.InProgress
-                : t.Services.All(s => s.State ==
-                      GroundServiceState.Done)
+                : t.PushbackStarted
                     ? GroundServiceState.Done
                     : GroundServiceState.Pending,
             state == AircraftManager.AircraftState.Pushback
-                ? 0.5 : 0));
+                ? 0.5 : t.PushbackStarted ? 1 : 0));
         if (_guidance.TryGetValue(KeyOf(m), out var g))
         {
             if (g.Marshaller != null)
@@ -170,13 +221,14 @@ public sealed class GroundHandlingManager
     }
 
     /// Test 150 FULL TURNAROUND button: ordered GSX/native
-    /// sequence at the gate ending in pushback. Deicing is only
-    /// called in cold/snow (clean-aircraft concept + holdover):
-    /// snow precipitation at <=3 C, or <=0 C frost risk. It runs
-    /// immediately before pushback, per Jon's order, so the
-    /// holdover clock starts as late as possible at the stand.
+    /// sequence at the gate ending in pushback. Test 153 rules:
+    /// deicing at <=3 C or snow (holdover, immediately before
+    /// pushback), ACU/PCA at >=28 C, ULD loader for span >=45 m
+    /// or cargo, ASU on a 5% APU-inop roll. Null temperature =
+    /// sim environment not received yet: no weather service is
+    /// invented; EnsureWeatherServices adds it when env arrives.
     public bool StartFullTurnaround(AircraftManager m, bool jetway,
-        double outsideTempC, int precipState)
+        double? outsideTempC, int precipState)
     {
         if (m.GetState() != AircraftManager.AircraftState.Parked ||
             m.ObjectId == null)
@@ -190,16 +242,22 @@ public sealed class GroundHandlingManager
         if (_active.TryGetValue(key, out var old))
             WithdrawAll(old, immediate: true);
         var snow = (precipState & 4) != 0;
-        var deice = (snow && outsideTempC <= 3) ||
-                    outsideTempC <= 0;
+        var deice = outsideTempC.HasValue &&
+            (outsideTempC.Value <= 3 || snow);
+        var acu = outsideTempC is >= 28;
         var t = BuildTurnaround(key, m, jetway, full: true,
-            deicing: deice);
+            deicing: deice, acu: acu);
         _active[key] = t;
         _logger.LogInformation(
             "🧰 FULL TURNAROUND {Callsign}: {Count} services in " +
-            "order, deicing {Deice} ({Temp:F0} C, snow={Snow}); " +
+            "order, deicing {Deice}, ACU {Acu}, ULD {Uld}, " +
+            "APU {Apu} ({Temp} C, snow={Snow}); GPU last out, " +
             "pushback last", m.Callsign, t.Services.Count,
-            deice ? "YES" : "not required", outsideTempC, snow);
+            deice ? "YES" : "not required",
+            acu ? "YES" : "not required",
+            t.UldRequired ? "YES" : "belt loader",
+            t.ApuInop ? "INOP -> ASU" : "ok",
+            outsideTempC?.ToString("F0") ?? "?", snow);
         return true;
     }
 
@@ -215,7 +273,9 @@ public sealed class GroundHandlingManager
         bool forceFollowMe = false,
         Func<AircraftManager,
             (double Lat, double Lon, double HeadingDeg)?>?
-            standPose = null)
+            standPose = null,
+        double? outsideTempC = null,
+        int precipState = 0)
     {
         var dt = _lastSimTime < 0 ? 0.016
             : Math.Clamp(simTime - _lastSimTime, 0, 0.25);
@@ -249,24 +309,35 @@ public sealed class GroundHandlingManager
             }
             if (!_active.TryGetValue(key, out var t))
             {
-                t = BuildTurnaround(key, m, hasJetway(m));
+                var snow = (precipState & 4) != 0;
+                t = BuildTurnaround(key, m, hasJetway(m),
+                    deicing: outsideTempC.HasValue &&
+                        (outsideTempC.Value <= 3 || snow),
+                    acu: outsideTempC is >= 28);
                 _active[key] = t;
                 _logger.LogInformation(
                     "🧰 Turnaround {Callsign} stand {Stand}: " +
-                    "{Count} services, load {Pax} pax " +
-                    "{Bag:F0} kg bags {Fuel:F0} kg fuel",
+                    "{Count} services ({Kind}, est. {Min:F0} min" +
+                    "{Intl}), load {Pax} pax {Bag:F0} kg bags " +
+                    "{Fuel:F0} kg fuel, ULD {Uld}, APU {Apu}",
                     m.Callsign, m.OriginStand, t.Services.Count,
+                    t.LongServices ? "long scale" : "short scale",
+                    t.EstimatedGroundMinutes,
+                    t.International ? ", international" : "",
                     m.Profile.Load.Passengers,
                     m.Profile.Load.BaggageKg,
-                    m.Profile.Load.FuelKg);
+                    m.Profile.Load.FuelKg,
+                    t.UldRequired ? "YES" : "belt",
+                    t.ApuInop ? "INOP -> ASU" : "ok");
             }
-            if (inBubble && !t.VehiclesSpawned)
-                SpawnVehicles(t);
-            else if (inBubble && t.VehiclesSpawned)
-                SpawnVehicles(t); // next ordered phase vehicles
+            EnsureWeatherServices(t, outsideTempC, precipState);
+            if (inBubble)
+                SpawnVehicles(t); // active + persistent phases
             if (!inBubble && t.VehiclesSpawned)
             {
-                WithdrawAll(t, immediate: true);
+                // Cull visuals only: jetway/GPU stay logically
+                // connected while the user is far away.
+                WithdrawAll(t, immediate: true, cullOnly: true);
                 t.VehiclesSpawned = false;
                 _logger.LogInformation(
                     "🧰 Turnaround {Callsign} outside bubble: " +
@@ -282,24 +353,15 @@ public sealed class GroundHandlingManager
                     if (PhaseActive(t, s))
                         s.ElapsedSec = Math.Min(s.DurationSec,
                             s.ElapsedSec + dt);
-            // FULL TURNAROUND ends in pushback, only once every
-            // service is done and its vehicles have withdrawn.
-            if (t.Full && !t.PushbackStarted && inBubble &&
-                t.Services.All(s => s.State ==
-                    GroundServiceState.Done) &&
-                t.Services.All(s => s.Vehicle == null ||
-                    s.Vehicle.Phase == VehiclePhase.Gone) &&
-                (!_cartVehicles.TryGetValue(t.Key, out var cv) ||
-                    cv.Phase == VehiclePhase.Gone) &&
-                (!_extraVehicles.TryGetValue(t.Key, out var ev) ||
-                    ev.Phase == VehiclePhase.Gone))
-            {
-                t.PushbackStarted = true;
-                _logger.LogInformation(
-                    "🧰 FULL TURNAROUND {Callsign} complete: " +
-                    "pushback now", m.Callsign);
-                m.StartTaxiOut();
-            }
+            // Arrival power sequence, in or out of the bubble:
+            // chocks + GPU docked -> engines/lights off ->
+            // jetway connects. Never shutdown before GPU.
+            TickArrivalShutdown(t);
+            // FULL TURNAROUND departure preparation: APU/ASU,
+            // engine start, equipment disconnects, GPU last,
+            // only then pushback (StartTaxiOut).
+            if (t.Full && !t.PushbackStarted && inBubble)
+                TickDeparturePrep(t, dt);
         }
         // Deleted/reset aircraft: clean every vehicle.
         foreach (var key in _active.Keys
@@ -864,68 +926,389 @@ public sealed class GroundHandlingManager
 
     private Turnaround BuildTurnaround(string key,
         AircraftManager m, bool jetway, bool full = false,
-        bool deicing = false)
+        bool deicing = false, bool acu = false)
     {
         var type = m.Profile.Type;
         var load = m.Profile.Load;
         var size = Math.Clamp(type.LengthMeters / 37.6, 0.6, 2.2);
+        // Test 153 activation rules. Estimated ground time from
+        // size/load (no schedule exists yet): a narrowbody full
+        // of pax/fuel is a >45 min scale, a regional quick turn
+        // is not. International = flight-plan ICAO country
+        // prefixes differ (LE->LF yes, LE->LE no; heuristic
+        // until the generator supplies real countries).
+        var estMinutes = 28 + load.Passengers * 0.09 +
+            (size - 1) * 18 + load.FuelKg / 900.0;
+        var plan = m.CurrentFlightPlan;
+        var international = plan != null &&
+            plan.Origin.Ident.Length >= 2 &&
+            plan.Destination.Ident.Length >= 2 &&
+            !string.Equals(plan.Origin.Ident[..2],
+                plan.Destination.Ident[..2],
+                StringComparison.OrdinalIgnoreCase);
+        var longServices = full || estMinutes > 45 ||
+            international;
+        var uld = type.WingspanMeters >= 45 ||
+            type.Role == AircraftRole.CargoAirliner;
         var t = new Turnaround
         {
             Key = key, Aircraft = m, Full = full, Jetway = jetway,
-            DeicingRequired = deicing
+            DeicingRequired = deicing, AcuRequired = acu,
+            LongServices = longServices,
+            International = international,
+            EstimatedGroundMinutes = estMinutes,
+            UldRequired = uld,
+            // 5% realistic APU-inop event: ASU truck at
+            // departure instead of APU bleed.
+            ApuInop = Random.Shared.NextDouble() < 0.05
         };
         void Add(int phase, string name, string detail,
             double seconds, GroundVehicleRole? role = null,
-            bool isJetway = false) =>
+            bool isJetway = false, bool persistent = false) =>
             t.Services.Add(new Service
             {
                 Phase = phase, Name = name, Detail = detail,
                 DurationSec = seconds * size, Role = role,
-                Jetway = isJetway
+                Jetway = isJetway,
+                PersistentUntilDeparture = persistent
             });
-        // Real order (parallel inside each phase): secure/power,
-        // unload + lavatory/water, clean/cater/fuel, load/board,
-        // close/check, deice if cold/snow, pushback last.
-        Add(0, "Calzos y GPU", "calzos, conos, ground power",
-            45, GroundVehicleRole.GroundPowerUnit);
-        Add(0, jetway ? "Pasarela" : "Escalera",
-            jetway ? "finger acoplado" : "escalera móvil", 60,
-            jetway ? null : GroundVehicleRole.BoardingStairs,
-            jetway);
+        // Always, every scale: chocks/cones, GPU, jetway or
+        // stairs+cobus, baggage/ULD, fuel. GPU/chocks/access/
+        // ACU stay docked until departure preparation.
+        Add(0, "Calzos y conos", "calzos en tren, conos puntas",
+            35, GroundVehicleRole.ChocksCones,
+            persistent: true);
+        Add(0, "GPU", "ground power, cable al receptáculo",
+            40, GroundVehicleRole.GroundPowerUnit,
+            persistent: true);
+        if (jetway)
+            Add(0, "Pasarela", "finger a puerta delantera izq.",
+                60, isJetway: true, persistent: true);
+        else
+        {
+            Add(0, "Escalera", "escalera móvil, stand remoto",
+                60, GroundVehicleRole.BoardingStairs,
+                persistent: true);
+            Add(0, "Cobus", "autobús pasajeros stand remoto",
+                60, GroundVehicleRole.Cobus, persistent: true);
+        }
+        if (acu)
+            Add(0, "ACU / PCA",
+                "aire acondicionado en tierra (>=28 C)", 60,
+                GroundVehicleRole.AirConditioningUnit,
+                persistent: true);
+        var loaderRole = uld
+            ? GroundVehicleRole.UldLoader
+            : GroundVehicleRole.BaggageLoader;
+        var loaderName = uld ? "ULD" : "equipaje";
         Add(1, "Desembarque", $"{load.Passengers} pax",
             90 + load.Passengers * 0.55);
-        Add(1, "Descarga equipaje",
+        Add(1, $"Descarga {loaderName}",
             $"{load.BaggageKg:F0} kg equipaje · " +
             $"{load.CargoKg:F0} kg carga",
-            120 + load.BaggageKg / 16.0,
-            GroundVehicleRole.BaggageLoader);
-        Add(1, "Lavatory", "vaciado aguas residuales", 150,
-            GroundVehicleRole.LavatoryTruck);
-        Add(1, "Agua potable", "relleno tanque agua", 120,
-            GroundVehicleRole.PotableWaterTruck);
-        Add(2, "Limpieza cabina", "cleaning tras desembarque",
-            150 + load.Passengers * 0.5,
-            GroundVehicleRole.CleaningTruck);
-        Add(2, "Catering", $"{load.CateringKg:F0} kg",
-            120 + load.CateringKg / 4.0,
-            GroundVehicleRole.Catering);
+            120 + load.BaggageKg / 16.0, loaderRole);
+        // Long scale (>45 min) or international only.
+        if (longServices)
+        {
+            Add(1, "Lavatory", "vaciado aguas residuales", 150,
+                GroundVehicleRole.LavatoryTruck);
+            Add(1, "Agua potable", "relleno tanque agua", 120,
+                GroundVehicleRole.PotableWaterTruck);
+            Add(2, "Limpieza cabina",
+                "cleaning tras desembarque",
+                150 + load.Passengers * 0.5,
+                GroundVehicleRole.CleaningTruck);
+            Add(2, "Catering", $"{load.CateringKg:F0} kg",
+                120 + load.CateringKg / 4.0,
+                GroundVehicleRole.Catering);
+        }
         Add(2, "Repostaje", $"{load.FuelKg:F0} kg block fuel",
             150 + load.FuelKg / 45.0,
             GroundVehicleRole.FuelTruck);
-        Add(3, "Carga equipaje",
+        Add(3, $"Carga {loaderName}",
             $"{load.BaggageKg:F0} kg equipaje · " +
             $"{load.CargoKg:F0} kg carga",
-            120 + load.BaggageKg / 16.0,
-            GroundVehicleRole.BaggageLoader);
+            120 + load.BaggageKg / 16.0, loaderRole);
         Add(3, "Embarque", $"{load.Passengers} pax",
             120 + load.Passengers * 0.8);
         Add(4, "Cierre y checks",
             "puertas, loadsheet, walkaround", 90);
-        if (full && deicing)
+        if (deicing)
             Add(5, "Deicing",
                 "fluido antihielo, holdover desde aplicación",
                 240, GroundVehicleRole.DeicingTruck);
         return t;
+    }
+
+    /// Weather can arrive/change after the turnaround was
+    /// built: add deicing (<=3 C or snow) / ACU (>=28 C) when
+    /// they become required, drop them while still pending if
+    /// the weather clears. Never touches a running service.
+    private void EnsureWeatherServices(Turnaround t,
+        double? outsideTempC, int precipState)
+    {
+        if (outsideTempC == null || t.DeparturePrepStarted)
+            return;
+        var snow = (precipState & 4) != 0;
+        var deice = outsideTempC.Value <= 3 || snow;
+        var acu = outsideTempC.Value >= 28;
+        var size = Math.Clamp(
+            t.Aircraft.Profile.Type.LengthMeters / 37.6,
+            0.6, 2.2);
+        if (deice && !t.Services.Any(s =>
+                s.Role == GroundVehicleRole.DeicingTruck))
+        {
+            t.DeicingRequired = true;
+            t.Services.Add(new Service
+            {
+                Phase = 5, Name = "Deicing",
+                Detail = "fluido antihielo, holdover",
+                DurationSec = 240 * size,
+                Role = GroundVehicleRole.DeicingTruck
+            });
+            _logger.LogInformation(
+                "🧰 Deicing called {Callsign} ({Temp:F0} C, " +
+                "snow={Snow})", t.Aircraft.Callsign,
+                outsideTempC.Value, snow);
+        }
+        if (!deice)
+            t.Services.RemoveAll(s =>
+                s.Role == GroundVehicleRole.DeicingTruck &&
+                s.State == GroundServiceState.Pending &&
+                s.Vehicle == null);
+        if (acu && !t.Services.Any(s =>
+                s.Role ==
+                    GroundVehicleRole.AirConditioningUnit))
+        {
+            t.AcuRequired = true;
+            t.Services.Add(new Service
+            {
+                Phase = 0, Name = "ACU / PCA",
+                Detail = "aire acondicionado en tierra",
+                DurationSec = 60 * size,
+                Role = GroundVehicleRole.AirConditioningUnit,
+                PersistentUntilDeparture = true
+            });
+            _logger.LogInformation(
+                "🧰 ACU called {Callsign} ({Temp:F0} C)",
+                t.Aircraft.Callsign, outsideTempC.Value);
+        }
+        if (!acu)
+            t.Services.RemoveAll(s =>
+                s.Role ==
+                    GroundVehicleRole.AirConditioningUnit &&
+                s.State == GroundServiceState.Pending &&
+                s.Vehicle == null);
+    }
+
+    /// Arrival power sequence: once chocks are on and the GPU
+    /// is docked (or logically connected outside the bubble),
+    /// engines and lights go off, then the jetway connects.
+    /// GPU first, shutdown second — never the other way round.
+    private void TickArrivalShutdown(Turnaround t)
+    {
+        if (t.ArrivalShutdownDone) return;
+        var m = t.Aircraft;
+        bool Ready(GroundVehicleRole role)
+        {
+            var s = t.Services.FirstOrDefault(x =>
+                x.Role == role);
+            if (s == null) return true;
+            // Docked visual, or elapsed connection time when
+            // culled outside the bubble / title invisible.
+            return s.Vehicle is { Phase: VehiclePhase.Working } ||
+                s.ElapsedSec >= Math.Min(12, s.DurationSec);
+        }
+        if (!Ready(GroundVehicleRole.ChocksCones) ||
+            !Ready(GroundVehicleRole.GroundPowerUnit))
+            return;
+        m.SetGroundPowerConnected(true);
+        // Shutdown only on arrival (marshaller -> Complete)
+        // or inside FULL TURNAROUND. An aircraft spawned
+        // Parked ready to depart keeps engines/lights until
+        // the user actually runs the full sequence.
+        if (t.Full || m.GetState() ==
+                AircraftManager.AircraftState.Complete)
+            m.ShutdownEnginesAndLightsAtStand();
+        t.ArrivalShutdownDone = true;
+        if (t.Jetway && !t.JetwayConnected &&
+            m.ObjectId is { } oid)
+        {
+            t.JetwayConnected = true;
+            t.JetwayToggled = true;
+            _sim.ToggleJetway(oid);
+            _logger.LogInformation(
+                "🧰 Jetway connected {Callsign} stand {Stand}",
+                m.Callsign, m.OriginStand);
+        }
+        else if (!t.Jetway)
+            _logger.LogInformation(
+                "🧰 Remote stand {Callsign}: stairs + cobus, " +
+                "no jetway", m.Callsign);
+    }
+
+    /// Departure preparation (FULL TURNAROUND): APU start (or
+    /// ASU truck on the 5% APU-inop roll), engine start,
+    /// jetway/stairs/cobus/ACU/chocks disconnect, GPU LAST,
+    /// then pushback. Nothing moves until the GPU is gone.
+    private void TickDeparturePrep(Turnaround t, double dt)
+    {
+        var m = t.Aircraft;
+        var mainDone = t.Services.All(s => s.State ==
+            GroundServiceState.Done);
+        var nonPersistentGone = t.Services
+            .Where(s => !s.PersistentUntilDeparture)
+            .All(s => s.Vehicle == null ||
+                s.Vehicle.Phase == VehiclePhase.Gone) &&
+            (!_cartVehicles.TryGetValue(t.Key, out var cv) ||
+                cv.Phase == VehiclePhase.Gone) &&
+            (!_extraVehicles.TryGetValue(t.Key, out var ev) ||
+                ev.Phase == VehiclePhase.Gone);
+        if (!t.DeparturePrepStarted)
+        {
+            if (!mainDone || !nonPersistentGone) return;
+            t.DeparturePrepStarted = true;
+            // Doors + jetway disconnect at prep start.
+            if (t.DoorsToggled && m.ObjectId is { } oid)
+            {
+                t.DoorsToggled = false;
+                _sim.ToggleAircraftExit(oid, 0);
+                _sim.ToggleAircraftExit(oid, 2);
+            }
+            if (t.JetwayConnected && m.ObjectId is { } joid)
+            {
+                t.JetwayConnected = false;
+                _sim.ToggleJetway(joid);
+                _logger.LogInformation(
+                    "🧰 Jetway disconnected {Callsign}",
+                    m.Callsign);
+            }
+            if (t.ApuInop)
+            {
+                _logger.LogWarning(
+                    "🧰 APU INOP {Callsign}: ASU air-start " +
+                    "truck dispatched", m.Callsign);
+                SpawnAsu(t);
+            }
+            else
+            {
+                m.StartApu();
+                t.ApuTimerSec = 0;
+            }
+            _logger.LogInformation(
+                "🧰 Departure prep {Callsign}: {Source}, " +
+                "equipment disconnecting, GPU last",
+                m.Callsign,
+                t.ApuInop ? "ASU" : "APU starting");
+        }
+        // APU spool-up / ASU dock + blow.
+        if (!t.ApuReady)
+        {
+            if (t.ApuInop)
+            {
+                // Bubble culling may have despawned the ASU
+                // mid-prep: respawn it on re-entry.
+                if (t.AsuVehicle == null ||
+                    t.AsuVehicle.Phase == VehiclePhase.Gone)
+                {
+                    t.AsuVehicle = null;
+                    t.AsuSpawned = false;
+                    SpawnAsu(t);
+                }
+                if (t.AsuVehicle is { } asu)
+                    TickVehicle(t, null, asu, dt,
+                        countElapsed: false);
+                var docked = t.AsuVehicle is
+                    { Phase: VehiclePhase.Working };
+                if (docked)
+                {
+                    if (t.AsuTimerSec < 0) t.AsuTimerSec = 0;
+                    t.AsuTimerSec += dt;
+                    if (t.AsuTimerSec >= 20) t.ApuReady = true;
+                }
+            }
+            else
+            {
+                t.ApuTimerSec += dt;
+                if (t.ApuTimerSec >= 20) t.ApuReady = true;
+            }
+            if (!t.ApuReady) return;
+            _logger.LogInformation(
+                "🧰 {Source} online {Callsign}",
+                t.ApuInop ? "ASU" : "APU", m.Callsign);
+        }
+        if (!t.EnginesStarted)
+        {
+            t.EnginesStarted = true;
+            m.StartEnginesForDeparture(t.ApuInop);
+            // ASU disconnects once engines are running; the
+            // GPU still stays until everything else is clear.
+            if (t.AsuVehicle is { } asu)
+                asu.Phase = VehiclePhase.Withdrawing;
+        }
+        if (t.AsuVehicle is { } asu2 &&
+            asu2.Phase != VehiclePhase.Gone)
+            TickVehicle(t, null, asu2, dt, countElapsed: false);
+        // Persistent equipment (except GPU) withdraws now;
+        // Tick() drives them because DeparturePrepStarted.
+        var othersGone = t.Services
+            .Where(s => s.PersistentUntilDeparture &&
+                s.Role != GroundVehicleRole.GroundPowerUnit)
+            .All(s => s.Vehicle == null ||
+                s.Vehicle.Phase == VehiclePhase.Gone) &&
+            (t.AsuVehicle == null ||
+                t.AsuVehicle.Phase == VehiclePhase.Gone);
+        if (!othersGone) return;
+        // GPU last vehicle out, then pushback.
+        if (!t.GpuReleaseStarted)
+        {
+            t.GpuReleaseStarted = true;
+            m.SetGroundPowerConnected(false);
+            _logger.LogInformation(
+                "🧰 GPU disconnecting last {Callsign}",
+                m.Callsign);
+        }
+        var gpu = t.Services.FirstOrDefault(s =>
+            s.Role == GroundVehicleRole.GroundPowerUnit);
+        if (gpu?.Vehicle is { } gv &&
+            gv.Phase != VehiclePhase.Gone)
+            return; // Tick() withdraws it
+        t.PushbackStarted = true;
+        _logger.LogInformation(
+            "🧰 FULL TURNAROUND {Callsign} complete: GPU " +
+            "clear, pushback now", m.Callsign);
+        m.StartTaxiOut();
+    }
+
+    private void SpawnAsu(Turnaround t)
+    {
+        if (t.AsuSpawned) return;
+        t.AsuSpawned = true;
+        var m = t.Aircraft;
+        var pos = m.GetPosition();
+        var hdg = m.GetHeading();
+        var (fwd, right, hOff) = Coupling(
+            GroundVehicleRole.AirStartUnit, m.Profile.Type);
+        var target = Offset(pos.Lat, pos.Lon, hdg, fwd, right);
+        var home = Offset(target.Lat, target.Lon, hdg, -20, 55);
+        var v = new Vehicle
+        {
+            Key = t.Key + "-AirStartUnit",
+            Role = GroundVehicleRole.AirStartUnit,
+            Lat = home.Lat, Lon = home.Lon,
+            HeadingDeg = Bearing(home, target),
+            TargetLat = target.Lat, TargetLon = target.Lon,
+            TargetHeadingDeg = (hdg + hOff + 360) % 360,
+            HomeLat = home.Lat, HomeLon = home.Lon,
+            Spawned = true
+        };
+        var airline = m.Callsign.Length >= 3
+            ? m.Callsign[..3] : null;
+        _sim.SpawnGroundVehicle(v.Key,
+            GroundVehicleCatalog.Shared.Candidates(
+                GroundVehicleRole.AirStartUnit, airline),
+            v.Lat, v.Lon, m.GroundAltitudeFt, v.HeadingDeg);
+        t.AsuVehicle = v;
     }
 
     // Coupling points in aircraft frame (forward/right metres
@@ -950,8 +1333,25 @@ public sealed class GroundHandlingManager
             // Cart train behind the loader
             GroundVehicleRole.BaggageCart =>
                 (-0.22 * len - 14, span * 0.18 + 6, 0),
+            // 3-4 m right of the nose gear, slightly ahead,
+            // cable to the forward fuselage receptacle.
             GroundVehicleRole.GroundPowerUnit =>
-                (0.40 * len, span * 0.14 + 3, 0),
+                (0.40 * len, 4.0, 0),
+            // Chocks/cones crew at the nose gear.
+            GroundVehicleRole.ChocksCones =>
+                (0.40 * len, -3.5, 0),
+            // PCA hose to the forward fuselage, left side.
+            GroundVehicleRole.AirConditioningUnit =>
+                (0.30 * len, -(span * 0.14 + 4), 90),
+            // Air-start hose towards the engines, right side.
+            GroundVehicleRole.AirStartUnit =>
+                (0.18 * len, span * 0.20 + 4, 0),
+            // Cobus waits behind the stairs, left side.
+            GroundVehicleRole.Cobus =>
+                (0.16 * len, -(span * 0.22 + 11), 0),
+            // ULD loader at the aft hold / main-deck door.
+            GroundVehicleRole.UldLoader =>
+                (-0.18 * len, span * 0.20 + 4, -90),
             // Rear fuselage service panels
             GroundVehicleRole.LavatoryTruck =>
                 (-0.42 * len, span * 0.14 + 3, -90),
@@ -1007,13 +1407,21 @@ public sealed class GroundHandlingManager
         // called every frame while in the bubble).
         foreach (var s in t.Services)
         {
+            // Persistent equipment respawns after bubble
+            // culling even though its connect service is Done;
+            // it stays docked until departure preparation.
             if (s.Role is not { } role || s.VehicleSpawned ||
-                s.State == GroundServiceState.Done ||
+                (s.State == GroundServiceState.Done &&
+                    !s.PersistentUntilDeparture) ||
+                (s.PersistentUntilDeparture &&
+                    t.DeparturePrepStarted &&
+                    s.Vehicle == null) ||
                 !PhaseActive(t, s))
                 continue;
             s.VehicleSpawned = true;
             s.Vehicle = Attach(s, role);
-            if (role == GroundVehicleRole.BaggageLoader)
+            if (role is GroundVehicleRole.BaggageLoader or
+                GroundVehicleRole.UldLoader)
             {
                 var cartSvc = new Service
                 {
@@ -1041,14 +1449,8 @@ public sealed class GroundHandlingManager
                 "🧰 Phase {Phase} {Service}: {Role} dispatched " +
                 "{Callsign}", s.Phase, s.Name, role, m.Callsign);
         }
-        if (t.Services.Any(s => s.Jetway) && !t.JetwayToggled &&
-            m.ObjectId is { } oid)
-        {
-            t.JetwayToggled = true;
-            _sim.ToggleJetway(oid);
-            _logger.LogInformation(
-                "🧰 Jetway toggled for {Callsign}", m.Callsign);
-        }
+        // Jetway connects in TickArrivalShutdown, after chocks
+        // + GPU + engine shutdown — not on vehicle spawn.
         t.VehiclesSpawned = true;
     }
 
@@ -1071,7 +1473,8 @@ public sealed class GroundHandlingManager
         if (_cartVehicles.TryGetValue(t.Key, out var cart))
         {
             var bag = t.Services.FirstOrDefault(s =>
-                s.Role == GroundVehicleRole.BaggageLoader &&
+                s.Role is GroundVehicleRole.BaggageLoader or
+                    GroundVehicleRole.UldLoader &&
                 s.State != GroundServiceState.Done);
             TickVehicle(t, bag, cart, dt, countElapsed: false);
         }
@@ -1113,6 +1516,18 @@ public sealed class GroundHandlingManager
     {
         var done = s == null ||
             s.State == GroundServiceState.Done;
+        // Persistent stand equipment stays docked for the
+        // whole scale. In departure prep everything except
+        // the GPU disconnects first; GPU only when released.
+        // The ASU (no service) is released manually after
+        // engine start, never by docking alone.
+        var holdDocked =
+            v.Role == GroundVehicleRole.AirStartUnit ||
+            (s is { PersistentUntilDeparture: true } &&
+                (!t.DeparturePrepStarted ||
+                    (v.Role ==
+                        GroundVehicleRole.GroundPowerUnit &&
+                        !t.GpuReleaseStarted)));
         if (v.Phase == VehiclePhase.DrivingIn)
         {
             if (DriveTowards(v, v.TargetLat, v.TargetLon, dt,
@@ -1131,7 +1546,7 @@ public sealed class GroundHandlingManager
             if (s != null && countElapsed)
                 s.ElapsedSec = Math.Min(s.DurationSec,
                     s.ElapsedSec + dt);
-            if (done && v.Anim01 >= 1)
+            if (done && v.Anim01 >= 1 && !holdDocked)
             {
                 v.Phase = VehiclePhase.Withdrawing;
                 _logger.LogInformation(
@@ -1156,7 +1571,8 @@ public sealed class GroundHandlingManager
                 v.HeadingDeg, v.SpeedMps,
                 v.Role == GroundVehicleRole.Catering
                     ? v.Anim01 : 0,
-                v.Role == GroundVehicleRole.BaggageLoader
+                v.Role is GroundVehicleRole.BaggageLoader or
+                    GroundVehicleRole.UldLoader
                     ? v.Anim01 : 0,
                 v.Role == GroundVehicleRole.BoardingStairs
                     ? v.Anim01 : 0,
@@ -1194,7 +1610,8 @@ public sealed class GroundHandlingManager
         return false;
     }
 
-    private void WithdrawAll(Turnaround t, bool immediate)
+    private void WithdrawAll(Turnaround t, bool immediate,
+        bool cullOnly = false)
     {
         foreach (var s in t.Services)
             if (s.Vehicle is { Spawned: true } v)
@@ -1213,12 +1630,42 @@ public sealed class GroundHandlingManager
             if (extra.Spawned) _sim.RemoveGroundVehicle(extra.Key);
             _extraVehicles.Remove(t.Key);
         }
-        foreach (var s in t.Services)
-            if (s.State != GroundServiceState.Done)
+        if (t.AsuVehicle is { Spawned: true } asu)
+        {
+            _sim.RemoveGroundVehicle(asu.Key);
+            asu.Spawned = false;
+            asu.Phase = VehiclePhase.Gone;
+        }
+        if (!cullOnly)
+        {
+            // Real teardown (state change / delete / reset):
+            // disconnect jetway and close doors so nothing is
+            // left attached to a departing/deleted aircraft.
+            // Bubble culling skips this: logical connections
+            // survive, only visuals despawn.
+            var m = t.Aircraft;
+            if (t.JetwayConnected && m.ObjectId is { } oid)
             {
-                s.Vehicle = null;
-                s.VehicleSpawned = false;
+                t.JetwayConnected = false;
+                _sim.ToggleJetway(oid);
             }
+            if (t.DoorsToggled && m.ObjectId is { } doid)
+            {
+                t.DoorsToggled = false;
+                _sim.ToggleAircraftExit(doid, 0);
+                _sim.ToggleAircraftExit(doid, 2);
+            }
+            m.SetGroundPowerConnected(false);
+            t.AsuVehicle = null;
+            t.AsuSpawned = false;
+        }
+        foreach (var s in t.Services)
+        {
+            // Persistent equipment respawns on bubble re-entry
+            // even when its connect service is already Done.
+            s.Vehicle = null;
+            s.VehicleSpawned = false;
+        }
         t.VehiclesSpawned = false;
     }
 

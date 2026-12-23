@@ -153,6 +153,21 @@ public class AircraftManager
             _logger.LogWarning("🧭 Flight plan warning: {Warning}", warning);
     }
     private int _lastLightMask = -1;
+    // Test 153 stand power sequence: GPU connects before engine
+    // shutdown; APU (or ASU when the APU is inop) comes online
+    // before the GPU is finally disconnected for pushback.
+    private bool _enginesRunning;
+    private bool _apuRunning;
+    private bool _groundPowerConnected;
+    private bool _shutdownAtStand;
+    public bool EnginesRunning
+    { get { lock (_sync) return _enginesRunning; } }
+    public bool ApuRunning
+    { get { lock (_sync) return _apuRunning; } }
+    public bool GroundPowerConnected
+    { get { lock (_sync) return _groundPowerConnected; } }
+    public bool ShutdownAtStand
+    { get { lock (_sync) return _shutdownAtStand; } }
     private bool _rolloutSystemsSent;
     private double _rolloutDecelKtS = 3.5; // autobrake LOW; raised on short runways
     private double _groundAltitudeFt = 14.0;
@@ -532,6 +547,8 @@ public class AircraftManager
         FreezeAlt = 11,
         FreezeAtt = 12,
         EngineAutoStart = 13,
+        EngineAutoShutdown = 14,
+        ApuStarter = 39,
         LandingLights = 22,
         StrobeLights = 23,
         BeaconLights = 24,
@@ -774,6 +791,8 @@ public class AircraftManager
         {
             if (_takenOver) return;
             _takenOver = true;
+            _enginesRunning = true;
+            _shutdownAtStand = false;
         }
         _simConnect.Enqueue(sc =>
         {
@@ -808,6 +827,8 @@ public class AircraftManager
             sc.MapClientEventToSimEvent(ClientEvent.FreezeAlt, "FREEZE_ALTITUDE_SET");
             sc.MapClientEventToSimEvent(ClientEvent.FreezeAtt, "FREEZE_ATTITUDE_SET");
             sc.MapClientEventToSimEvent(ClientEvent.EngineAutoStart, "ENGINE_AUTO_START");
+            sc.MapClientEventToSimEvent(ClientEvent.EngineAutoShutdown, "ENGINE_AUTO_SHUTDOWN");
+            sc.MapClientEventToSimEvent(ClientEvent.ApuStarter, "APU_STARTER");
             sc.MapClientEventToSimEvent(ClientEvent.LandingLights, "LANDING_LIGHTS_SET");
             sc.MapClientEventToSimEvent(ClientEvent.StrobeLights, "STROBES_SET");
             sc.MapClientEventToSimEvent(ClientEvent.BeaconLights, "BEACON_LIGHTS_SET");
@@ -841,6 +862,8 @@ public class AircraftManager
             sc.AddClientEventToNotificationGroup(EventGroup.Highest, ClientEvent.FreezeAlt, false);
             sc.AddClientEventToNotificationGroup(EventGroup.Highest, ClientEvent.FreezeAtt, false);
             sc.AddClientEventToNotificationGroup(EventGroup.Highest, ClientEvent.EngineAutoStart, false);
+            sc.AddClientEventToNotificationGroup(EventGroup.Highest, ClientEvent.EngineAutoShutdown, false);
+            sc.AddClientEventToNotificationGroup(EventGroup.Highest, ClientEvent.ApuStarter, false);
             sc.SetNotificationGroupPriority(EventGroup.Highest, SimConnect.SIMCONNECT_GROUP_PRIORITY_HIGHEST);
 
             sc.AddToDataDefinition(DataDefinition.GroundPosition, "PLANE LATITUDE", "degrees", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
@@ -1089,6 +1112,87 @@ public class AircraftManager
         _simConnect.Enqueue(sc => sc.TransmitClientEvent(objectId.Value, ev,
             value, EventGroup.Highest, SIMCONNECT_EVENT_FLAG.GROUPID_IS_PRIORITY));
         _logger.LogInformation("⚙ {What} -> {Value}", what, value);
+    }
+
+    /// GPU cable state, owned by GroundHandlingManager. The
+    /// aircraft never shuts down before this is true.
+    public void SetGroundPowerConnected(bool connected)
+    {
+        lock (_sync)
+        {
+            if (_groundPowerConnected == connected) return;
+            _groundPowerConnected = connected;
+        }
+        _logger.LogInformation(
+            "🔌 GPU {State} {Callsign}",
+            connected ? "connected" : "disconnected", Callsign);
+    }
+
+    /// Marshaller stop complete + chocks + GPU connected:
+    /// engines off and every external light off. Idempotent.
+    /// AI models may ignore ENGINE_AUTO_SHUTDOWN; the logical
+    /// state and light mask still follow the sequence.
+    public void ShutdownEnginesAndLightsAtStand()
+    {
+        lock (_sync)
+        {
+            if (_shutdownAtStand) return;
+            if (!_groundPowerConnected)
+            {
+                _logger.LogWarning(
+                    "🔌 Shutdown refused {Callsign}: GPU not " +
+                    "connected yet", Callsign);
+                return;
+            }
+            _shutdownAtStand = true;
+            _enginesRunning = false;
+            _apuRunning = false;
+        }
+        SendSystemEvent(ClientEvent.EngineAutoShutdown, 0,
+            "ENGINE_AUTO_SHUTDOWN");
+        // Automatic mask covers nav/beacon/strobe/landing/
+        // taxi/logo; kill the rest explicitly too.
+        foreach (var light in new[]
+                 {
+                     AircraftLight.Wing, AircraftLight.Cabin,
+                     AircraftLight.Recognition,
+                     AircraftLight.Panel
+                 })
+            SetLight(light, false);
+        _logger.LogInformation(
+            "🔌 {Callsign} parked: engines off, lights off, " +
+            "on GPU power", Callsign);
+    }
+
+    /// APU start before GPU disconnect / pushback.
+    public void StartApu()
+    {
+        lock (_sync)
+        {
+            if (_apuRunning) return;
+            _apuRunning = true;
+        }
+        SendSystemEvent(ClientEvent.ApuStarter, 1, "APU_STARTER");
+        _logger.LogInformation(
+            "🔌 APU starting {Callsign}", Callsign);
+    }
+
+    /// Engine start for departure (APU bleed normally, ASU air
+    /// when the APU is inop). Beacon comes on with the start.
+    public void StartEnginesForDeparture(bool viaAirStartUnit)
+    {
+        lock (_sync)
+        {
+            if (_enginesRunning && !_shutdownAtStand) return;
+            _enginesRunning = true;
+            _shutdownAtStand = false;
+        }
+        SendSystemEvent(ClientEvent.EngineAutoStart, 0,
+            "ENGINE_AUTO_START");
+        _logger.LogInformation(
+            "🔌 Engines starting {Callsign} ({Source}), " +
+            "beacon on", Callsign,
+            viaAirStartUnit ? "ASU air, APU inop" : "APU bleed");
     }
 
     public void SetGear(bool down)
@@ -2178,7 +2282,10 @@ public class AircraftManager
         if (!_takenOver || UseLiveTrafficBridge) return;
         var mask = _state switch
         {
-            AircraftState.Parked => 1,
+            // Test 153: parked on GPU after shutdown = dark;
+            // departure engine start = nav + beacon + logo.
+            AircraftState.Parked => _shutdownAtStand ? 0
+                : _enginesRunning ? 1 | 2 | 32 : 1,
             AircraftState.TaxiOut or AircraftState.TaxiIn or
             AircraftState.MarshallerGuidance or
             AircraftState.RunwayExit or AircraftState.AwaitingStand or
@@ -2191,7 +2298,7 @@ public class AircraftManager
             AircraftState.Landing or AircraftState.GoAround => 1 | 2 | 4 | 8 | 32,
             AircraftState.Rollout or AircraftState.RejectedTakeoff => 1 | 2 | 16 | 32,
             AircraftState.Pushback or AircraftState.Towing => 1 | 2 | 32,
-            AircraftState.Complete => 1,
+            AircraftState.Complete => _shutdownAtStand ? 0 : 1,
             _ => 0
         };
         if (mask == _lastLightMask) return;
@@ -4034,6 +4141,10 @@ public class AircraftManager
             _marshallerStand = null;
             _followMeActive = false;
             _wingwalkerHold = false;
+            _enginesRunning = false;
+            _apuRunning = false;
+            _groundPowerConnected = false;
+            _shutdownAtStand = false;
             ArrivalStandPose = null;
         }
 

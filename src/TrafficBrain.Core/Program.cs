@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 152;
+    private const int TestNumber = 153;
 
     private static SimConnectClient? _simConnect;
     private static GroundHandlingManager? _groundHandling;
@@ -248,7 +248,9 @@ public partial class ProgramH4
                 GroundVehicleCatalog.Shared.Load(communityRoots,
                     System.IO.Path.Combine(
                         AppDomain.CurrentDomain.BaseDirectory,
-                        "ground-vehicles-cache.json")));
+                        // v153: new roles (ACU/ASU/cobus/ULD/
+                        // chocks) force a fresh GSX scan.
+                        "ground-vehicles-cache-v153.json")));
             var firstManager = new AircraftManager(
                 loggerFactory.CreateLogger<AircraftManager>(), _simConnect, _nextRequestOffset);
             _nextRequestOffset += 10;
@@ -299,11 +301,7 @@ public partial class ProgramH4
                     _simConnect.UpdateFireTrucks(simTime);
                     _simConnect.UpdateTugs(simTime);
                     _groundHandling?.Update(simTime, fleet,
-                        _userPosition,
-                        m => _parkings?.Any(pk =>
-                            pk.HasJetway &&
-                            StandNameOf(pk) == m.OriginStand)
-                            ?? false,
+                        _userPosition, StandHasJetway,
                         // Test 152 guidance environment.
                         _simEnvReceived
                             ? _simVisibilityMeters : 10000,
@@ -319,7 +317,11 @@ public partial class ProgramH4
                                 ? null
                                 : (pk.Latitude, pk.Longitude,
                                     pk.Heading);
-                        });
+                        },
+                        // Test 153 weather rules (deice/ACU).
+                        _simEnvReceived
+                            ? _simTemperatureC : null,
+                        _simPrecipState);
                 }
                 else
                     // Bridge mode: keep the JSON snapshot fresh while
@@ -563,11 +565,11 @@ public partial class ProgramH4
             {
                 var m = _aircraftManager;
                 if (m == null || _groundHandling == null) return;
-                var jetway = _parkings?.Any(pk =>
-                    pk.HasJetway &&
-                    StandNameOf(pk) == m.OriginStand) ?? false;
+                var jetway = StandHasJetway(m);
                 var ok = _groundHandling.StartFullTurnaround(
-                    m, jetway, _simTemperatureC, _simPrecipState);
+                    m, jetway,
+                    _simEnvReceived ? _simTemperatureC : null,
+                    _simPrecipState);
                 statusText.Text += ok
                     ? $"\n\n🧰 FULL TURNAROUND {m.Callsign}: " +
                       "servicios GSX/nativos en orden, deicing " +
@@ -2321,6 +2323,9 @@ public partial class ProgramH4
                 Number = spot.Number,
                 Suffix = ParkingNameText(spot.Suffix),
                 Radius = spot.RadiusMeters,
+                // Facility Data gives no jetway flag: GATE_*
+                // parking types are the jetway stands (Test 153).
+                HasJetway = spot.Type is 8 or 9 or 10 or 15,
                 Heading = spot.Heading,
                 Latitude = spot.Latitude,
                 Longitude = spot.Longitude
@@ -3574,6 +3579,15 @@ public partial class ProgramH4
 
     private static string StandNameOf(Parking pk) =>
         $"{pk.Name ?? "stand"} {pk.Number}{pk.Suffix}".Trim();
+
+    /// Jetway stand for this aircraft: HasJetway / GATE_* type,
+    /// matched by arrival ParkingId first, stand name second.
+    private static bool StandHasJetway(AircraftManager m) =>
+        _parkings?.Any(pk =>
+            (pk.HasJetway ||
+                (pk.Type?.StartsWith("GATE") ?? false)) &&
+            (pk.ParkingId == m.ArrivalParkingId ||
+                StandNameOf(pk) == m.OriginStand)) ?? false;
 
     private static (double X, double Y) ToWorldMeters(double lat, double lon)
     {
