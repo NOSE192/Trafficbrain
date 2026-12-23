@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 130;
+    private const int TestNumber = 131;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -87,6 +87,13 @@ public partial class ProgramH4
     private static double _simWindVelocityKt;
     private static double _simTemperatureC;
     private static double _simLocalTimeSeconds;
+    // ONE runway configuration per airport (Test 131): every moving
+    // spawn uses this end, never the nearest or the dropdown.
+    private static (string Name,double Lat,double Lon,double Heading,double Length)? _activeRunway;
+    private static string _activeRunwayAirport = "";
+    private static string _runwayCandidate = "";
+    private static DateTime _runwayCandidateSince;
+    private static DateTime _runwayEvalAt;
 
     // Map state: world coordinates are metres east/north of the airport
     // reference point, with Y negated so north is up on the canvas.
@@ -277,6 +284,8 @@ public partial class ProgramH4
                 _simWindVelocityKt = e.WindVelocityKt;
                 _simTemperatureC = e.TemperatureC;
                 _simLocalTimeSeconds = e.LocalTimeSeconds;
+                if (_runwayEnds.Count > 0 && (DateTime.UtcNow-_runwayEvalAt).TotalSeconds>5)
+                { _runwayEvalAt=DateTime.UtcNow; SelectRunwayInUse(new AircraftInstance(AircraftTypeProfile.A320Neo, FlightLoad.Random(AircraftTypeProfile.A320Neo,new Random(),300))); }
                 foreach (var m in _fleet.ToArray())
                 {
                     m.WindDirectionDeg = e.WindDirectionDeg;
@@ -1312,7 +1321,7 @@ public partial class ProgramH4
                     Parking? Stand)? route = null;
                 var rwySel = SelectRunwayInUse(aircraft);
                 var bestJointScore = double.MaxValue;
-                foreach (var candidate in _runwayEnds)
+                foreach (var candidate in new[]{SelectRunwayInUse(aircraft)})
                 {
                     var windFrom = _aircraftManager?.WindDirectionDeg ?? 270;
                     var windKt = _aircraftManager?.WindSpeedKt ?? 0;
@@ -1504,7 +1513,8 @@ public partial class ProgramH4
                     FlightLoad.Random(AircraftTypeProfile.A320Neo,
                                       new Random(), sectorKm: 300));
                 Log.Information("🧾 Load sheet: {Sheet}", aircraft.LoadSheet());
-                var route = FindTestTaxiRoute(_taxiGraph, aircraft);
+                var taxiRwy = SelectRunwayInUse(aircraft);
+                var route = FindTestTaxiRoute(_taxiGraph, aircraft, taxiRwy.Lat, taxiRwy.Lon, taxiRwy.Heading);
                 if (route == null)
                 {
                     statusText.Text += "\n\nNo parking -> hold-short route found. " +
@@ -1547,7 +1557,7 @@ public partial class ProgramH4
                     return;
                 }
 
-                var rwy = _runwayEnds[Math.Clamp(runwayCombo.SelectedIndex, 0, _runwayEnds.Count - 1)];
+                var rwy = SelectRunwayInUse(new AircraftInstance(AircraftTypeProfile.A320Neo, FlightLoad.Random(AircraftTypeProfile.A320Neo,new Random(),300)));
                 // Queue the spawn itself while the runway is busy:
                 // spawning first and holding meant the second
                 // aircraft sat ON the threshold, stacked on the
@@ -1620,7 +1630,7 @@ public partial class ProgramH4
                     return;
                 }
 
-                var rwy = _runwayEnds[Math.Clamp(runwayCombo.SelectedIndex, 0, _runwayEnds.Count - 1)];
+                var rwy = SelectRunwayInUse(new AircraftInstance(AircraftTypeProfile.A320Neo, FlightLoad.Random(AircraftTypeProfile.A320Neo,new Random(),300)));
                 var arrivalsAhead = ArrivalsAhead();
                 var finalDistanceM = 5000 + arrivalsAhead * 2500.0;
                 var (spawnLat, spawnLon) = OffsetMeters(rwy.Lat, rwy.Lon, rwy.Heading, -finalDistanceM);
@@ -1810,9 +1820,7 @@ public partial class ProgramH4
 
                 // Runway occupancy: another fleet aircraft near the
                 // selected runway threshold/centreline blocks landing.
-                var selRwy = _runwayEnds.Count > 0
-                    ? _runwayEnds[Math.Clamp(runwayCombo.SelectedIndex, 0, _runwayEnds.Count - 1)]
-                    : default;
+                var selRwy = _activeRunway ?? (_runwayEnds.Count > 0 ? _runwayEnds[0] : default);
                 foreach (var m in _fleet)
                 {
                     m.RunwayOccupied = UserOnRunway(selRwy) || _fleet.Any(other =>
@@ -3103,50 +3111,95 @@ public partial class ProgramH4
         return number.ToString("D2");
     }
 
-    // Runway-in-use selection like a real airport: into-wind first,
-    // crosswind/tailwind inside type limits, length enough for the
-    // takeoff and landing distance at this flight's weight; longest
-    // suitable runway wins in calm wind.
+    // ONE runway configuration per airport (Test 131, FAA JO
+    // 7110.65 3-5-1 / ICAO PANS-ATM 7.2): best into-wind end, kept
+    // with hysteresis. Calm <5 kt keeps current; change only if
+    // current is outside tail/cross limits or a better end is
+    // sustained 120 s (gusts never flip the airport).
     private static (string Name, double Lat, double Lon, double Heading,
         double Length) SelectRunwayInUse(AircraftInstance aircraft)
     {
-        var manager = _fleet.FirstOrDefault();
-        var windDir = manager?.WindDirectionDeg ?? 270;
-        var windKt = (manager?.WindSpeedKt ?? 0) +
-                     (manager?.WindGustKt ?? 0);
-        var required = Math.Max(
-            aircraft.RequiredTakeoffDistanceMeters,
-            aircraft.RequiredLandingDistanceMeters);
-        var best = _runwayEnds[0];
-        var bestScore = double.MinValue;
-        foreach (var rwy in _runwayEnds)
+        var windDir = _simEnvReceived ? _simWindDirectionDeg : 270;
+        var windKt = _simEnvReceived ? _simWindVelocityKt : 0;
+        (double Head,double Cross) Comp((string,double,double,double,double) r){
+          var rel=(windDir-r.Item4)*Math.PI/180.0;
+          return (windKt*Math.Cos(rel), Math.Abs(windKt*Math.Sin(rel))); }
+        var best=_runwayEnds.OrderByDescending(r=>Comp(r).Head-Comp(r).Cross*0.2).First();
+        if (_activeRunway==null || _activeRunwayAirport!=_airportIdent ||
+            !_runwayEnds.Any(r=>r.Name==_activeRunway.Value.Name))
         {
-            var rel = (windDir - rwy.Heading) * Math.PI / 180.0;
-            var headwind = windKt * Math.Cos(rel);
-            var crosswind = Math.Abs(windKt * Math.Sin(rel));
-            var lengthM = rwy.Length > 6000
-                ? rwy.Length * 0.3048 : rwy.Length;
-            var score = headwind * 10.0 - crosswind * 2.0 +
-                        lengthM / 100.0;
-            if (-headwind > aircraft.Type.MaxTailwindKts) score -= 1000;
-            if (crosswind > aircraft.Type.MaxCrosswindKts) score -= 1000;
-            if (lengthM < required) score -= 1000;
-            Log.Information(
-                "🛫 RWY {Designator}: head {Head:F0} kt, cross " +
-                "{Cross:F0} kt, {Length:F0} m (needs {Required:F0} m), " +
-                "score {Score:F0}",
-                RunwayDesignator(rwy), headwind, crosswind, lengthM,
-                required, score);
-            if (score > bestScore)
+            _activeRunway=best; _activeRunwayAirport=_airportIdent;
+            Log.Information("🛫 Runway in use: RWY {D} (wind {Dir:F0}°/{Kt:F0} kt) — configuración única",
+                RunwayDesignator(best),windDir,windKt);
+            return best;
+        }
+        var cur=_activeRunway.Value; var cc=Comp(cur);
+        bool outside = -cc.Head>aircraft.Type.MaxTailwindKts || cc.Cross>aircraft.Type.MaxCrosswindKts;
+        bool better = best.Name!=cur.Name && Comp(best).Head-cc.Head>5;
+        if (windKt>=5 && (outside||better))
+        {
+            if (_runwayCandidate!=best.Name){_runwayCandidate=best.Name;_runwayCandidateSince=DateTime.UtcNow;}
+            if (outside || (DateTime.UtcNow-_runwayCandidateSince).TotalSeconds>=120)
             {
-                bestScore = score;
-                best = rwy;
+                Log.Warning("🛫 CAMBIO DE PISTA EN USO: RWY {Old} -> RWY {New} (wind {Dir:F0}°/{Kt:F0} kt)",
+                    RunwayDesignator(cur),RunwayDesignator(best),windDir,windKt);
+                _activeRunway=best; _runwayCandidate="";
+                ApplyRunwayChange(best);
+                return best;
+            }
+        } else _runwayCandidate="";
+        return cur;
+    }
+
+    // Transition on runway change: final goes around and
+    // re-sequences to the new end; taxi-out re-routes to the new
+    // holding; line-up waits; takeoff roll and rollout continue.
+    private static void ApplyRunwayChange(
+        (string Name,double Lat,double Lon,double Heading,double Length) rwy)
+    {
+        foreach (var m in _fleet.ToArray())
+        {
+            var st=m.GetState();
+            switch(st)
+            {
+              case AircraftManager.AircraftState.Final:
+              case AircraftManager.AircraftState.FinalApproach:
+                m.SetRunwayAxis(rwy.Lat,rwy.Lon,rwy.Heading,rwy.Length);
+                m.StartGoAround("runway change"); break;
+              case AircraftManager.AircraftState.Base:
+              case AircraftManager.AircraftState.Downwind:
+              case AircraftManager.AircraftState.Cruise:
+              case AircraftManager.AircraftState.GoAround:
+                m.SetRunwayAxis(rwy.Lat,rwy.Lon,rwy.Heading,rwy.Length); break;
+              case AircraftManager.AircraftState.TaxiOut:
+              case AircraftManager.AircraftState.HoldingShort:
+                m.SetRunwayAxis(rwy.Lat,rwy.Lon,rwy.Heading,rwy.Length);
+                RerouteTaxiToRunway(m,rwy); break;
+              case AircraftManager.AircraftState.LineUp:
+                m.SetRunwayAxis(rwy.Lat,rwy.Lon,rwy.Heading,rwy.Length);
+                Log.Information("✋ {C} en line-up espera nueva configuración RWY {D}",m.Callsign,RunwayDesignator(rwy)); break;
+              default:
+                Log.Information("🛫 {C} en {S} continúa (cambio de pista no le afecta)",m.Callsign,st); break;
             }
         }
-        Log.Information(
-            "🛫 Runway in use: RWY {Designator} (wind {Dir:F0}°/" +
-            "{Kt:F0} kt)", RunwayDesignator(best), windDir, windKt);
-        return best;
+    }
+
+    private static void RerouteTaxiToRunway(AircraftManager m,
+        (string Name,double Lat,double Lon,double Heading,double Length) rwy)
+    {
+        if(_taxiGraph==null) return;
+        var pos=m.GetPosition();
+        var start=_taxiGraph.Nodes.OrderBy(n=>PreparedTaxiGraph.DistanceMeters(pos.Lat,pos.Lon,n.Latitude,n.Longitude)).FirstOrDefault();
+        var hold=_taxiGraph.Nodes.Where(n=>n.NodeType=="HSND")
+          .OrderBy(n=>PreparedTaxiGraph.DistanceMeters(rwy.Lat,rwy.Lon,n.Latitude,n.Longitude)).FirstOrDefault();
+        if(start==null||hold==null) return;
+        var path=_taxiGraph.FindPathNodes(start.NodeId,hold.NodeId);
+        if(path==null||path.Count<2){Log.Warning("🧭 Sin re-ruta taxi a RWY {D} para {C}",RunwayDesignator(rwy),m.Callsign);return;}
+        m.SetTaxiPath(path);
+        var lineUp=BuildLineUpRoute(path,rwy,m.Profile);
+        m.SetLineUpPath(lineUp.Route);
+        DrawRoute(path); DrawLineUp(lineUp.Route);
+        Log.Information("🧭 {C} re-ruta taxi a holding RWY {D} ({N} nodos)",m.Callsign,RunwayDesignator(rwy),path.Count);
     }
 
     // Runway suitability for this flight at its actual weight: wind
