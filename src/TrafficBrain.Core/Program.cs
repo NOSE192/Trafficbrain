@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 128;
+    private const int TestNumber = 129;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -137,6 +137,11 @@ public partial class ProgramH4
     private static double _centerY;
     private static double _pixelsPerMeter = 0.05;
     private static bool _followAircraft = true;
+    // Jon's aircraft: followed by default; manual pan turns it off,
+    // double-click on the map turns it back on.
+    private static bool _followUser = true;
+    private static string _userStandText = "tu avión: sin posición";
+    private static (double Lat, double Lon, DateTime At)? _prevUserPos;
     private static bool _mapBuilt;
     private static Canvas? _tileLayer;
     private static readonly HashSet<string> _loadedTiles = new();
@@ -1738,9 +1743,16 @@ public partial class ProgramH4
             var dragStart = new System.Windows.Point();
             _mapCanvas.MouseLeftButtonDown += (s, e) =>
             {
+                if (e.ClickCount == 2)
+                {
+                    _followUser = true;
+                    DrawUserMarker();
+                    return;
+                }
                 dragging = true;
                 dragStart = e.GetPosition(_mapCanvas);
                 _followAircraft = false;
+                _followUser = false;
                 followCheckBox.IsChecked = false;
                 _mapCanvas.CaptureMouse();
             };
@@ -4179,6 +4191,63 @@ public partial class ProgramH4
             _userPosition.Value.Lat, _userPosition.Value.Lon);
         Canvas.SetLeft(_userMarker, ux - size / 2);
         Canvas.SetTop(_userMarker, uy - size / 2);
+        UpdateUserStand();
+        _userMarker.ToolTip = $"Tu avión · {_userStandText}";
+        if (_followUser)
+        {
+            _centerX += (ux - _centerX) * 0.35;
+            _centerY += (uy - _centerY) * 0.35;
+            ApplyMapTransform();
+        }
+    }
+
+    // Where is Jon parked? Nearest Facility parking when (nearly)
+    // stopped; speed from position delta (1 Hz user feed).
+    private static void UpdateUserStand()
+    {
+        if (!_userPosition.HasValue) return;
+        var (lat, lon) = _userPosition.Value;
+        var now = DateTime.UtcNow;
+        double speedKt = 0;
+        if (_prevUserPos is { } prev)
+        {
+            var dt = (now - prev.At).TotalSeconds;
+            if (dt > 0.2)
+            {
+                var m = Math.Sqrt(
+                    Math.Pow((lat - prev.Lat) * 111320.0, 2) +
+                    Math.Pow((lon - prev.Lon) * 111320.0 *
+                        Math.Cos(lat * Math.PI / 180.0), 2));
+                speedKt = m / dt * 1.944;
+            }
+        }
+        _prevUserPos = (lat, lon, now);
+        if (_parkings is not { Count: > 0 })
+        {
+            _userStandText = "tu avión: sin layout de aeropuerto";
+            return;
+        }
+        var best = _parkings
+            .Select(pk => (Pk: pk, M: Math.Sqrt(
+                Math.Pow((pk.Latitude - lat) * 111320.0, 2) +
+                Math.Pow((pk.Longitude - lon) * 111320.0 *
+                    Math.Cos(lat * Math.PI / 180.0), 2))))
+            .OrderBy(x => x.M).First();
+        var limit = Math.Max(60.0, (best.Pk.Radius ?? 0) + 25.0);
+        if (speedKt > 3.0)
+            _userStandText = $"tu avión: en movimiento ({speedKt:F0} kt)";
+        else if (best.M <= limit)
+        {
+            var name = $"{best.Pk.Name} {best.Pk.Number}{best.Pk.Suffix}"
+                .Trim();
+            _userStandText =
+                $"tu avión: stand {(name.Length > 0 ? name : best.Pk.Type)}" +
+                $" ({best.M:F0} m)";
+        }
+        else
+            _userStandText =
+                $"tu avión: parado, sin stand cercano " +
+                $"(más cercano {best.M:F0} m)";
     }
 
     // Auto-detect: nearest airport to Jon wins (<25 km). Retried

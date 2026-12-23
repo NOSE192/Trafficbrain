@@ -425,7 +425,12 @@ public class AircraftManager
     // AI-aircraft control surface deflections (radians, settable):
     // AILERON LEFT/RIGHT DEFLECTION, ELEVATOR DEFLECTION and RUDDER
     // DEFLECTION are the AI variants; the POSITION vars are user-only.
-    // GEAR CENTER STEER ANGLE animates the nose wheel.
+    // GEAR CENTER STEER ANGLE is NOT settable (MSFS 2024 SimVar docs,
+    // Aircraft Brake/Landing Gear Variables): it used to be the 5th
+    // datum here, so the sim rejected this write with DATA_ERROR on
+    // every visual frame for every taken-over aircraft (25,444 in
+    // Jon's Test 123 session). Do not re-add it; there is no settable
+    // nose-wheel steer SimVar for AI aircraft.
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
     private struct ControlSurfacesData
     {
@@ -433,7 +438,6 @@ public class AircraftManager
         public double AileronRight;
         public double Elevator;
         public double Rudder;
-        public double NoseWheelSteer;
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
@@ -648,7 +652,6 @@ public class AircraftManager
             sc.AddToDataDefinition(DataDefinition.ControlSurfaces, "AILERON RIGHT DEFLECTION", "radians", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
             sc.AddToDataDefinition(DataDefinition.ControlSurfaces, "ELEVATOR DEFLECTION", "radians", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
             sc.AddToDataDefinition(DataDefinition.ControlSurfaces, "RUDDER DEFLECTION", "radians", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
-            sc.AddToDataDefinition(DataDefinition.ControlSurfaces, "GEAR CENTER STEER ANGLE", "radians", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
             sc.RegisterDataDefineStruct<ControlSurfacesData>(DataDefinition.ControlSurfaces);
 
             // INITPOSITION is how an AI object is switched between ground
@@ -2590,7 +2593,8 @@ public class AircraftManager
 
         // Control surfaces follow the movement: ailerons against
         // bank/yaw, elevator with pitch rate, rudder with steering
-        // and de-crab, nose wheel with ground steering demand.
+        // and de-crab. (No nose-wheel datum: not settable, see
+        // ControlSurfacesData.)
         _pitchRateApprox = Approach(_pitchRateApprox,
             (_currentPitch - _previousPitch) / Math.Max(0.004, _lastDt),
             0.5);
@@ -2608,11 +2612,6 @@ public class AircraftManager
         var rudderDeg = airborne
             ? Math.Clamp(_yawRateDegSec * 5.0 - _crabDeg * 1.5, -25, 25)
             : Math.Clamp(_steeringInputDeg * 0.6 + checkPhase * 16.0, -25, 25);
-        var noseWheelDeg = airborne
-            ? 0.0
-            : Math.Clamp(_steeringInputDeg *
-                Math.Clamp(30.0 / Math.Max(10.0, _currentSpeedKts), 0.15, 1.0),
-                -65, 65);
         const double degToRad = Math.PI / 180.0;
         sc.SetDataOnSimObject(DataDefinition.ControlSurfaces, objectId,
             SIMCONNECT_DATA_SET_FLAG.DEFAULT, new ControlSurfacesData
@@ -2620,8 +2619,7 @@ public class AircraftManager
                 AileronLeft = aileronDeg * degToRad,
                 AileronRight = -aileronDeg * degToRad,
                 Elevator = elevatorDeg * degToRad,
-                Rudder = rudderDeg * degToRad,
-                NoseWheelSteer = noseWheelDeg * degToRad
+                Rudder = rudderDeg * degToRad
             });
 
         // Test 7 isolation: no velocity writes at all. The ~1 s
