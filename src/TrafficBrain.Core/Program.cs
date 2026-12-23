@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 141;
+    private const int TestNumber = 142;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -960,7 +960,8 @@ public partial class ProgramH4
 
             window.Content = mainGrid;
             AttachFinalShell(window, mainGrid, leftScroll, mapBorder, args,
-                resetButton, stopButton, icaoBox, icaoButton, fleetList);
+                resetButton, stopButton, icaoBox, icaoButton, fleetList,
+                followCheckBox);
 
             void SetPhaseButtonsEnabled(bool enabled)
             {
