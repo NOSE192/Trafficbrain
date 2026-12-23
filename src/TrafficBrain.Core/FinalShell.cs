@@ -43,7 +43,7 @@ public partial class ProgramH4
     private sealed record EngineControls(Button Reset, Button Pause,
         TextBox IcaoBox, Button IcaoButton, ListBox Fleet, CheckBox Follow);
 
-    private enum ShellPanel { None, Traffic, Airport, Log, Settings }
+    private enum ShellPanel { None, Traffic, Airport, Timetable, Log, Settings }
 
     private sealed class FinalShellController(Window window, Grid mainGrid,
         ScrollViewer testPanel, Grid mapHost, EngineControls engine)
@@ -52,6 +52,7 @@ public partial class ProgramH4
         private readonly ShellAirportView _airport = new();
         private readonly ShellLogView _logView = new();
         private readonly ShellSettingsView _settings = new();
+        private readonly ShellTimetableView _timetable = new();
         private readonly ShellWelcomeCard _welcome = new();
 
         private ShellPanel _panel = ShellPanel.None;
@@ -101,6 +102,7 @@ public partial class ProgramH4
         private Button _frameButton = null!;
         private Button _dimButton = null!;
         private Button _amdbButton = null!;
+        private Button _radarButton = null!;
         private readonly Border _pausedBadge = new();
         private readonly Border _scale = new();
         private readonly Border _scaleLine = new();
@@ -260,6 +262,7 @@ public partial class ProgramH4
             var top = new StackPanel { Margin = new Thickness(0, 8, 0, 0) };
             top.Children.Add(RailButton(ShellPanel.Traffic, ShellIcons.Plane, "Tráfico"));
             top.Children.Add(RailButton(ShellPanel.Airport, ShellIcons.Tower, "Aeropuerto"));
+            top.Children.Add(RailButton(ShellPanel.Timetable, ShellIcons.Clock, "Horarios"));
             top.Children.Add(RailButton(ShellPanel.Log, ShellIcons.Log, "Registro"));
             var settings = RailButton(ShellPanel.Settings, ShellIcons.Sliders, "Ajustes");
             var dock = new DockPanel();
@@ -538,6 +541,9 @@ public partial class ProgramH4
                 "Atenuar imagen satélite", () => _dimmed = !_dimmed);
             _amdbButton = Tool(ShellIcons.Grid, "map.amdb",
                 "Carta AMDB del aeropuerto", () => SetAmdbMode(!_amdbMode));
+            _radarButton = Tool(ShellIcons.Radar, "map.radar",
+                "Modo radar: anillos, final y punto GA",
+                () => SetRadarMode(!_radarMode));
             Tool(ShellIcons.Legend, "map.legend", "Mostrar u ocultar la leyenda", () =>
             {
                 if (_legend != null)
@@ -619,6 +625,7 @@ public partial class ProgramH4
             {
                 ShellPanel.Traffic => ("Tráfico", _traffic.Root, 340d),
                 ShellPanel.Airport => ("Aeropuerto", _airport.Root, 340d),
+                ShellPanel.Timetable => ("Horarios", _timetable.Root, 540d),
                 ShellPanel.Log => ("Registro en vivo", _logView.Root, 540d),
                 ShellPanel.Settings => ("Ajustes", _settings.Root, 340d),
                 _ => ("", null!, 0d)
@@ -838,6 +845,7 @@ public partial class ProgramH4
             if (_panel == ShellPanel.Airport)
                 _airport.Update(ident, _airportName, loaded, stands, runways);
             if (_panel == ShellPanel.Log) _logView.Update(_sessionLogPath);
+            if (_panel == ShellPanel.Timetable) _timetable.Update(BoardSnapshot());
             _airport.Form.Status = _message;
             _welcome.Form.Status = _message;
 
@@ -852,6 +860,9 @@ public partial class ProgramH4
             _dimButton.Tag = _dimmed ? "on" : null;
             _amdbButton.IsEnabled = loaded;
             _amdbButton.Tag = _amdbMode ? "on" : null;
+            _radarButton.IsEnabled = loaded;
+            _radarButton.Tag = _radarMode ? "on" : null;
+            UpdateRadarLayer();
             if (_tileLayer != null && !_amdbMode)
                 _tileLayer.Opacity = _dimmed ? 0.3 : 0.92;
             UpdateAmdbZones();

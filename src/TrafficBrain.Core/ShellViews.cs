@@ -719,3 +719,201 @@ internal sealed class ShellSettingsView
         });
     }
 }
+
+// --------------------------------------------------------------- timetable
+
+internal sealed record ShellBoardRow(
+    string Time, string Status, string Type, string Callsign,
+    string Place, string Stand, bool Predicted);
+
+internal sealed record ShellStandRow(
+    string Stand, IReadOnlyList<string> Chips);
+
+// Fixed timetable (Test 143): Llegadas / Partidas like an airport
+// board, plus the stand cronograma. No ATC yet: rows come from
+// the real fleet, or are marked PREVISTO from real stands.
+internal sealed class ShellTimetableView
+{
+    private readonly StackPanel _list = new()
+        { Margin = new Thickness(12, 4, 12, 12) };
+    private readonly TextBlock _note = ShellTheme.Label("", 11.5,
+        ShellTheme.Ink2);
+    private readonly Dictionary<string, Button> _tabs = new();
+    private string _tab = "arrivals";
+    private string _key = "";
+    private (List<ShellBoardRow> Arrivals, List<ShellBoardRow> Departures,
+        List<ShellStandRow> Stands, bool Predicted) _data =
+        (new(), new(), new(), true);
+
+    public FrameworkElement Root { get; }
+
+    public ShellTimetableView()
+    {
+        var tabRow = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Margin = new Thickness(12, 10, 12, 2)
+        };
+        foreach (var (id, label) in new[]
+                 {
+                     ("arrivals", "LLEGADAS"),
+                     ("departures", "PARTIDAS"),
+                     ("stands", "CRONOGRAMA")
+                 })
+        {
+            var button = ShellTheme.NewButton("S.Button", label,
+                $"board.{id}");
+            button.Margin = new Thickness(0, 0, 6, 0);
+            button.Click += (_, _) => { _tab = id; _key = ""; Render(); };
+            _tabs[id] = button;
+            tabRow.Children.Add(button);
+        }
+        _note.Margin = new Thickness(14, 6, 14, 2);
+        _note.TextWrapping = TextWrapping.Wrap;
+        var dock = new DockPanel();
+        DockPanel.SetDock(tabRow, Dock.Top);
+        dock.Children.Add(tabRow);
+        DockPanel.SetDock(_note, Dock.Top);
+        dock.Children.Add(_note);
+        dock.Children.Add(new ScrollViewer
+        {
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Content = _list
+        });
+        Root = ShellTheme.Isolate(dock);
+    }
+
+    public void Update(
+        (List<ShellBoardRow> Arrivals, List<ShellBoardRow> Departures,
+            List<ShellStandRow> Stands, bool Predicted) data)
+    {
+        _data = data;
+        Render();
+    }
+
+    private void Render()
+    {
+        foreach (var (id, button) in _tabs)
+            button.Tag = id == _tab ? "on" : null;
+        _note.Text = _data.Predicted
+            ? "Tablero previsto desde stands reales: aún no hay ATC ni planificador de vuelos."
+            : "Vuelos reales de TrafficBrain. Con ATC, este tablero planificará la secuencia.";
+        var key = _tab + "|" + string.Join(";",
+            (_tab == "arrivals" ? _data.Arrivals
+                : _tab == "departures" ? _data.Departures
+                : new List<ShellBoardRow>())
+            .Select(r => $"{r.Time}{r.Callsign}{r.Status}{r.Stand}")) +
+            (_tab == "stands"
+                ? string.Join(";", _data.Stands.Select(s =>
+                    s.Stand + string.Join(",", s.Chips)))
+                : "");
+        if (key == _key) return;
+        _key = key;
+        _list.Children.Clear();
+        if (_tab == "stands") RenderStands();
+        else RenderBoard(_tab == "arrivals"
+            ? _data.Arrivals : _data.Departures);
+    }
+
+    private void RenderBoard(List<ShellBoardRow> rows)
+    {
+        if (rows.Count == 0)
+        {
+            _list.Children.Add(ShellTheme.Label(
+                "Sin vuelos en esta lista todavía.", 12.5,
+                ShellTheme.Ink2));
+            return;
+        }
+        foreach (var r in rows)
+        {
+            var grid = new Grid { Margin = new Thickness(12, 9, 12, 9) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition
+                { Width = GridLength.Auto });
+            grid.ColumnDefinitions.Add(new ColumnDefinition());
+            grid.ColumnDefinitions.Add(new ColumnDefinition
+                { Width = GridLength.Auto });
+            for (var i = 0; i < 2; i++)
+                grid.RowDefinitions.Add(new RowDefinition
+                    { Height = GridLength.Auto });
+            void Place(FrameworkElement el, int row, int col,
+                bool right = false)
+            {
+                Grid.SetRow(el, row);
+                Grid.SetColumn(el, col);
+                if (right) el.HorizontalAlignment =
+                    HorizontalAlignment.Right;
+                grid.Children.Add(el);
+            }
+            var time = ShellTheme.Label(r.Time, 19,
+                font: ShellTheme.Display);
+            time.Margin = new Thickness(0, 0, 14, 0);
+            Place(time, 0, 0);
+            Place(ShellTheme.Label(r.Status, 12, ShellTheme.Ok,
+                bold: true), 0, 1);
+            Place(ShellTheme.Label(r.Type, 13, ShellTheme.Ink2,
+                font: ShellTheme.Display), 0, 2, right: true);
+            var place = ShellTheme.Label(
+                $"{(_tab == "arrivals" ? "ORIGEN" : "DESTINO")}: {r.Place}",
+                12, ShellTheme.Warn);
+            place.Margin = new Thickness(0, 3, 0, 0);
+            Place(place, 1, 1);
+            var callsign = ShellTheme.Label(r.Callsign, 17, bold: true,
+                font: ShellTheme.Display);
+            callsign.Margin = new Thickness(0, 2, 0, 0);
+            Place(callsign, 1, 2, right: true);
+            _list.Children.Add(new Border
+            {
+                Background = ShellTheme.Raised,
+                BorderBrush = ShellTheme.Line,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(6),
+                Margin = new Thickness(0, 0, 0, 6),
+                Child = grid
+            });
+        }
+    }
+
+    private void RenderStands()
+    {
+        if (_data.Stands.Count == 0)
+        {
+            _list.Children.Add(ShellTheme.Label(
+                "Sin stands cargados todavía.", 12.5, ShellTheme.Ink2));
+            return;
+        }
+        foreach (var s in _data.Stands)
+        {
+            var row = new DockPanel
+                { Margin = new Thickness(0, 0, 0, 4) };
+            var stand = new Border
+            {
+                Width = 92, Background = ShellTheme.Chrome,
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(10, 8, 10, 8),
+                Margin = new Thickness(0, 0, 8, 0),
+                Child = ShellTheme.Label($"Stand {s.Stand}", 12.5,
+                    bold: true)
+            };
+            DockPanel.SetDock(stand, Dock.Left);
+            row.Children.Add(stand);
+            var chips = new WrapPanel();
+            if (s.Chips.Count == 0)
+                chips.Children.Add(ShellTheme.Label("Libre", 12,
+                    ShellTheme.Ink3));
+            foreach (var chip in s.Chips)
+                chips.Children.Add(new Border
+                {
+                    Background = ShellTheme.Raised,
+                    BorderBrush = ShellTheme.Line,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(6),
+                    Padding = new Thickness(10, 7, 10, 7),
+                    Margin = new Thickness(0, 0, 6, 4),
+                    Child = ShellTheme.Label(chip, 12,
+                        font: ShellTheme.Display)
+                });
+            row.Children.Add(chips);
+            _list.Children.Add(row);
+        }
+    }
+}

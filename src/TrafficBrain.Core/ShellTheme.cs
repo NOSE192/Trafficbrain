@@ -602,4 +602,8 @@ internal static class ShellIcons
         "M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2z M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2";
     public const string ChevronDown = "M6 9l6 6 6-6";
     public const string North = "M12 3l6 16-6-4-6 4z";
+    public const string Radar =
+        "M12 12h.01 M5.6 5.6a9 9 0 1 0 12.8 0 M8.5 8.5a5 5 0 1 0 7 0 M12 12 19 5";
+    public const string Clock =
+        "M12 21a9 9 0 1 0 0-18a9 9 0 1 0 0 18 M12 7v5l3 2";
 }
