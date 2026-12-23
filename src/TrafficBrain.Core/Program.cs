@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 145;
+    private const int TestNumber = 146;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -330,6 +330,9 @@ public partial class ProgramH4
                 {
                     m.WindDirectionDeg = e.WindDirectionDeg;
                     m.WindSpeedKt = e.WindVelocityKt;
+                    // Test 146: OAT+QNH feed density/performance.
+                    m.OutsideAirTempC = e.TemperatureC;
+                    m.QnhHpa = e.QnhHpa;
                 }
                 // Siren volume follows the user live (Test 108
                 // baked it once at the click, so walking away
@@ -1224,6 +1227,11 @@ public partial class ProgramH4
                     manager.WindSpeedKt = _fleet[0].WindSpeedKt;
                     manager.WindGustKt = _fleet[0].WindGustKt;
                 }
+                if (_simEnvReceived)
+                {
+                    manager.OutsideAirTempC = _simTemperatureC;
+                    manager.QnhHpa = _simQnhHpa;
+                }
                 manager.RegisterDataDefinitions();
                 _fleet.Add(manager);
                 _selectedAircraft = _fleet.Count - 1;
@@ -1379,57 +1387,59 @@ public partial class ProgramH4
                 // across the transverse runway from the far stands.
                 (List<TaxiNode> Path, TaxiNode Start, TaxiNode End,
                     Parking? Stand)? route = null;
-                var rwySel = SelectRunwayInUse(aircraft);
-                var bestJointScore = double.MaxValue;
-                foreach (var candidate in new[]{SelectRunwayInUse(aircraft)})
+                // Single active configuration (Test 131): only the
+                // runway in use is evaluated. The old joint-scoring
+                // loop over a one-element array (and a second
+                // SelectRunwayInUse call) was dead structure
+                // (Test 146); scoring/log kept for diagnosis.
+                var candidate = SelectRunwayInUse(aircraft);
+                var rwySel = candidate;
+                var windFrom = _aircraftManager?.WindDirectionDeg ?? 270;
+                var windKt = _aircraftManager?.WindSpeedKt ?? 0;
+                var rel = (windFrom - candidate.Heading) *
+                          Math.PI / 180.0;
+                var head = windKt * Math.Cos(rel);
+                var cross = Math.Abs(windKt * Math.Sin(rel));
+                if (-head <= aircraft.Type.MaxTailwindKts &&
+                    cross <= aircraft.Type.MaxCrosswindKts &&
+                    candidate.Length >=
+                        aircraft.RequiredTakeoffDistanceMeters)
                 {
-                    var windFrom = _aircraftManager?.WindDirectionDeg ?? 270;
-                    var windKt = _aircraftManager?.WindSpeedKt ?? 0;
-                    var rel = (windFrom - candidate.Heading) *
-                              Math.PI / 180.0;
-                    var head = windKt * Math.Cos(rel);
-                    var cross = Math.Abs(windKt * Math.Sin(rel));
-                    if (-head > aircraft.Type.MaxTailwindKts ||
-                        cross > aircraft.Type.MaxCrosswindKts ||
-                        candidate.Length <
-                            aircraft.RequiredTakeoffDistanceMeters)
-                        continue;
                     var candidateRoute = FindTestTaxiRoute(
                         _taxiGraph, aircraft, candidate.Lat,
                         candidate.Lon, candidate.Heading);
-                    if (candidateRoute == null) continue;
-                    // Score the FULL route the aircraft will drive:
-                    // stand -> holding -> runway entry -> centreline.
-                    // Scoring only stand -> holding left the entry
-                    // turn (the hairpin in Jon's screenshot) outside
-                    // the comparison, so the coherent entry could
-                    // never win. Crossings stay on the taxi part:
-                    // the entry legitimately touches the centreline.
-                    var fullPath = AppendRunwayEntry(
-                        candidateRoute.Value.Path,
-                        candidateRoute.Value.End, candidate, aircraft);
-                    var crossings = CountRunwayCrossings(
-                        candidateRoute.Value.Path);
-                    var turnPenalty = RouteTurnPenaltyMeters(fullPath);
-                    var jointScore = crossings * 4000.0 +
-                        turnPenalty +
-                        PathLengthMeters(fullPath) +
-                        Math.Max(0.0, -head) * 150.0 + cross * 20.0;
-                    Log.Information(
-                        "🛫 Candidate RWY {Designator}: crossings " +
-                        "{Crossings}, taxi {Length:F0} m, turns " +
-                        "{Turns:F0} m, headwind " +
-                        "{Head:F0} kt, score {Score:F0}",
-                        RunwayDesignator(candidate), crossings,
-                        PathLengthMeters(fullPath), turnPenalty,
-                        head, jointScore);
-                    if (jointScore < bestJointScore)
+                    if (candidateRoute != null)
                     {
-                        bestJointScore = jointScore;
-                        route = (fullPath, candidateRoute.Value.Start,
+                        // Score the FULL route the aircraft will
+                        // drive: stand -> holding -> runway entry
+                        // -> centreline. Crossings stay on the taxi
+                        // part: the entry legitimately touches the
+                        // centreline.
+                        var fullPath = AppendRunwayEntry(
+                            candidateRoute.Value.Path,
+                            candidateRoute.Value.End, candidate,
+                            aircraft);
+                        var crossings = CountRunwayCrossings(
+                            candidateRoute.Value.Path);
+                        var turnPenalty =
+                            RouteTurnPenaltyMeters(fullPath);
+                        var jointScore = crossings * 4000.0 +
+                            turnPenalty +
+                            PathLengthMeters(fullPath) +
+                            Math.Max(0.0, -head) * 150.0 +
+                            cross * 20.0;
+                        Log.Information(
+                            "🛫 Candidate RWY {Designator}: crossings " +
+                            "{Crossings}, taxi {Length:F0} m, turns " +
+                            "{Turns:F0} m, headwind " +
+                            "{Head:F0} kt, score {Score:F0}",
+                            RunwayDesignator(candidate), crossings,
+                            PathLengthMeters(fullPath), turnPenalty,
+                            head, jointScore);
+                        route = (fullPath,
+                                 candidateRoute.Value.Start,
                                  candidateRoute.Value.End,
                                  candidateRoute.Value.Stand);
-                        rwySel = candidate;
                     }
                 }
                 LogRunwaySuitability(rwySel, aircraft);
@@ -1441,9 +1451,7 @@ public partial class ProgramH4
                 var (path, startNode, endNode, stand) = route.Value;
                 var rwy = rwySel;
                 // path already includes the runway entry and the
-                // centreline point: AppendRunwayEntry ran for every
-                // candidate during selection, so the winner is the
-                // coherent full route, not just the shortest taxi.
+                // centreline point from AppendRunwayEntry above.
                 var heading = Bearing(path[0].Latitude, path[0].Longitude,
                                       path[Math.Min(2, path.Count - 1)].Latitude,
                                       path[Math.Min(2, path.Count - 1)].Longitude);

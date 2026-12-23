@@ -165,6 +165,31 @@ public class AircraftManager
     public double WindDirectionDeg { get; set; } = 270; // from
     public double WindSpeedKt { get; set; } = 0;
     public double WindGustKt { get; set; } = 0;         // gust increment
+    // Sim environment for performance (Test 146): outside air
+    // temperature and QNH feed air density, so a hot/high departure
+    // (Madrid 40 C, Quito 2,850 m) accelerates and climbs worse
+    // than ISA sea level instead of identically.
+    public double OutsideAirTempC { get; set; } = 15.0;
+    public double QnhHpa { get; set; } = 1013.25;
+    /// Density ratio sigma = rho/rho0 at the field: pressure
+    /// altitude from elevation+QNH, density altitude from OAT vs
+    /// ISA, standard-atmosphere sigma. Invalid QNH (env not yet
+    /// received) falls back to ISA sea level, sigma 1.
+    public double DensityRatio
+    {
+        get
+        {
+            if (QnhHpa is < 850 or > 1100) return 1.0;
+            var pressureAltFt = _groundAltitudeFt +
+                (1013.25 - QnhHpa) * 27.0;
+            var isaTempC = 15.0 - 1.98 * pressureAltFt / 1000.0;
+            var densityAltFt = pressureAltFt +
+                120.0 * (OutsideAirTempC - isaTempC);
+            var sigma = Math.Pow(
+                Math.Max(0.0, 1.0 - 6.875e-6 * densityAltFt), 4.2561);
+            return Math.Clamp(sigma, 0.55, 1.15);
+        }
+    }
     private readonly Random _windRandom = new();
     private double _gustDirState;     // direction wobble, degrees
     private double _crabDeg;          // heading offset into wind
@@ -269,6 +294,7 @@ public class AircraftManager
     private double GearHeightFt => _gearHeightFt;
     private double GroundPlaneAltitudeFt => _groundAltitudeFt + _gearHeightFt;
     private bool _takenOver;
+    private bool _objectInfoSubscribed;
     private DateTime _spawnedAtUtc = DateTime.MinValue;
     private double _runwayHeading = 0;
     private double _runwayLengthM = 3000;
@@ -628,7 +654,26 @@ public class AircraftManager
         _logger = logger;
         _simConnect = simConnect;
         _requestOffset = requestOffset;
+        SubscribeObjectInfo();
+    }
+
+    // Test 146: every fleet manager subscribed in its constructor
+    // and never unsubscribed, so deleted aircraft stayed alive in
+    // the event's invocation list for the whole session. Despawn
+    // unsubscribes; Spawn re-subscribes because the first manager
+    // is reused after Reset/Despawn and still needs takeover.
+    private void SubscribeObjectInfo()
+    {
+        if (_objectInfoSubscribed) return;
+        _objectInfoSubscribed = true;
         _simConnect.ObjectInfoReceived += OnObjectInfo;
+    }
+
+    private void UnsubscribeObjectInfo()
+    {
+        if (!_objectInfoSubscribed) return;
+        _objectInfoSubscribed = false;
+        _simConnect.ObjectInfoReceived -= OnObjectInfo;
     }
 
     private DataRequest CreateRequest => (DataRequest)(100 + _requestOffset);
@@ -652,9 +697,14 @@ public class AircraftManager
             if (_takenOver || !e.SimOnGround)
                 return;
             var measured = e.PlaneAltitudeFt - e.GroundAltitudeFt;
-            if (measured is > 3.0 and < 30.0)
+            if (measured is > 1.5 and < 30.0)
             {
-                _gearHeightFt = measured - 7.0; // wheels truly on ground: smoke on touchdown
+                // Proportional, not measured-7 (Test 146): the fixed
+                // 7 ft only suited A320-class CG (~12 ft -> 5.07 ft,
+                // the confirmed value; 0.42*12.07 = 5.07 keeps it).
+                // A C172/ATR CG of 4-5 ft went negative and buried
+                // the wheels; now it scales and clamps per type.
+                _gearHeightFt = Math.Clamp(measured * 0.42, 1.5, 12.0);
                 _groundAltitudeFt = e.GroundAltitudeFt;
                 if (_state == AircraftState.Parked)
                     _currentAlt = GroundPlaneAltitudeFt;
@@ -798,6 +848,7 @@ public class AircraftManager
 
     public void Spawn(double lat, double lon, double heading, double altitudeFt, bool onGround, int speedKts)
     {
+        SubscribeObjectInfo();
         string title;
         lock (_sync)
         {
@@ -1703,7 +1754,7 @@ public class AircraftManager
         // flying (about 155 kt, 8.5 degrees), not on a bare speed trigger.
         // Slope in takeoff performance: uphill steals acceleration
         // (g * gradient), downhill gives it back.
-        var accelMs2 = Math.Max(1.0, 4.5 * Profile.AccelerationFactor *
+        var accelMs2 = Math.Max(1.0, 4.5 * Profile.AccelerationFactor * DensityRatio *
             (1.0 - _currentSpeedKts / 240.0) - 9.81 * RunwayGradient);
         _currentSpeedKts += accelMs2 / 0.514444 * dt;
         if (_takeoffPerf != null && !_liftoffSent)
@@ -1765,7 +1816,7 @@ public class AircraftManager
             // instead of jumping, pitch follows slowly.
             // Gusts balloon/sink the climb: VS follows gust state.
             _verticalSpeedFpm = Approach(_verticalSpeedFpm,
-                1700.0 * Profile.ClimbFactor + _turbulence.VerticalFpm,
+                1700.0 * Profile.ClimbFactor * DensityRatio + _turbulence.VerticalFpm,
                 280.0 * dt);
             _currentAlt += _verticalSpeedFpm / 60.0 * dt;
             // Never sink back below liftoff altitude in this state.
@@ -2401,7 +2452,7 @@ public class AircraftManager
         _currentSpeedKts = Approach(_currentSpeedKts, 165.0, 6.0 * dt);
         _currentPitch = Approach(_currentPitch, 15.0, 1.2 * dt);
         _verticalSpeedFpm = Approach(_verticalSpeedFpm,
-            2200.0 * Profile.ClimbFactor + _turbulence.VerticalFpm,
+            2200.0 * Profile.ClimbFactor * DensityRatio + _turbulence.VerticalFpm,
             500.0 * dt);
         _currentAlt += _verticalSpeedFpm / 60.0 * dt;
 
@@ -2947,7 +2998,7 @@ public class AircraftManager
         // wake the sim physics between position writes and snap the
         // frozen object back to the ground after liftoff.
         // Ramp flap surfaces towards target and write them.
-        _flapCurrent = Approach(_flapCurrent, _flapTarget, 0.25 * 0.016);
+        _flapCurrent = Approach(_flapCurrent, _flapTarget, 0.25 * _lastDt); // real dt (Test 146), not fixed 16 ms
         sc.SetDataOnSimObject(DataDefinition.FlapSurfaces, objectId,
             SIMCONNECT_DATA_SET_FLAG.DEFAULT, new FlapSurfacesData
             {
@@ -3071,6 +3122,7 @@ public class AircraftManager
     
     public void Despawn()
     {
+        UnsubscribeObjectInfo();
         if (_aircraftObjectId.HasValue)
         {
             var objectId = _aircraftObjectId.Value;
