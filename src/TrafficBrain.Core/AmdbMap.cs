@@ -46,8 +46,8 @@ public partial class ProgramH4
     private static readonly List<Path> _amdbCentreLines = new();
     private static readonly List<Path> _amdbParkingLines = new();
     private static readonly List<Line> _amdbParkingTeeLines = new();
-    private static readonly List<(Polygon Shadow, Polygon Wall,
-        Polygon Roof, List<Point> Hull)> _amdbTerminalVisuals = new();
+    private static readonly List<(Polygon Shape, List<Point> Hull)>
+        _amdbTerminalVisuals = new();
     private static readonly List<(TextBlock Text, double X, double Y)>
         _amdbTerminalLabels = new();
     private static readonly List<(Line Solid, Line Dashed, AmdbWaitPoint Point)>
@@ -62,40 +62,40 @@ public partial class ProgramH4
         _amdbApronVisuals = new();
     private static readonly List<TextBlock> _amdbRunwayLabels = new();
 
-    private static readonly SolidColorBrush AmdbPavement =
-        new(Color.FromRgb(188, 193, 198));
+    // Test 140: light AMDB chart palette (Navigraph look).
+    // Only this layer: satellite mode keeps the dark shell.
+    private static readonly SolidColorBrush AmdbGroundBg =
+        new(Color.FromRgb(213, 217, 223)); // #D5D9DF
     private static readonly SolidColorBrush AmdbApronPavement =
-        new(Color.FromRgb(156, 163, 175));
+        new(Color.FromRgb(184, 191, 199)); // #B8BFC7
+    private static readonly SolidColorBrush AmdbPavementBorder =
+        new(Color.FromRgb(123, 130, 140)); // #7B828C
+    private static readonly SolidColorBrush AmdbPavement =
+        new(Color.FromRgb(159, 166, 176)); // #9FA6B0
     private static readonly SolidColorBrush AmdbRunwayFill =
         new(Color.FromRgb(47, 51, 56));
     private static readonly SolidColorBrush AmdbYellow =
-        new(Color.FromRgb(234, 179, 8));
+        new(Color.FromRgb(220, 165, 6)); // darker on light ground
     private static readonly SolidColorBrush AmdbHoldRed =
         new(Color.FromRgb(239, 68, 68));
     private static readonly SolidColorBrush AmdbZoneFreeFill =
-        new(Color.FromArgb(14, 120, 170, 255));
+        new(Color.FromArgb(10, 59, 130, 246));
     private static readonly SolidColorBrush AmdbZoneFreeStroke =
-        new(Color.FromArgb(60, 120, 170, 255));
+        new(Color.FromArgb(55, 59, 130, 246));
     private static readonly SolidColorBrush AmdbZoneBlockedFill =
         new(Color.FromArgb(46, 239, 68, 68));
     private static readonly SolidColorBrush AmdbZoneBlockedStroke =
         new(Color.FromArgb(150, 239, 68, 68));
     private static readonly SolidColorBrush AmdbApronFreeFill =
-        new(Color.FromArgb(10, 120, 170, 255));
+        new(Color.FromArgb(0, 0, 0, 0));
     private static readonly SolidColorBrush AmdbApronBusyFill =
-        new(Color.FromArgb(34, 255, 170, 60));
-    // Test 136: inferred terminal blocks. Facility Data has no
-    // buildings, so these are drawn from gate clusters (see
-    // BuildInferredTerminals) in the dark grey of the Navigraph
-    // photo Jon sent, over the blue-grey apron.
+        new(Color.FromArgb(42, 245, 158, 11));
+    // Inferred terminal blocks, flat (Test 140 dropped the
+    // fake 3D: modules behind gate rows read cleaner).
     private static readonly SolidColorBrush AmdbTerminalFill =
-        new(Color.FromRgb(75, 85, 99)); // roof #4B5563
+        new(Color.FromRgb(108, 114, 122)); // #6C727A
     private static readonly SolidColorBrush AmdbTerminalStroke =
-        new(Color.FromRgb(107, 114, 128)); // #6B7280
-    private static readonly SolidColorBrush AmdbTerminalWall =
-        new(Color.FromRgb(55, 65, 81)); // #374151
-    private static readonly SolidColorBrush AmdbTerminalShadow =
-        new(Color.FromArgb(89, 0, 0, 0));
+        new(Color.FromRgb(75, 80, 88)); // #4B5058
 
     // ---- topology: built once per layout, before graph prepare ----
 
@@ -725,56 +725,69 @@ public partial class ProgramH4
             return new Point(x, y);
         }).ToList();
         var aprons = 0;
-        foreach (var cluster in ClusterPoints(all, 220, 3))
+        foreach (var cluster in ClusterPoints(all, 160, 3))
         {
-            var blob = ClusterBlob(cluster, 38, AmdbApronPavement);
-            if (blob == null) continue;
+            // Two blobs: border-grey at 33 m under apron at
+            // 32 m. A single stroked hull would paint the rim
+            // colour 32 m inside too (WPF strokes are centred).
+            var rim = ClusterBlob(cluster, 33, AmdbPavementBorder);
+            var blob = ClusterBlob(cluster, 32, AmdbApronPavement);
+            if (rim == null || blob == null) continue;
+            _amdbLayer.Children.Add(rim);
             _amdbLayer.Children.Add(blob);
             aprons++;
         }
-        var gateHeads = _parkings
-            .Where(st => st.HasJetway ||
-                         (st.Type?.StartsWith("G") ?? false))
-            .Select(st =>
-            {
-                var (x, y) = ToWorldMeters(st.Latitude, st.Longitude);
-                var h = st.Heading * Math.PI / 180.0;
-                var reach = Math.Clamp(st.Radius ?? 25, 15, 45) + 18;
-                // Canvas Y is -north: nose direction (sin h, cos h)
-                // in east/north becomes (sin h, -cos h) on canvas.
-                return new Point(x + Math.Sin(h) * reach,
-                                 y - Math.Cos(h) * reach);
-            }).ToList();
+        // Four footprint points behind each gate nose so the
+        // hull has building depth, clustered at 75 m so each
+        // pier/satellite keeps its own module instead of one
+        // giant hull over every gate (Test 140).
+        var gateFootprints = new List<Point>();
+        foreach (var st in _parkings.Where(st => st.HasJetway ||
+                         (st.Type?.StartsWith("G") ?? false)))
+        {
+            var (x, y) = ToWorldMeters(st.Latitude, st.Longitude);
+            var h = st.Heading * Math.PI / 180.0;
+            var reach = Math.Clamp(st.Radius ?? 25, 15, 40) + 14;
+            const double depth = 26.0;
+            const double side = 14.0;
+            // Canvas Y is -north: nose (sin h, cos h) east/north
+            // becomes (sin h, -cos h); right vector (cos h, sin h).
+            var fx = Math.Sin(h);
+            var fy = -Math.Cos(h);
+            var rx = Math.Cos(h);
+            var ry = Math.Sin(h);
+            foreach (var (alongM, sideM) in new[]
+                     { (reach, -side), (reach, side),
+                       (reach + depth, -side), (reach + depth, side) })
+                gateFootprints.Add(new Point(
+                    x + fx * alongM + rx * sideM,
+                    y + fy * alongM + ry * sideM));
+        }
         var terminals = 0;
-        foreach (var cluster in ClusterPoints(gateHeads, 170, 4))
+        foreach (var cluster in ClusterPoints(gateFootprints, 75, 8))
         {
             var hull = ConvexHull(cluster);
             if (hull.Count < 3) continue;
-            // Test 138 fake 3D, no OSM: shadow, extruded walls
-            // and roof, offsets in screen px applied on refresh.
-            Polygon Make(Brush fill, Brush? stroke = null) => new()
+            var shape = new Polygon
             {
-                Fill = fill, Stroke = stroke ?? fill,
-                StrokeLineJoin = PenLineJoin.Round,
+                Points = new PointCollection(hull),
+                Fill = AmdbTerminalFill, Stroke = AmdbTerminalStroke,
+                StrokeThickness = 1.5,
+                StrokeLineJoin = PenLineJoin.Miter,
                 IsHitTestVisible = false
             };
-            var shadow = Make(AmdbTerminalShadow);
-            var wall = Make(AmdbTerminalWall);
-            var roof = Make(AmdbTerminalFill, AmdbTerminalStroke);
-            _amdbLayer.Children.Add(shadow);
-            _amdbLayer.Children.Add(wall);
-            _amdbLayer.Children.Add(roof);
-            _amdbTerminalVisuals.Add((shadow, wall, roof, hull));
+            _amdbLayer.Children.Add(shape);
+            _amdbTerminalVisuals.Add((shape, hull));
             terminals++;
-            if (cluster.Count >= 8)
+            if (cluster.Count >= 24)
             {
-                var cx = cluster.Average(p => p.X);
-                var cy = cluster.Average(p => p.Y);
+                var cx = cluster.Average(pt => pt.X);
+                var cy = cluster.Average(pt => pt.Y);
                 var label = new TextBlock
                 {
                     Text = "Terminal",
                     Foreground = new SolidColorBrush(
-                        Color.FromRgb(210, 218, 228)),
+                        Color.FromRgb(235, 238, 242)),
                     FontWeight = FontWeights.SemiBold,
                     IsHitTestVisible = false
                 };
@@ -813,6 +826,17 @@ public partial class ProgramH4
         TextOptions.SetTextFormattingMode(
             _amdbLayer, TextFormattingMode.Ideal);
 
+        // Light chart ground, AMDB layer only: islands between
+        // taxiways read as relief instead of black holes.
+        var ground = new Rectangle
+        {
+            Width = 60000, Height = 60000, Fill = AmdbGroundBg,
+            IsHitTestVisible = false
+        };
+        Canvas.SetLeft(ground, -30000);
+        Canvas.SetTop(ground, -30000);
+        _amdbLayer.Children.Add(ground);
+
         // Apron areas + inferred terminal blocks first, then
         // apron/pushback zones over them.
         BuildInferredApronsAndTerminals();
@@ -827,7 +851,7 @@ public partial class ProgramH4
                 backLatLon.Lat, backLatLon.Lon, zone.Heading,
                 zone.Radius * 2.4, Math.Min(zone.Radius * 2, 75),
                 AmdbApronFreeFill,
-                new SolidColorBrush(Color.FromArgb(36, 120, 170, 255)));
+                new SolidColorBrush(Color.FromArgb(70, 123, 130, 140)));
             poly.StrokeLineJoin = PenLineJoin.Round;
             _amdbApronVisuals.Add((poly, zone));
             _amdbLayer.Children.Add(poly);
@@ -862,6 +886,20 @@ public partial class ProgramH4
                 IsHitTestVisible = false
             };
             _amdbLayer.Children.Add(centre);
+            // White edge stripes (Test 140).
+            foreach (var side in new[] { -1.0, 1.0 })
+            {
+                var edgeOff = side * (rwy.Width / 2.0 - 1.5);
+                _amdbLayer.Children.Add(new Line
+                {
+                    X1 = cx - along.X * rwy.Length / 2 + cross.X * edgeOff,
+                    Y1 = -(cy - along.Y * rwy.Length / 2 + cross.Y * edgeOff),
+                    X2 = cx + along.X * rwy.Length / 2 + cross.X * edgeOff,
+                    Y2 = -(cy + along.Y * rwy.Length / 2 + cross.Y * edgeOff),
+                    Stroke = Brushes.White, StrokeThickness = 0.9,
+                    IsHitTestVisible = false
+                });
+            }
             foreach (var (sign, name) in new[]
                      { (-1, rwy.Primary), (1, rwy.Secondary) })
             {
@@ -885,6 +923,38 @@ public partial class ProgramH4
                         StrokeEndLineCap = PenLineCap.Round,
                         IsHitTestVisible = false
                     });
+                }
+                // Aiming point blocks at 300 m, TDZ bars at
+                // 150/450 m from this threshold (Test 140).
+                if (rwy.Length > 1400)
+                {
+                    void Marking(double fromThreshold, double halfLen,
+                                 double off, double thickness)
+                    {
+                        var mx = cx + along.X * sign *
+                            (rwy.Length / 2.0 - fromThreshold);
+                        var my = cy + along.Y * sign *
+                            (rwy.Length / 2.0 - fromThreshold);
+                        _amdbLayer!.Children.Add(new Line
+                        {
+                            X1 = mx + cross.X * off - along.X * halfLen,
+                            Y1 = -(my + cross.Y * off - along.Y * halfLen),
+                            X2 = mx + cross.X * off + along.X * halfLen,
+                            Y2 = -(my + cross.Y * off + along.Y * halfLen),
+                            Stroke = Brushes.White,
+                            StrokeThickness = thickness,
+                            IsHitTestVisible = false
+                        });
+                    }
+                    foreach (var side in new[] { -1.0, 1.0 })
+                    {
+                        Marking(300, 22, side * rwy.Width * 0.22, 5.5);
+                        foreach (var tdzM in new[] { 150.0, 450.0 })
+                            for (var b = 0; b < 2; b++)
+                                Marking(tdzM, 11,
+                                    side * (rwy.Width * 0.18 + b * 2.5),
+                                    1.6);
+                    }
                 }
                 var lx = cx + along.X * sign * (rwy.Length / 2 - 95);
                 var ly = cy + along.Y * sign * (rwy.Length / 2 - 95);
@@ -918,11 +988,17 @@ public partial class ProgramH4
             // capped at 18 m;
             // PARKING edges get no pavement at all, only the
             // fine yellow lead-in below, stands sit on apron.
+            // Darker rim under the asphalt: island relief.
+            AddSmoothEdges(
+                _taxiEdges.Where(e => e.PathType is "TAXI" or "PATH"),
+                _ => AmdbPavementBorder,
+                e => Math.Clamp(e.Width, 7.5, 18.0) + 2.5,
+                nodeDiscs: false);
             AddSmoothEdges(
                 _taxiEdges.Where(e => e.PathType is "TAXI" or "PATH"),
                 _ => AmdbPavement,
                 e => Math.Clamp(e.Width, 7.5, 18.0),
-                nodeDiscs: true);
+                nodeDiscs: false);
             AddSmoothEdges(
                 _taxiEdges.Where(e => e.PathType == "PARKING"),
                 _ => AmdbYellow, _ => 0.3,
@@ -1096,28 +1172,13 @@ public partial class ProgramH4
             line.StrokeThickness = 1.0 / _pixelsPerMeter;
         foreach (var line in _amdbParkingTeeLines)
             line.StrokeThickness = 1.0 / _pixelsPerMeter;
-        foreach (var (shadow, wall, roof, hull) in _amdbTerminalVisuals)
-        {
-            var sx = 6.0 / _pixelsPerMeter;
-            var sy = 8.0 / _pixelsPerMeter;
-            var rx = -4.0 / _pixelsPerMeter;
-            var ry = -6.0 / _pixelsPerMeter;
-            shadow.Points = new PointCollection(
-                hull.Select(pt => new Point(pt.X + sx, pt.Y + sy)));
-            shadow.StrokeThickness = 0;
-            wall.Points = new PointCollection(
-                hull.Concat(hull.AsEnumerable().Reverse()
-                    .Select(pt => new Point(pt.X + rx, pt.Y + ry))));
-            wall.StrokeThickness = 0;
-            roof.Points = new PointCollection(
-                hull.Select(pt => new Point(pt.X + rx, pt.Y + ry)));
-            roof.StrokeThickness = 1.2 / _pixelsPerMeter;
-        }
+        foreach (var (shape, _) in _amdbTerminalVisuals)
+            shape.StrokeThickness = 1.2 / _pixelsPerMeter;
         foreach (var (box, text, x, y) in _amdbTaxiLabels)
         {
             box.Visibility = _pixelsPerMeter < 0.04
                 ? Visibility.Collapsed : Visibility.Visible;
-            text.FontSize = 11.0 / _pixelsPerMeter;
+            text.FontSize = 9.5 / _pixelsPerMeter;
             box.Padding = new Thickness(
                 4.0 / _pixelsPerMeter, 1.5 / _pixelsPerMeter,
                 4.0 / _pixelsPerMeter, 1.5 / _pixelsPerMeter);
