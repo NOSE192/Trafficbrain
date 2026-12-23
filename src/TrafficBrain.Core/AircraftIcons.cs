@@ -28,7 +28,7 @@ public static class AircraftIcons
             return false;
         }
         if (Has("A380", "A388", "747", "B744", "B748", "A340", "A346",
-                "A343", "AN124", "C5", "IL76"))
+                "A343", "AN124", "C-5", "C5 GALAXY", "C5M", "IL76"))
             return AircraftSilhouette.Heavy4;
         if (Has("CRJ", "ERJ", "E135", "E145", "MD8", "MD9", "B717",
                 "DC9", "F70", "F100", "E170", "E175", "E190", "E195")
@@ -137,13 +137,17 @@ public static class AircraftIcons
         double headingDeg, double wingspanM, double pixelsPerMeter,
         double minPixels = 16.0)
     {
+        // Audit 137: the old denominator clamp Max(1.0, span*ppm)
+        // capped the scale at minPixels, so zoomed right out an
+        // A320 drew ~3 px instead of the promised minimum.
+        var ppm = Math.Max(0.0001, pixelsPerMeter);
         var scale = Math.Max(1.0,
-            minPixels / Math.Max(1.0, wingspanM * pixelsPerMeter));
+            minPixels / (Math.Max(1.0, wingspanM) * ppm));
         var tg = new TransformGroup();
         tg.Children.Add(new ScaleTransform(scale, scale));
         tg.Children.Add(new RotateTransform(headingDeg));
         tg.Children.Add(new TranslateTransform(x, y));
         icon.RenderTransform = tg;
-        icon.StrokeThickness = 1.2 / pixelsPerMeter / scale;
+        icon.StrokeThickness = 1.2 / ppm / scale;
     }
 }

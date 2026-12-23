@@ -373,6 +373,9 @@ public class AircraftManager
     
     // Aircraft state
     private uint? _aircraftObjectId;
+    /// Sim object id once spawned (audit 137: lets the map keep
+    /// our own aircraft out of the yellow external-traffic layer).
+    public uint? ObjectId { get { lock (_sync) return _aircraftObjectId; } }
     private AircraftState _state = AircraftState.NotSpawned;
     private DateTime _lastKinematicUpdate = DateTime.MinValue;
     private DateTime _stateEntryTime = DateTime.MinValue;

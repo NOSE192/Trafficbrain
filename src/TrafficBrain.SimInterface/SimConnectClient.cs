@@ -975,11 +975,27 @@ public class SimConnectClient : IDisposable
         HandleDisconnection();
     }
 
+    private DateTime _lastExceptionLog = DateTime.MinValue;
+    private int _suppressedExceptions;
     private void OnRecvException(SimConnect sender, SIMCONNECT_RECV_EXCEPTION data)
     {
         var exceptionName = ((SIMCONNECT_EXCEPTION)data.dwException).ToString();
-        _logger.LogWarning("SimConnect exception: {Exception} (SendID={SendID}, Index={Index})",
-            exceptionName, data.dwSendID, data.dwIndex);
+        // Audit 137: surveillance re-asks every second, so one bad
+        // field would otherwise flood the log per object per
+        // second (the DATA_ERROR lesson). Log at most 1 per 10 s
+        // and count what was suppressed.
+        if (DateTime.UtcNow - _lastExceptionLog >= TimeSpan.FromSeconds(10))
+        {
+            _logger.LogWarning(
+                "SimConnect exception: {Exception} (SendID={SendID}, Index={Index})" +
+                (_suppressedExceptions > 0
+                    ? $" (+{_suppressedExceptions} suppressed in last 10 s)"
+                    : ""),
+                exceptionName, data.dwSendID, data.dwIndex);
+            _lastExceptionLog = DateTime.UtcNow;
+            _suppressedExceptions = 0;
+        }
+        else _suppressedExceptions++;
         ExceptionReceived?.Invoke(this, exceptionName);
     }
 
@@ -1249,7 +1265,18 @@ public class SimConnectClient : IDisposable
 
         if (data.dwRequestID == (uint)DataRequest.Traffic)
         {
-            var t = (TrafficData)data.dwData[0];
+            // Audit 137: a malformed surveillance packet must drop
+            // that packet, not tear the whole connection down via
+            // the pump catch-all.
+            TrafficData t;
+            try { t = (TrafficData)data.dwData[0]; }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex,
+                    "Traffic packet dropped (object {ObjectId})",
+                    data.dwObjectID);
+                return;
+            }
             TrafficPositionReceived?.Invoke(
                 data.dwObjectID, t.Latitude, t.Longitude);
             TrafficReceived?.Invoke(new SimTrafficInfo(

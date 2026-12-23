@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 136;
+    private const int TestNumber = 137;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -295,13 +295,16 @@ public partial class ProgramH4
             _simConnect.UserPositionReceived += (s, e) =>
             {
                 _userPosition = (e.Latitude, e.Longitude);
+                // Audit 137: the feed already carries true heading;
+                // the blue icon no longer guesses it from movement
+                // (parked it pointed north).
+                _userHeadingDeg = e.HeadingDegrees;
                 TryAutoDetectAirport();
                 System.Windows.Application.Current?.Dispatcher
                     ?.BeginInvoke(DrawUserMarker);
                 _userLat = e.Latitude; _userLon = e.Longitude;
                 // Sync wind/temperature/time from the sim: runway in
                 // use and aircraft behaviour follow sim weather.
-                _simEnvReceived = true;
                 _simWindDirectionDeg = e.WindDirectionDeg;
                 _simWindVelocityKt = e.WindVelocityKt;
                 _simTemperatureC = e.TemperatureC;
@@ -309,6 +312,9 @@ public partial class ProgramH4
                 _simQnhHpa = e.QnhHpa;
                 _simVisibilityMeters = e.VisibilityMeters;
                 _simPrecipState = e.PrecipState;
+                // After the values: the UI timer must never paint
+                // a one-frame "QNH 0 hPa" (audit 137).
+                _simEnvReceived = true;
                 // Log environment only when it changes materially.
                 var envKey = $"{e.QnhHpa:F0}|{e.VisibilityMeters / 500:F0}|{e.PrecipState}";
                 if (envKey != _simEnvLogKey)
@@ -1238,6 +1244,14 @@ public partial class ProgramH4
                     _worldLayer?.Children.Remove(dot);
                     _fleetMarkers.Remove(_fleet[idx]);
                 }
+                // Audit 137: the callsign label too, or it floats
+                // on the map forever (stale sweep only walks
+                // _fleetMarkers, which no longer has this aircraft).
+                if (_iconLabels.TryGetValue(_fleet[idx], out var lbl))
+                {
+                    _worldLayer?.Children.Remove(lbl);
+                    _iconLabels.Remove(_fleet[idx]);
+                }
                 statusText.Text += $"\n\n{_fleet[idx].Callsign} deleted.";
                 _fleet.RemoveAt(idx);
                 fleetList.Items.RemoveAt(idx);
@@ -1766,6 +1780,15 @@ public partial class ProgramH4
                 foreach (var dot in _fleetMarkers.Values)
                     _worldLayer?.Children.Remove(dot);
                 _fleetMarkers.Clear();
+                // Audit 137: labels of removed aircraft (keep the
+                // surviving first manager's, it is still flying).
+                foreach (var key in _iconLabels.Keys
+                             .Where(k => k is AircraftManager am &&
+                                         !_fleet.Contains(am)).ToList())
+                {
+                    _worldLayer?.Children.Remove(_iconLabels[key]);
+                    _iconLabels.Remove(key);
+                }
                 _phaseRunning = false;
                 _phase = Phase.None;
                 _paused = false;
@@ -3425,6 +3448,10 @@ public partial class ProgramH4
         _worldLayer.Children.Clear();
         _fleetMarkers.Clear();
         _trafficMarkers.Clear();
+        // Audit 137: children were just cleared above; these
+        // dictionaries still pointed at detached elements.
+        _iconLabels.Clear();
+        _fireTruckMarkers.Clear();
         _userMarker = null;
         _loadedTiles.Clear();
         // Real satellite map under the airport drawing (Esri World
@@ -3589,6 +3616,10 @@ public partial class ProgramH4
         _aircraftMarker = AircraftIcons.Build(
             AircraftSilhouette.Medium2, 35.8, 37.6, Brushes.Red);
         _aircraftMarker.ToolTip = "TBR001";
+        // Audit 137: the fleet loop already draws the selected
+        // aircraft green with its real silhouette; this fixed
+        // medium red copy underneath only peeked out around it.
+        _aircraftMarker.Visibility = Visibility.Collapsed;
         ToolTipService.SetInitialShowDelay(_aircraftMarker, 100);
         _worldLayer.Children.Add(_aircraftMarker);
         UpdateMarkerSize();
@@ -4076,14 +4107,37 @@ public partial class ProgramH4
     {
         var m = _aircraftManager;
         if (m == null) return;
+        // Audit 137: clear every layer the new selection does not
+        // own, casing included, or the previous aircraft's route
+        // ghost stays on the map.
         var taxi = m.GetTaxiPath();
         if (taxi is { Count: >= 2 }) DrawRoute(taxi);
-        else if (_routeLine != null)
-            _routeLine.Points = new PointCollection();
+        else
+        {
+            if (_routeLine != null)
+                _routeLine.Points = new PointCollection();
+            if (_routeCasing != null)
+                _routeCasing.Points = new PointCollection();
+            _lastRoutePath = null;
+        }
         var lineup = m.GetLineUpPath();
         if (lineup is { Count: >= 2 }) DrawLineUp(lineup);
+        else
+        {
+            if (_lineupLine != null)
+                _lineupLine.Points = new PointCollection();
+            if (_lineupCasing != null)
+                _lineupCasing.Points = new PointCollection();
+            _lastLineUpPath = null;
+        }
         if (m.CurrentFlightPlan != null)
             DrawFlightPlan(m.CurrentFlightPlan);
+        else
+        {
+            if (_flightPlanLine != null)
+                _flightPlanLine.Points = new PointCollection();
+            _lastFlightPlan = null;
+        }
         var pos = m.GetCurrentPosition();
         if (pos.HasValue)
             CentreMapOn(pos.Value.Lat, pos.Value.Lon,
@@ -4395,17 +4449,8 @@ public partial class ProgramH4
         }
         var (ux, uy) = ToWorldMeters(
             _userPosition.Value.Lat, _userPosition.Value.Lon);
-        // Heading from movement (no user heading feed yet); parked
-        // keeps the last one. Type unknown: medium silhouette.
-        if (_prevUserPos is { } pp)
-        {
-            var dx = (_userPosition.Value.Lon - pp.Lon) *
-                Math.Cos(_userPosition.Value.Lat * Math.PI / 180.0);
-            var dy = _userPosition.Value.Lat - pp.Lat;
-            if (Math.Abs(dx) + Math.Abs(dy) > 1e-6)
-                _userHeadingDeg = (Math.Atan2(dx, dy) * 180.0 /
-                    Math.PI + 360.0) % 360.0;
-        }
+        // Heading comes from the user feed (audit 137). Type
+        // unknown: medium silhouette.
         AircraftIcons.Place(_userMarker, ux, uy, _userHeadingDeg,
             35.8, _pixelsPerMeter, 18.0);
         UpdateUserStand();
@@ -4501,10 +4546,14 @@ public partial class ProgramH4
         // Refresh the hover card at 2 Hz: assigning ToolTip every
         // 33 ms tick makes WPF restart the tooltip instead of
         // letting it open and stay readable.
-        if (m != null &&
-            (DateTime.UtcNow - _lastToolTipUpdate).TotalMilliseconds >= 500)
+        // Audit 137: fleet/traffic tooltips were still assigned
+        // every 33 ms tick, restarting them before they could
+        // open. One shared 2 Hz gate for every icon.
+        var refreshTips =
+            (DateTime.UtcNow - _lastToolTipUpdate).TotalMilliseconds >= 500;
+        if (refreshTips) _lastToolTipUpdate = DateTime.UtcNow;
+        if (m != null && refreshTips)
         {
-            _lastToolTipUpdate = DateTime.UtcNow;
             _aircraftMarker.ToolTip =
                 $"{m.BridgeCallsign} · {m.Profile.Type.IcaoType}\n" +
                 $"{m.RouteFrom} → {m.RouteTo}\n" +
@@ -4537,7 +4586,7 @@ public partial class ProgramH4
                     fm.Profile.Type.WingspanMeters, _pixelsPerMeter);
                 PlaceIconLabel(fm, fm.Callsign, fx, fy,
                     fm.Profile.Type.WingspanMeters);
-                dot.ToolTip =
+                if (refreshTips) dot.ToolTip =
                     $"{fm.Callsign} · {fm.Profile.Type.IcaoType}\n" +
                     $"{fm.RouteFrom} → {fm.RouteTo} · {fm.GetState()}\n" +
                     $"{fm.GetSpeedKts():F0} kt · {fm.GetAltitudeFt():F0} ft · " +
@@ -4559,10 +4608,34 @@ public partial class ProgramH4
             List<KeyValuePair<uint, (SimConnectClient.SimTrafficInfo Info, DateTime Seen)>> traffic;
             lock (_simTraffic)
                 traffic = _simTraffic.ToList();
+            // Audit 137: the 50 km AIRCRAFT snapshot includes our
+            // own AI (and the user, id 0); without this filter a
+            // yellow icon+label draws over the red/green/blue one.
+            var ownIds = new HashSet<uint>(
+                _fleet.Select(fm => fm.ObjectId)
+                      .Where(o => o.HasValue).Select(o => o!.Value));
             foreach (var (id, t) in traffic)
             {
+                if (id == 0 || ownIds.Contains(id))
+                {
+                    if (_trafficMarkers.TryGetValue(id, out var dup))
+                    {
+                        _worldLayer.Children.Remove(dup);
+                        _trafficMarkers.Remove(id);
+                    }
+                    if (_iconLabels.TryGetValue(id, out var dupLabel))
+                    {
+                        _worldLayer.Children.Remove(dupLabel);
+                        _iconLabels.Remove(id);
+                    }
+                    continue;
+                }
                 if ((DateTime.UtcNow - t.Seen).TotalSeconds > 10)
                 {
+                    // Audit 137: prune the dictionary too, not just
+                    // the marker, or it grows forever and a reused
+                    // id never logs/classifies as a new contact.
+                    lock (_simTraffic) _simTraffic.Remove(id);
                     if (_trafficMarkers.TryGetValue(id, out var old))
                     {
                         _worldLayer.Children.Remove(old);
@@ -4590,7 +4663,7 @@ public partial class ProgramH4
                 AircraftIcons.Place(dot, tx, ty, t.Info.HeadingDeg,
                     35.8, _pixelsPerMeter, 14.0);
                 PlaceIconLabel(id, t.Info.Callsign, tx, ty, 35.8);
-                dot.ToolTip =
+                if (refreshTips) dot.ToolTip =
                     $"{(t.Info.Callsign.Length > 0 ? t.Info.Callsign : "Tráfico")} · " +
                     $"squawk {t.Info.Squawk:0000}\n" +
                     $"{t.Info.Title}\n" +

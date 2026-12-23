@@ -31,11 +31,16 @@ public partial class ProgramH4
     private static bool _amdbBuilt;
     private static Canvas? _amdbLayer;
     private static Canvas? _satelliteRunwayLayer;
-    private static readonly List<AmdbRunway> _amdbRunways = new();
-    private static readonly List<AmdbWaitPoint> _amdbWaitPoints = new();
-    private static readonly List<AmdbApronZone> _amdbApronZones = new();
+    // Audit 137: topology is rebuilt on the SimConnect pump
+    // thread while the UI timer reads it. Build into locals and
+    // swap the reference (volatile) instead of Clear/Add on a
+    // shared list, which could throw "collection modified" in
+    // UpdateAmdbZones exactly when a layout arrives.
+    private static volatile List<AmdbRunway> _amdbRunways = new();
+    private static volatile List<AmdbWaitPoint> _amdbWaitPoints = new();
+    private static volatile List<AmdbApronZone> _amdbApronZones = new();
     private static readonly HashSet<string> _virtualWaitPointIds = new();
-    private static readonly Dictionary<string, (bool Blocked, string Reason)>
+    private static volatile Dictionary<string, (bool Blocked, string Reason)>
         _runwayZoneState = new();
 
     private static readonly List<Path> _amdbCentreLines = new();
@@ -89,21 +94,26 @@ public partial class ProgramH4
     private static void PrepareAmdbTopology(
         SimConnectClient.FacilityAirportLayout layout)
     {
-        _amdbRunways.Clear();
-        _amdbWaitPoints.Clear();
-        _amdbApronZones.Clear();
         _virtualWaitPointIds.Clear();
-        _runwayZoneState.Clear();
         _amdbBuilt = false;
+        var runways = new List<AmdbRunway>();
         foreach (var rwy in layout.Runways)
         {
-            if (rwy.LengthMeters < 800) continue;
-            _amdbRunways.Add(new AmdbRunway(
+            // Audit 137: 800 m hid real short runways in AMDB
+            // mode (taxi pavement over a void). 300 m still
+            // excludes helipad entries.
+            if (rwy.LengthMeters < 300) continue;
+            runways.Add(new AmdbRunway(
                 rwy.PrimaryName, rwy.SecondaryName,
                 rwy.CenterLatitude, rwy.CenterLongitude,
                 rwy.Heading, rwy.LengthMeters,
                 Math.Clamp(rwy.WidthMeters, 18, 80)));
         }
+        _amdbRunways = runways;
+        _amdbWaitPoints = new List<AmdbWaitPoint>();
+        _amdbApronZones = new List<AmdbApronZone>();
+        _runwayZoneState =
+            new Dictionary<string, (bool Blocked, string Reason)>();
     }
 
     private static (double East, double North) LocalMeters(
@@ -289,7 +299,7 @@ public partial class ProgramH4
         Dictionary<string, TaxiNode> nodes, List<TaxiEdge> edges,
         List<Parking> parkings)
     {
-        _amdbWaitPoints.Clear();
+        var waitPoints = new List<AmdbWaitPoint>();
         foreach (var node in nodes.Values
                      .Where(n => n.NodeType is "HSND" or "IHSND"))
         {
@@ -312,23 +322,25 @@ public partial class ProgramH4
             var heading = other == null ? 0
                 : Bearing(node.Latitude, node.Longitude,
                           other.Latitude, other.Longitude);
-            _amdbWaitPoints.Add(new AmdbWaitPoint(
+            waitPoints.Add(new AmdbWaitPoint(
                 node.NodeId, node.Latitude, node.Longitude, heading,
                 Math.Clamp(best?.Width ?? 23, 12, 38),
                 _virtualWaitPointIds.Contains(node.NodeId),
                 node.NodeType == "IHSND"));
         }
-        _amdbApronZones.Clear();
+        var apronZones = new List<AmdbApronZone>();
         foreach (var stand in parkings)
-            _amdbApronZones.Add(new AmdbApronZone(
+            apronZones.Add(new AmdbApronZone(
                 stand, stand.Latitude, stand.Longitude,
                 stand.Heading, Math.Clamp(stand.Radius ?? 25, 10, 60)));
         Log.Information(
             "🗺 AMDB topology: {Runways} runway protection zones, " +
             "{Waits} wait points ({Virtual} virtual), {Aprons} " +
             "apron/pushback zones",
-            _amdbRunways.Count, _amdbWaitPoints.Count,
-            _virtualWaitPointIds.Count, _amdbApronZones.Count);
+            _amdbRunways.Count, waitPoints.Count,
+            _virtualWaitPointIds.Count, apronZones.Count);
+        _amdbWaitPoints = waitPoints;
+        _amdbApronZones = apronZones;
     }
 
     // ---- zone state (logic, also drives the drawing) ----
@@ -349,7 +361,9 @@ public partial class ProgramH4
 
     private static void UpdateAmdbZones()
     {
-        foreach (var rwy in _amdbRunways)
+        var runways = _amdbRunways;
+        var zoneState = _runwayZoneState;
+        foreach (var rwy in runways)
         {
             var key = $"{rwy.Primary}/{rwy.Secondary}";
             var blocked = false;
@@ -418,19 +432,22 @@ public partial class ProgramH4
                     }
                 }
             }
-            var previous = _runwayZoneState.GetValueOrDefault(key);
+            var previous = zoneState.GetValueOrDefault(key);
             if (previous.Blocked != blocked)
                 Log.Information(
                     "🗺 Zona pista {Runway}: {State}{Reason}", key,
                     blocked ? "BLOQUEADA" : "libre",
                     blocked ? $" ({reason})" : "");
-            _runwayZoneState[key] = (blocked, reason);
+            zoneState[key] = (blocked, reason);
         }
 
-        if (!_amdbBuilt) return;
+        // Audit 137: zone logic/log above stays live in satellite
+        // mode, but repainting hundreds of invisible AMDB brushes
+        // twice a second does not.
+        if (!_amdbBuilt || !_amdbMode) return;
         foreach (var (poly, rwy) in _amdbRunwayZones)
         {
-            var blocked = _runwayZoneState
+            var blocked = zoneState
                 .GetValueOrDefault($"{rwy.Primary}/{rwy.Secondary}")
                 .Blocked;
             poly.Fill = blocked
@@ -449,10 +466,10 @@ public partial class ProgramH4
                 return PreparedTaxiGraph.DistanceMeters(
                     pos.Lat, pos.Lon, point.Lat, point.Lon) < 45;
             });
-            var runwayBlocked = _amdbRunways.Any(r =>
+            var runwayBlocked = runways.Any(r =>
                 PointInRunwayZone(point.Lat, point.Lon, r,
                                   alongMargin: 400, crossMargin: 160) &&
-                _runwayZoneState
+                zoneState
                     .GetValueOrDefault($"{r.Primary}/{r.Secondary}")
                     .Blocked);
             var brush = waiting || runwayBlocked
@@ -752,7 +769,7 @@ public partial class ProgramH4
         // Apron areas + inferred terminal blocks first, then
         // apron/pushback zones over them.
         BuildInferredApronsAndTerminals();
-        foreach (var zone in _amdbApronZones)
+        foreach (var zone in _amdbApronZones.ToList())
         {
             var (bx, by) = LocalMeters(zone.CenterLat, zone.CenterLon);
             var h = zone.Heading * Math.PI / 180.0;
@@ -868,7 +885,7 @@ public partial class ProgramH4
         }
 
         // Hold-short double lines across the taxiway.
-        foreach (var point in _amdbWaitPoints)
+        foreach (var point in _amdbWaitPoints.ToList())
         {
             var (x, y) = LocalMeters(point.Lat, point.Lon);
             var h = point.TaxiwayHeading * Math.PI / 180.0;
@@ -883,10 +900,9 @@ public partial class ProgramH4
                 {
                     X1 = bx - cross.X * half, Y1 = -(by - cross.Y * half),
                     X2 = bx + cross.X * half, Y2 = -(by + cross.Y * half),
-                    Stroke = AmdbYellow, IsHitTestVisible = false,
-                    ToolTip = point.Virtual
-                        ? "Wait point virtual (sin HOLD_SHORT en el escenario)"
-                        : point.Ils ? "ILS hold short" : "Hold short"
+                    // No ToolTip: IsHitTestVisible=false meant it
+                    // could never open (audit 137).
+                    Stroke = AmdbYellow, IsHitTestVisible = false
                 };
                 if (dashed)
                     line.StrokeDashArray =
@@ -1003,7 +1019,10 @@ public partial class ProgramH4
 
     private static void RefreshAmdbStrokes()
     {
-        if (!_amdbBuilt) return;
+        // Audit 137: in satellite mode this looped every AMDB
+        // label/zone on each zoom notch for a collapsed layer;
+        // SetAmdbMode refreshes on the way back in.
+        if (!_amdbBuilt || !_amdbMode) return;
         foreach (var line in _amdbCentreLines)
             line.StrokeThickness = Math.Max(0.45, 1.4 / _pixelsPerMeter);
         foreach (var (poly, _) in _amdbRunwayZones)
