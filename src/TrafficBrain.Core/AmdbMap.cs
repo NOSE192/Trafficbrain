@@ -857,10 +857,27 @@ public partial class ProgramH4
             _amdbLayer.Children.Add(poly);
         }
 
-        // Runway pavement + markings UNDER the taxiways: where a
-        // taxiway crosses or joins the runway its pavement and
-        // yellow centreline run continuous over the dark runway,
-        // as in the photo. Protection zone between the two.
+        // Layer order Jon asked for (Test 141): grey taxiway
+        // pavement/border first, runway slab + markings over it,
+        // then the yellow centrelines continuous over the runway.
+        // Taxiway ribbons at real width, capped at 18 m (139);
+        // PARKING edges get no pavement, only yellow lead-in.
+        if (_taxiEdges != null)
+        {
+            // Darker rim under the asphalt: island relief.
+            AddSmoothEdges(
+                _taxiEdges.Where(e => e.PathType is "TAXI" or "PATH"),
+                _ => AmdbPavementBorder,
+                e => Math.Clamp(e.Width, 7.5, 18.0) + 2.5,
+                nodeDiscs: false);
+            AddSmoothEdges(
+                _taxiEdges.Where(e => e.PathType is "TAXI" or "PATH"),
+                _ => AmdbPavement,
+                e => Math.Clamp(e.Width, 7.5, 18.0),
+                nodeDiscs: false);
+        }
+
+        // Runway pavement + markings over the grey taxiways.
         foreach (var rwy in _amdbRunways)
         {
             var slab = ZonePolygon(
@@ -979,26 +996,10 @@ public partial class ProgramH4
             _amdbLayer.Children.Add(zone);
         }
 
-        // Taxiway pavement over the runway, smoothed ribbons at
-        // real width; parking connectors in apron blue-grey and
-        // a touch wider so stands melt into the apron.
+        // Yellow lines last over the runway slab: parking lead-ins
+        // and the continuous taxiway centreline, crossings included.
         if (_taxiEdges != null)
         {
-            // Test 139: no bubble/orugas. Real width (WidthMeters)
-            // capped at 18 m;
-            // PARKING edges get no pavement at all, only the
-            // fine yellow lead-in below, stands sit on apron.
-            // Darker rim under the asphalt: island relief.
-            AddSmoothEdges(
-                _taxiEdges.Where(e => e.PathType is "TAXI" or "PATH"),
-                _ => AmdbPavementBorder,
-                e => Math.Clamp(e.Width, 7.5, 18.0) + 2.5,
-                nodeDiscs: false);
-            AddSmoothEdges(
-                _taxiEdges.Where(e => e.PathType is "TAXI" or "PATH"),
-                _ => AmdbPavement,
-                e => Math.Clamp(e.Width, 7.5, 18.0),
-                nodeDiscs: false);
             AddSmoothEdges(
                 _taxiEdges.Where(e => e.PathType == "PARKING"),
                 _ => AmdbYellow, _ => 0.3,
