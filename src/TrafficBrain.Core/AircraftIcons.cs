@@ -60,6 +60,21 @@ public static class AircraftIcons
         };
     }
 
+    /// Estimated real dimensions per silhouette (Test 139),
+    /// for external traffic whose WING SPAN we do not request
+    /// yet: a 777/A380 reads clearly bigger than a 737/CRJ.
+    public static (double SpanM, double LengthM) Dimensions(
+        AircraftSilhouette kind) => kind switch
+    {
+        AircraftSilhouette.Heavy4 => (65.0, 70.0),
+        AircraftSilhouette.Heavy2 => (60.0, 63.0),
+        AircraftSilhouette.Medium2 => (35.8, 37.6),
+        AircraftSilhouette.RearEng => (28.0, 33.0),
+        AircraftSilhouette.Turboprop => (27.0, 27.0),
+        AircraftSilhouette.Bizjet => (18.0, 20.0),
+        _ => (11.0, 8.5)
+    };
+
     /// Path in world metres, nose up (-Y), datum at origin.
     /// Caller scales by max(1, minPixels/(span*pixelsPerMeter)) so
     /// the icon is true-scale when close and stays visible far out.

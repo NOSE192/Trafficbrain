@@ -556,57 +556,87 @@ public partial class ProgramH4
     }
 
 
-    // Test 136: one Path per width group instead of a Line per
-    // edge. Round caps + round joins + a disc at every node make
-    // junctions read as one smoothed ribbon of pavement (and one
-    // continuous yellow centreline) instead of segmented sticks,
-    // including where a taxiway crosses the runway.
+    // Test 139: chain connected edges into continuous
+    // PolyLineSegment ribbons. The old one-figure-per-edge plus
+    // an EllipseGeometry disc at every node stacked round caps
+    // and discs every few metres on curves ("orugas"). Round
+    // joins on a continuous polyline smooth junctions without
+    // discs; nodeDiscs kept in the signature for call sites.
     private static void AddSmoothEdges(
         IEnumerable<TaxiEdge> edges, Func<TaxiEdge, Brush> brushOf,
         Func<TaxiEdge, double> widthOf, bool nodeDiscs,
         List<Path>? collect = null)
     {
         if (_amdbLayer == null || _taxiNodes == null) return;
-        var groups = new Dictionary<(Brush, double), PathGeometry>();
-        var nodeWidth = new Dictionary<string, (Brush, double)>();
+        _ = nodeDiscs;
+        var groups = new Dictionary<(Brush, double), List<TaxiEdge>>();
         foreach (var edge in edges)
         {
-            if (!_taxiNodes.TryGetValue(edge.FromNodeId, out var a) ||
-                !_taxiNodes.TryGetValue(edge.ToNodeId, out var b))
+            if (!_taxiNodes.ContainsKey(edge.FromNodeId) ||
+                !_taxiNodes.ContainsKey(edge.ToNodeId))
                 continue;
             var brush = brushOf(edge);
             var width = Math.Round(widthOf(edge) * 2) / 2.0;
             var key = (brush, width);
-            if (!groups.TryGetValue(key, out var geo))
-                groups[key] = geo = new PathGeometry();
-            var (x1, y1) = ToWorldMeters(a.Latitude, a.Longitude);
-            var (x2, y2) = ToWorldMeters(b.Latitude, b.Longitude);
-            var figure = new PathFigure
-            {
-                StartPoint = new Point(x1, y1), IsClosed = false
-            };
-            figure.Segments.Add(new LineSegment(
-                new Point(x2, y2), true));
-            geo.Figures.Add(figure);
-            if (nodeDiscs)
-                foreach (var id in new[] { edge.FromNodeId, edge.ToNodeId })
-                    if (!nodeWidth.TryGetValue(id, out var cur) ||
-                        width > cur.Item2)
-                        nodeWidth[id] = (brush, width);
+            if (!groups.TryGetValue(key, out var list))
+                groups[key] = list = new List<TaxiEdge>();
+            list.Add(edge);
         }
-        foreach (var ((brush, width), geo) in groups)
+        foreach (var ((brush, width), edgeList) in groups)
         {
-            if (nodeDiscs)
-                foreach (var (id, (nb, nw)) in nodeWidth)
+            var adj = new Dictionary<string, List<int>>();
+            for (var i = 0; i < edgeList.Count; i++)
+            {
+                foreach (var id in new[] { edgeList[i].FromNodeId,
+                                           edgeList[i].ToNodeId })
                 {
-                    if (nb != brush || Math.Abs(nw - width) > 0.01)
-                        continue;
-                    if (!_taxiNodes.TryGetValue(id, out var n))
-                        continue;
-                    var (x, y) = ToWorldMeters(n.Latitude, n.Longitude);
-                    geo.AddGeometry(new EllipseGeometry(
-                        new Point(x, y), width / 2, width / 2));
+                    if (!adj.TryGetValue(id, out var inc))
+                        adj[id] = inc = new List<int>();
+                    inc.Add(i);
                 }
+            }
+            var used = new bool[edgeList.Count];
+            var geo = new PathGeometry();
+            for (var i = 0; i < edgeList.Count; i++)
+            {
+                if (used[i]) continue;
+                used[i] = true;
+                var chain = new List<string>
+                    { edgeList[i].FromNodeId, edgeList[i].ToNodeId };
+                // Extend at both ends over unused edges. At a
+                // junction the chain may turn onto any branch;
+                // every segment is still a real edge, and the
+                // remaining branches start their own figures.
+                while (adj.TryGetValue(chain[^1], out var inc))
+                {
+                    var next = inc.FirstOrDefault(idx => !used[idx], -1);
+                    if (next < 0) break;
+                    used[next] = true;
+                    var e = edgeList[next];
+                    chain.Add(e.FromNodeId == chain[^1]
+                        ? e.ToNodeId : e.FromNodeId);
+                }
+                while (adj.TryGetValue(chain[0], out var inc))
+                {
+                    var prev = inc.FirstOrDefault(idx => !used[idx], -1);
+                    if (prev < 0) break;
+                    used[prev] = true;
+                    var e = edgeList[prev];
+                    chain.Insert(0, e.FromNodeId == chain[0]
+                        ? e.ToNodeId : e.FromNodeId);
+                }
+                var pts = chain.Select(id =>
+                {
+                    var n = _taxiNodes[id];
+                    var (x, y) = ToWorldMeters(n.Latitude, n.Longitude);
+                    return new Point(x, y);
+                }).ToList();
+                if (pts.Count < 2) continue;
+                var fig = new PathFigure
+                    { StartPoint = pts[0], IsClosed = false };
+                fig.Segments.Add(new PolyLineSegment(pts.Skip(1), true));
+                geo.Figures.Add(fig);
+            }
             geo.Freeze();
             var path = new Path
             {
@@ -614,7 +644,6 @@ public partial class ProgramH4
                 StrokeStartLineCap = PenLineCap.Round,
                 StrokeEndLineCap = PenLineCap.Round,
                 StrokeLineJoin = PenLineJoin.Round,
-                Fill = nodeDiscs ? brush : null,
                 IsHitTestVisible = false
             };
             collect?.Add(path);
@@ -885,13 +914,14 @@ public partial class ProgramH4
         // a touch wider so stands melt into the apron.
         if (_taxiEdges != null)
         {
-            // Test 138: no bubble. Real width capped at 25 m;
+            // Test 139: no bubble/orugas. Real width (WidthMeters)
+            // capped at 18 m;
             // PARKING edges get no pavement at all, only the
             // fine yellow lead-in below, stands sit on apron.
             AddSmoothEdges(
                 _taxiEdges.Where(e => e.PathType is "TAXI" or "PATH"),
                 _ => AmdbPavement,
-                e => Math.Clamp(e.Width, 7.5, 25),
+                e => Math.Clamp(e.Width, 7.5, 18.0),
                 nodeDiscs: true);
             AddSmoothEdges(
                 _taxiEdges.Where(e => e.PathType == "PARKING"),
@@ -1050,7 +1080,7 @@ public partial class ProgramH4
         // SetAmdbMode refreshes on the way back in.
         if (!_amdbBuilt || !_amdbMode) return;
         foreach (var line in _amdbCentreLines)
-            line.StrokeThickness = 1.25 / _pixelsPerMeter;
+            line.StrokeThickness = 1.0 / _pixelsPerMeter;
         foreach (var (poly, _) in _amdbRunwayZones)
             poly.StrokeThickness = 1.2 / _pixelsPerMeter;
         foreach (var (poly, _) in _amdbApronVisuals)
@@ -1063,9 +1093,9 @@ public partial class ProgramH4
                 { 3.0 * _pixelsPerMeter, 2.0 * _pixelsPerMeter };
         }
         foreach (var line in _amdbParkingLines)
-            line.StrokeThickness = 1.2 / _pixelsPerMeter;
+            line.StrokeThickness = 1.0 / _pixelsPerMeter;
         foreach (var line in _amdbParkingTeeLines)
-            line.StrokeThickness = 1.2 / _pixelsPerMeter;
+            line.StrokeThickness = 1.0 / _pixelsPerMeter;
         foreach (var (shadow, wall, roof, hull) in _amdbTerminalVisuals)
         {
             var sx = 6.0 / _pixelsPerMeter;
@@ -1074,14 +1104,14 @@ public partial class ProgramH4
             var ry = -6.0 / _pixelsPerMeter;
             shadow.Points = new PointCollection(
                 hull.Select(pt => new Point(pt.X + sx, pt.Y + sy)));
-            shadow.StrokeThickness = 36;
+            shadow.StrokeThickness = 0;
             wall.Points = new PointCollection(
                 hull.Concat(hull.AsEnumerable().Reverse()
                     .Select(pt => new Point(pt.X + rx, pt.Y + ry))));
-            wall.StrokeThickness = 36;
+            wall.StrokeThickness = 0;
             roof.Points = new PointCollection(
                 hull.Select(pt => new Point(pt.X + rx, pt.Y + ry)));
-            roof.StrokeThickness = 37;
+            roof.StrokeThickness = 1.2 / _pixelsPerMeter;
         }
         foreach (var (box, text, x, y) in _amdbTaxiLabels)
         {

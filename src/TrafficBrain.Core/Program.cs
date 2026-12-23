@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 138;
+    private const int TestNumber = 139;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -4651,18 +4651,24 @@ public partial class ProgramH4
                 if (!_trafficMarkers.TryGetValue(id, out var dot) ||
                     dot.Parent == null)
                 {
-                    // External type only from its title; size is a
-                    // medium default until WING SPAN is requested.
+                    // External type from its title; size estimated
+                    // per silhouette until WING SPAN is requested.
+                    var kind = AircraftIcons.Classify(
+                        "", t.Info.Title, 35.8);
+                    var (spanM, lengthM) =
+                        AircraftIcons.Dimensions(kind);
                     dot = AircraftIcons.Build(
-                        AircraftIcons.Classify("", t.Info.Title, 35.8),
-                        35.8, 37.6, Brushes.Yellow);
+                        kind, spanM, lengthM, Brushes.Yellow);
+                    dot.Tag = spanM;
                     _trafficMarkers[id] = dot;
                     _worldLayer.Children.Add(dot);
                 }
                 var (tx, ty) = ToWorldMeters(t.Info.Latitude, t.Info.Longitude);
+                var extSpan = dot.Tag is double tagSpan
+                    ? tagSpan : 35.8;
                 AircraftIcons.Place(dot, tx, ty, t.Info.HeadingDeg,
-                    35.8, _pixelsPerMeter, 14.0);
-                PlaceIconLabel(id, t.Info.Callsign, tx, ty, 35.8);
+                    extSpan, _pixelsPerMeter, 14.0);
+                PlaceIconLabel(id, t.Info.Callsign, tx, ty, extSpan);
                 if (refreshTips) dot.ToolTip =
                     $"{(t.Info.Callsign.Length > 0 ? t.Info.Callsign : "Tráfico")} · " +
                     $"squawk {t.Info.Squawk:0000}\n" +
