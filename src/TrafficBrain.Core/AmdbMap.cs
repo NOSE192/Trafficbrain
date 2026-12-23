@@ -44,6 +44,10 @@ public partial class ProgramH4
         _runwayZoneState = new();
 
     private static readonly List<Path> _amdbCentreLines = new();
+    private static readonly List<Path> _amdbParkingLines = new();
+    private static readonly List<Line> _amdbParkingTeeLines = new();
+    private static readonly List<(Polygon Shadow, Polygon Wall,
+        Polygon Roof, List<Point> Hull)> _amdbTerminalVisuals = new();
     private static readonly List<(TextBlock Text, double X, double Y)>
         _amdbTerminalLabels = new();
     private static readonly List<(Line Solid, Line Dashed, AmdbWaitPoint Point)>
@@ -61,7 +65,7 @@ public partial class ProgramH4
     private static readonly SolidColorBrush AmdbPavement =
         new(Color.FromRgb(188, 193, 198));
     private static readonly SolidColorBrush AmdbApronPavement =
-        new(Color.FromRgb(124, 140, 170));
+        new(Color.FromRgb(156, 163, 175));
     private static readonly SolidColorBrush AmdbRunwayFill =
         new(Color.FromRgb(47, 51, 56));
     private static readonly SolidColorBrush AmdbYellow =
@@ -85,9 +89,13 @@ public partial class ProgramH4
     // BuildInferredTerminals) in the dark grey of the Navigraph
     // photo Jon sent, over the blue-grey apron.
     private static readonly SolidColorBrush AmdbTerminalFill =
-        new(Color.FromRgb(54, 60, 69));
+        new(Color.FromRgb(75, 85, 99)); // roof #4B5563
     private static readonly SolidColorBrush AmdbTerminalStroke =
-        new(Color.FromRgb(96, 106, 120));
+        new(Color.FromRgb(107, 114, 128)); // #6B7280
+    private static readonly SolidColorBrush AmdbTerminalWall =
+        new(Color.FromRgb(55, 65, 81)); // #374151
+    private static readonly SolidColorBrush AmdbTerminalShadow =
+        new(Color.FromArgb(89, 0, 0, 0));
 
     // ---- topology: built once per layout, before graph prepare ----
 
@@ -690,7 +698,7 @@ public partial class ProgramH4
         var aprons = 0;
         foreach (var cluster in ClusterPoints(all, 220, 3))
         {
-            var blob = ClusterBlob(cluster, 55, AmdbApronPavement);
+            var blob = ClusterBlob(cluster, 38, AmdbApronPavement);
             if (blob == null) continue;
             _amdbLayer.Children.Add(blob);
             aprons++;
@@ -711,16 +719,23 @@ public partial class ProgramH4
         var terminals = 0;
         foreach (var cluster in ClusterPoints(gateHeads, 170, 4))
         {
-            var blob = ClusterBlob(cluster, 26, AmdbTerminalFill);
-            if (blob == null) continue;
-            _amdbLayer.Children.Add(blob);
-            _amdbLayer.Children.Add(new Polygon
+            var hull = ConvexHull(cluster);
+            if (hull.Count < 3) continue;
+            // Test 138 fake 3D, no OSM: shadow, extruded walls
+            // and roof, offsets in screen px applied on refresh.
+            Polygon Make(Brush fill, Brush? stroke = null) => new()
             {
-                Points = blob.Points, Fill = Brushes.Transparent,
-                Stroke = AmdbTerminalStroke, StrokeThickness = 52,
+                Fill = fill, Stroke = stroke ?? fill,
                 StrokeLineJoin = PenLineJoin.Round,
-                Opacity = 0.35, IsHitTestVisible = false
-            });
+                IsHitTestVisible = false
+            };
+            var shadow = Make(AmdbTerminalShadow);
+            var wall = Make(AmdbTerminalWall);
+            var roof = Make(AmdbTerminalFill, AmdbTerminalStroke);
+            _amdbLayer.Children.Add(shadow);
+            _amdbLayer.Children.Add(wall);
+            _amdbLayer.Children.Add(roof);
+            _amdbTerminalVisuals.Add((shadow, wall, roof, hull));
             terminals++;
             if (cluster.Count >= 8)
             {
@@ -750,6 +765,9 @@ public partial class ProgramH4
         _amdbBuilt = true;
         _amdbLayer.Children.Clear();
         _amdbCentreLines.Clear();
+        _amdbParkingLines.Clear();
+        _amdbParkingTeeLines.Clear();
+        _amdbTerminalVisuals.Clear();
         _amdbHoldVisuals.Clear();
         _amdbTaxiLabels.Clear();
         _amdbParkingLabels.Clear();
@@ -867,14 +885,18 @@ public partial class ProgramH4
         // a touch wider so stands melt into the apron.
         if (_taxiEdges != null)
         {
+            // Test 138: no bubble. Real width capped at 25 m;
+            // PARKING edges get no pavement at all, only the
+            // fine yellow lead-in below, stands sit on apron.
             AddSmoothEdges(
-                _taxiEdges.Where(e => e.PathType != "RUNWAY"),
-                e => e.PathType == "PARKING"
-                    ? AmdbApronPavement : AmdbPavement,
-                e => e.PathType == "PARKING"
-                    ? Math.Clamp(e.Width, 14, 60)
-                    : Math.Clamp(e.Width, 7.5, 60),
+                _taxiEdges.Where(e => e.PathType is "TAXI" or "PATH"),
+                _ => AmdbPavement,
+                e => Math.Clamp(e.Width, 7.5, 25),
                 nodeDiscs: true);
+            AddSmoothEdges(
+                _taxiEdges.Where(e => e.PathType == "PARKING"),
+                _ => AmdbYellow, _ => 0.3,
+                nodeDiscs: false, collect: _amdbParkingLines);
             // One continuous yellow centreline over everything,
             // runway crossings included.
             AddSmoothEdges(
@@ -968,15 +990,17 @@ public partial class ProgramH4
                 var along = (X: Math.Sin(h), Y: Math.Cos(h));
                 var cross = (X: Math.Cos(h), Y: -Math.Sin(h));
                 var len = Math.Clamp(stand.Radius ?? 25, 12, 35);
-                _amdbLayer.Children.Add(new Line
+                var teeA = new Line
                 {
                     X1 = x - along.X * len, Y1 = -(y - along.Y * len),
                     X2 = x + along.X * len * 0.4,
                     Y2 = -(y + along.Y * len * 0.4),
                     Stroke = AmdbYellow, StrokeThickness = 0.5,
                     IsHitTestVisible = false
-                });
-                _amdbLayer.Children.Add(new Line
+                };
+                _amdbParkingTeeLines.Add(teeA);
+                _amdbLayer.Children.Add(teeA);
+                var teeB = new Line
                 {
                     X1 = x + along.X * len * 0.4 - cross.X * 6,
                     Y1 = -(y + along.Y * len * 0.4 - cross.Y * 6),
@@ -984,11 +1008,13 @@ public partial class ProgramH4
                     Y2 = -(y + along.Y * len * 0.4 + cross.Y * 6),
                     Stroke = AmdbYellow, StrokeThickness = 0.5,
                     IsHitTestVisible = false
-                });
-                var text = $"{stand.Name} {stand.Number}{stand.Suffix}"
-                    .Trim();
-                if (text.Length == 0 || stand.Number == 0)
-                    text = stand.Type ?? "";
+                };
+                _amdbParkingTeeLines.Add(teeB);
+                _amdbLayer.Children.Add(teeB);
+                // Abbreviated like Navigraph: number only.
+                var text = stand.Number > 0
+                    ? $"{stand.Number}{stand.Suffix}" : "";
+                if (text.Length == 0) continue;
                 var label = new TextBlock
                 {
                     Text = text, Foreground = Brushes.White,
@@ -1024,7 +1050,7 @@ public partial class ProgramH4
         // SetAmdbMode refreshes on the way back in.
         if (!_amdbBuilt || !_amdbMode) return;
         foreach (var line in _amdbCentreLines)
-            line.StrokeThickness = Math.Max(0.45, 1.4 / _pixelsPerMeter);
+            line.StrokeThickness = 1.25 / _pixelsPerMeter;
         foreach (var (poly, _) in _amdbRunwayZones)
             poly.StrokeThickness = 1.2 / _pixelsPerMeter;
         foreach (var (poly, _) in _amdbApronVisuals)
@@ -1036,9 +1062,30 @@ public partial class ProgramH4
             dashed.StrokeDashArray = new DoubleCollection
                 { 3.0 * _pixelsPerMeter, 2.0 * _pixelsPerMeter };
         }
+        foreach (var line in _amdbParkingLines)
+            line.StrokeThickness = 1.2 / _pixelsPerMeter;
+        foreach (var line in _amdbParkingTeeLines)
+            line.StrokeThickness = 1.2 / _pixelsPerMeter;
+        foreach (var (shadow, wall, roof, hull) in _amdbTerminalVisuals)
+        {
+            var sx = 6.0 / _pixelsPerMeter;
+            var sy = 8.0 / _pixelsPerMeter;
+            var rx = -4.0 / _pixelsPerMeter;
+            var ry = -6.0 / _pixelsPerMeter;
+            shadow.Points = new PointCollection(
+                hull.Select(pt => new Point(pt.X + sx, pt.Y + sy)));
+            shadow.StrokeThickness = 36;
+            wall.Points = new PointCollection(
+                hull.Concat(hull.AsEnumerable().Reverse()
+                    .Select(pt => new Point(pt.X + rx, pt.Y + ry))));
+            wall.StrokeThickness = 36;
+            roof.Points = new PointCollection(
+                hull.Select(pt => new Point(pt.X + rx, pt.Y + ry)));
+            roof.StrokeThickness = 37;
+        }
         foreach (var (box, text, x, y) in _amdbTaxiLabels)
         {
-            box.Visibility = _pixelsPerMeter < 0.025
+            box.Visibility = _pixelsPerMeter < 0.04
                 ? Visibility.Collapsed : Visibility.Visible;
             text.FontSize = 11.0 / _pixelsPerMeter;
             box.Padding = new Thickness(
@@ -1050,10 +1097,24 @@ public partial class ProgramH4
                 x - (text.Text.Length * 4.0 + 6.0) / _pixelsPerMeter);
             Canvas.SetTop(box, y - 8.0 / _pixelsPerMeter);
         }
+        var placedLabels = new List<(double X, double Y, double W)>();
         foreach (var (text, x, y) in _amdbParkingLabels)
         {
-            text.Visibility = _pixelsPerMeter < 0.06
-                ? Visibility.Collapsed : Visibility.Visible;
+            // LOD: hidden far, anti-collision mid, all close.
+            var show = _pixelsPerMeter >= 0.22;
+            if (show && _pixelsPerMeter < 0.6)
+            {
+                var w = text.Text.Length * 6.5 + 8;
+                var px = x * _pixelsPerMeter;
+                var py = y * _pixelsPerMeter;
+                if (placedLabels.Any(q =>
+                        Math.Abs(q.X - px) < (q.W + w) / 2 &&
+                        Math.Abs(q.Y - py) < 15))
+                    show = false;
+                else placedLabels.Add((px, py, w));
+            }
+            text.Visibility = show
+                ? Visibility.Visible : Visibility.Collapsed;
             text.FontSize = 10.0 / _pixelsPerMeter;
             text.Padding = new Thickness(
                 3.0 / _pixelsPerMeter, 1.0 / _pixelsPerMeter,
