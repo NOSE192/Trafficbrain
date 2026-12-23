@@ -82,6 +82,99 @@ public sealed record AircraftTypeProfile(
 
     public double TaxiTurnSpeedKts => TaxiSpeedKts * 0.45;
 
+    // ---- Approach systems, per type (Test 132) ----
+    // One approach engine, parameters from the type: an ATR and an
+    // A380 do not cross the threshold, flare or sink alike, and a
+    // short regional runway does not take a 300 m aim point.
+    // VREF at reference landing weight (VAPP carries +5 kt).
+    public double ReferenceVrefKts => ApproachSpeedAtReferenceKts - 5.0;
+
+    /// ICAO approach category by VREF: A <91, B 91-120, C 121-140,
+    /// D 141-165, E >=166 kt. Fixed per type, not per flight.
+    public char ApproachCategory => ReferenceVrefKts switch
+    {
+        < 91 => 'A',
+        < 121 => 'B',
+        < 141 => 'C',
+        < 166 => 'D',
+        _ => 'E'
+    };
+
+    /// Eye-to-wheel height on approach, estimated from fuselage
+    /// length anchored on published values: A320 7.25 m (37.6 m),
+    /// B747 12.28 m (70.6 m), power-law between/around them.
+    /// Estimate, to refine per type against manuals.
+    public double EyeToWheelHeightMeters => Math.Clamp(
+        7.25 * Math.Pow(Math.Max(8.0, LengthMeters) / 37.6, 0.84),
+        2.5, 14.0);
+
+    /// Wheel height over the threshold on the 3 deg path. Bigger
+    /// types (higher cockpit, longer gear) cross higher so the
+    /// wheels still clear; A320-class keeps the classic ~50 ft.
+    public double WheelThresholdCrossingHeightFt => Math.Max(
+        ApproachCategory switch
+        {
+            'A' => 25.0,
+            'B' => 35.0,
+            'C' => 50.0,
+            'D' => 55.0,
+            _ => 60.0
+        },
+        // High cockpit (EWH >= 8 m, heavies): cross higher still
+        // or the wheels clip the threshold on the eye path.
+        EyeToWheelHeightMeters >= 11.0 ? 60.0 :
+        EyeToWheelHeightMeters >= 8.0 ? 55.0 : 0.0);
+
+    /// Eye height over the threshold (MEHT-style): wheel TCH plus
+    /// eye-to-wheel. A320: 50 ft + 23.8 ft = ~74 ft.
+    public double EyeThresholdCrossingHeightFt =>
+        WheelThresholdCrossingHeightFt +
+        EyeToWheelHeightMeters * 3.28084;
+
+    /// Aim point past the threshold for this type on a runway of
+    /// the given length: where the 3 deg path through wheel TCH
+    /// meets the pavement, pulled in on short runways so the
+    /// touchdown zone stays usable, never beyond 350 m.
+    public double AimPointMeters(double runwayLengthMeters)
+    {
+        var geometric = WheelThresholdCrossingHeightFt / 3.28084 /
+                        Math.Tan(3.0 * Math.PI / 180.0);
+        var cap = Math.Min(350.0,
+            Math.Max(120.0, runwayLengthMeters * 0.18));
+        return Math.Clamp(geometric, 120.0, cap);
+    }
+
+    /// Radio-altitude height where the flare starts: faster and
+    /// heavier types begin higher (more energy to kill, longer
+    /// gear). A320-class ~50 ft RA.
+    public double FlareHeightFt => Math.Max(
+        ApproachCategory switch
+        {
+            'A' => 25.0,
+            'B' => 35.0,
+            'C' => 50.0,
+            'D' => 55.0,
+            _ => 60.0
+        },
+        EyeToWheelHeightMeters >= 11.0 ? 60.0 :
+        EyeToWheelHeightMeters >= 8.0 ? 55.0 : 0.0);
+
+    /// Touchdown sink the flare schedules to, fpm.
+    public double TouchdownSinkFpm => ApproachCategory switch
+    {
+        'A' => 100.0,
+        'B' => 120.0,
+        'C' => 140.0,
+        'D' => 170.0,
+        _ => 190.0
+    };
+
+    /// Stabilized-approach sink limit: the 3 deg glide sink at
+    /// VREF (VREF x ~5.3 fpm/kt) with 35% margin, floored/capped.
+    /// A320 VREF 133 -> ~935 fpm; a heavy at 150 -> ~1055.
+    public double StabilizedSinkLimitFpm => Math.Clamp(
+        ReferenceVrefKts * 5.31 * 1.35, 650.0, 1200.0);
+
     public static AircraftTypeProfile A320Neo => new(
         "A20N", "Airbus A320neo", "Generic", "EU",
         AircraftRole.PassengerAirliner,
@@ -264,7 +357,11 @@ public sealed record AircraftInstance(
         $"TOW {TakeoffWeightKg:F0}, LW {LandingWeightKg:F0} kg, " +
         $"VR {RotationSpeedKts:F0} kt, VAPP {ApproachSpeedKts:F0} kt, " +
         $"TO dist {RequiredTakeoffDistanceMeters:F0} m, " +
-        $"LDG dist {RequiredLandingDistanceMeters:F0} m";
+        $"LDG dist {RequiredLandingDistanceMeters:F0} m, " +
+        $"app cat {Type.ApproachCategory}, " +
+        $"EWH {Type.EyeToWheelHeightMeters:F1} m, " +
+        $"wheel TCH {Type.WheelThresholdCrossingHeightFt:F0} ft, " +
+        $"flare {Type.FlareHeightFt:F0} ft RA";
 
     public static AircraftInstance DefaultA320 => new(
         AircraftTypeProfile.A320Neo,

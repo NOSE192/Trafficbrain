@@ -80,6 +80,9 @@ public class SimConnectClient : IDisposable
         public float Heading;
         public float LengthMeters;
         public float WidthMeters;
+        public double AltitudeMeters;
+        public float SlopeDeg;
+        public float TrueSlopeDeg;
         public int PrimaryNumber;
         public int PrimaryDesignator;
         public int SecondaryNumber;
@@ -245,7 +248,9 @@ public class SimConnectClient : IDisposable
     public sealed record FacilityRunway(
         string PrimaryName, string SecondaryName,
         double CenterLatitude, double CenterLongitude,
-        double Heading, double LengthMeters, double WidthMeters);
+        double Heading, double LengthMeters, double WidthMeters,
+        double AltitudeMeters = 0, double SlopeDeg = 0,
+        double TrueSlopeDeg = 0);
     public sealed record FacilityProcedureLeg(
         string Fix, double Latitude, double Longitude);
     public sealed record FacilityProcedure(
@@ -795,6 +800,7 @@ public class SimConnectClient : IDisposable
                      "N_RUNWAYS", "N_TAXI_POINTS", "N_TAXI_PARKINGS",
                      "N_TAXI_PATHS", "N_TAXI_NAMES",
                      "OPEN RUNWAY", "LATITUDE", "LONGITUDE", "HEADING", "LENGTH", "WIDTH",
+                     "ALTITUDE", "SLOPE", "TRUE_SLOPE",
                      "PRIMARY_NUMBER", "PRIMARY_DESIGNATOR",
                      "SECONDARY_NUMBER", "SECONDARY_DESIGNATOR",
                      "CLOSE RUNWAY",
@@ -1061,13 +1067,16 @@ public class SimConnectClient : IDisposable
                     var runway = (FacilityRunwayData)data.Data[0];
                     _logger.LogInformation(
                         "🏢 Facility API runway {Primary}/{Secondary}: " +
-                        "{Length:F0} m x {Width:F0} m, heading {Heading:F0}",
+                        "{Length:F0} m x {Width:F0} m, heading {Heading:F0}, " +
+                        "centre elev {Elev:F0} ft, slope {Slope:F2} deg " +
+                        "(true {TrueSlope:F2})",
                         RunwayEndName(runway.PrimaryNumber,
                                       runway.PrimaryDesignator),
                         RunwayEndName(runway.SecondaryNumber,
                                       runway.SecondaryDesignator),
                         runway.LengthMeters, runway.WidthMeters,
-                        runway.Heading);
+                        runway.Heading, runway.AltitudeMeters * 3.28084,
+                        runway.SlopeDeg, runway.TrueSlopeDeg);
                     _facilityRunways.Add(new FacilityRunway(
                         RunwayEndName(runway.PrimaryNumber,
                                       runway.PrimaryDesignator),
@@ -1075,7 +1084,8 @@ public class SimConnectClient : IDisposable
                                       runway.SecondaryDesignator),
                         runway.CenterLatitude, runway.CenterLongitude,
                         runway.Heading, runway.LengthMeters,
-                        runway.WidthMeters));
+                        runway.WidthMeters, runway.AltitudeMeters,
+                        runway.SlopeDeg, runway.TrueSlopeDeg));
                     break;
             }
         }

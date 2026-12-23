@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 131;
+    private const int TestNumber = 132;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -89,7 +89,7 @@ public partial class ProgramH4
     private static double _simLocalTimeSeconds;
     // ONE runway configuration per airport (Test 131): every moving
     // spawn uses this end, never the nearest or the dropdown.
-    private static (string Name,double Lat,double Lon,double Heading,double Length)? _activeRunway;
+    private static (string Name,double Lat,double Lon,double Heading,double Length,double ThrElevFt,double FarElevFt)? _activeRunway;
     private static string _activeRunwayAirport = "";
     private static string _runwayCandidate = "";
     private static DateTime _runwayCandidateSince;
@@ -163,7 +163,7 @@ public partial class ProgramH4
     private static DateTime _lastToolTipUpdate = DateTime.MinValue;
 
     // Runway ends from MSFS Facility Data.
-    private static readonly List<(string Name, double Lat, double Lon, double Heading, double Length)> _runwayEnds = new();
+    private static readonly List<(string Name, double Lat, double Lon, double Heading, double Length, double ThrElevFt, double FarElevFt)> _runwayEnds = new();
     private static double _groundAltitudeFt = 14.0;
     private static double _userLat, _userLon;
 
@@ -667,6 +667,8 @@ public partial class ProgramH4
                     $"Departure: {m.DepartureTime?.ToString("HH:mm") ?? "--:--"}   " +
                     $"Arrival: {m.ArrivalTime?.ToString("HH:mm") ?? "--:--"}\n" +
                     $"Speed: {m.GetSpeedKts():F0} kt   Alt: {m.GetAltitudeFt():F0} ft   " +
+                    $"RA: {m.RadioAltitudeFt:F0} ft   Thr: {m.ThresholdElevationFt:F0} ft   " +
+                    $"Cat {m.Profile.Type.ApproachCategory} EWH {m.Profile.Type.EyeToWheelHeightMeters:F1} m   " +
                     $"Hdg: {m.GetHeading():F0}°";
             }
 
@@ -1246,7 +1248,7 @@ public partial class ProgramH4
                 if (idx >= _runwayEnds.Count) return;
                 var rwy = _runwayEnds[idx];
                 var (lat, lon) = OffsetMeters(rwy.Lat, rwy.Lon, rwy.Heading, 60);
-                _aircraftManager?.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading, rwy.Length);
+                _aircraftManager?.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading, rwy.Length, rwy.ThrElevFt, rwy.FarElevFt);
                 SpawnStatic(lat, lon, rwy.Heading, $"runway {rwy.Name} start");
             };
 
@@ -1488,7 +1490,7 @@ public partial class ProgramH4
                     lineUp.Route.Count);
                 m.SetTaxiPath(taxiPath);
                 m.SetLineUpPath(lineUp.Route);
-                m.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading, rwy.Length);
+                m.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading, rwy.Length, rwy.ThrElevFt, rwy.FarElevFt);
                 DrawRoute(taxiPath);
                 DrawLineUp(lineUp.Route);
                 DrawFlightPlan(flightPlan);
@@ -1596,7 +1598,7 @@ public partial class ProgramH4
                     rwy.Name, spawnLat, spawnLon, rwy.Heading);
 
                 var m = NewFleetManager();
-                m.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading, rwy.Length);
+                m.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading, rwy.Length, rwy.ThrElevFt, rwy.FarElevFt);
                 CentreMapOn(spawnLat, spawnLon, pixelsPerMeter: 0.08);
                 m.SpawnAtParking(spawnLat, spawnLon, rwy.Heading);
 
@@ -1634,14 +1636,14 @@ public partial class ProgramH4
                 var arrivalsAhead = ArrivalsAhead();
                 var finalDistanceM = 5000 + arrivalsAhead * 2500.0;
                 var (spawnLat, spawnLon) = OffsetMeters(rwy.Lat, rwy.Lon, rwy.Heading, -finalDistanceM);
-                var spawnAltFt = _groundAltitudeFt +
+                var spawnAltFt = rwy.ThrElevFt + AircraftTypeProfile.A320Neo.WheelThresholdCrossingHeightFt +
                                  finalDistanceM * Math.Tan(3.0 * Math.PI / 180.0) * 3.28084;
 
                 Log.Information("LANDING: runway {Name}, spawn {Lat:F6}, {Lon:F6}, alt {Alt:F0} ft, hdg {Hdg:F1}",
                     rwy.Name, spawnLat, spawnLon, spawnAltFt, rwy.Heading);
 
                 var m = NewFleetManager();
-                m.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading, rwy.Length);
+                m.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading, rwy.Length, rwy.ThrElevFt, rwy.FarElevFt);
                 CentreMapOn(spawnLat, spawnLon, pixelsPerMeter: 0.03);
                 m.Spawn(spawnLat, spawnLon, rwy.Heading,
                         spawnAltFt, onGround: false, speedKts: 140);
@@ -1673,7 +1675,7 @@ public partial class ProgramH4
                 var finalDistanceM = 8000 + arrivalsAhead * 2500.0;
                 var (spawnLat, spawnLon) = OffsetMeters(
                     rwy.Lat, rwy.Lon, rwy.Heading, -finalDistanceM);
-                var spawnAltFt = _groundAltitudeFt +
+                var spawnAltFt = rwy.ThrElevFt + aircraft.Type.WheelThresholdCrossingHeightFt +
                     finalDistanceM * Math.Tan(3.0 * Math.PI / 180.0) * 3.28084;
                 var m = NewFleetManager();
                 m.Profile = aircraft;
@@ -1686,7 +1688,7 @@ public partial class ProgramH4
                     (lat, lon, heading, remaining, parkingId) =>
                         ReplanArrivalRoute(lat, lon, heading,
                             remaining, parkingId, aircraft);
-                m.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading, rwy.Length);
+                m.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading, rwy.Length, rwy.ThrElevFt, rwy.FarElevFt);
                 CentreMapOn(spawnLat, spawnLon, pixelsPerMeter: 0.03);
                 m.Spawn(spawnLat, spawnLon, rwy.Heading,
                         spawnAltFt, onGround: false, speedKts: 160);
@@ -1968,11 +1970,30 @@ public partial class ProgramH4
                 var (sLat, sLon) = OffsetMeters(
                     rwy.CenterLatitude, rwy.CenterLongitude,
                     rwy.Heading, rwy.LengthMeters / 2.0);
+                // Threshold elevations from Facility centre altitude
+                // + slope. Slope sign convention is not documented
+                // and some scenery reports nonsense, so cap the
+                // gradient at 2% here; each aircraft then calibrates
+                // the profile against GROUND ALTITUDE sampled on
+                // the runway itself (Test 132).
+                var centreFt = rwy.AltitudeMeters > 0
+                    ? rwy.AltitudeMeters * 3.28084 : _groundAltitudeFt;
+                var slopeDeg = Math.Abs(rwy.TrueSlopeDeg) > 0.001
+                    ? rwy.TrueSlopeDeg : rwy.SlopeDeg;
+                var gradient = Math.Clamp(
+                    Math.Tan(slopeDeg * Math.PI / 180.0), -0.015, 0.015);
+                var halfRiseFt = gradient * rwy.LengthMeters / 2.0 * 3.28084;
+                // Positive slope = uphill in the primary heading
+                // direction: primary threshold lower, far end higher.
                 _runwayEnds.Add((rwy.PrimaryName, pLat, pLon,
-                                 rwy.Heading, rwy.LengthMeters));
+                                 rwy.Heading, rwy.LengthMeters,
+                                 centreFt - halfRiseFt,
+                                 centreFt + halfRiseFt));
                 _runwayEnds.Add((rwy.SecondaryName, sLat, sLon,
                                  (rwy.Heading + 180.0) % 360.0,
-                                 rwy.LengthMeters));
+                                 rwy.LengthMeters,
+                                 centreFt + halfRiseFt,
+                                 centreFt - halfRiseFt));
                 _runwayWidthM[rwy.PrimaryName] = rwy.WidthMeters;
                 _runwayWidthM[rwy.SecondaryName] = rwy.WidthMeters;
             }
@@ -2201,7 +2222,7 @@ public partial class ProgramH4
     private static (double Along, double Cross) RunwayCoords(
         double lat, double lon,
         (string Name, double Lat, double Lon, double Heading,
-            double Length) rwy)
+            double Length, double ThrElevFt, double FarElevFt) rwy)
     {
         var east = (lon - rwy.Lon) * 111320.0 *
             Math.Cos(rwy.Lat * Math.PI / 180.0);
@@ -2214,7 +2235,7 @@ public partial class ProgramH4
     private static TaxiNode RwyNode(
         string id,
         (string Name, double Lat, double Lon, double Heading,
-            double Length) rwy,
+            double Length, double ThrElevFt, double FarElevFt) rwy,
         double along, double rightMeters = 0.0)
     {
         var (lat, lon) = OffsetMeters(rwy.Lat, rwy.Lon, rwy.Heading, along);
@@ -2271,7 +2292,7 @@ public partial class ProgramH4
     private static List<TaxiNode> BuildRunwayEntry(
         List<TaxiNode> taxiPath,
         (string Name, double Lat, double Lon, double Heading,
-            double Length) rwy,
+            double Length, double ThrElevFt, double FarElevFt) rwy,
         AircraftInstance ac)
     {
         var hold = taxiPath[^1];
@@ -2350,7 +2371,7 @@ public partial class ProgramH4
         BuildLineUpRoute(
             List<TaxiNode> taxiPath,
             (string Name, double Lat, double Lon, double Heading,
-                double Length) rwy,
+                double Length, double ThrElevFt, double FarElevFt) rwy,
             AircraftInstance ac)
     {
         var t = ac.Type;
@@ -2424,7 +2445,7 @@ public partial class ProgramH4
     private static List<TaxiNode> AppendRunwayEntry(
         List<TaxiNode> taxiPath, TaxiNode endNode,
         (string Name, double Lat, double Lon, double Heading,
-            double Length) rwy,
+            double Length, double ThrElevFt, double FarElevFt) rwy,
         AircraftInstance aircraft)
     {
         var path = new List<TaxiNode>(taxiPath);
@@ -3099,7 +3120,7 @@ public partial class ProgramH4
     // Real designator (06R, 24L...) from navdata when available;
     // the DB runway name field is an internal id, not a designator.
     private static string RunwayDesignator(
-        (string Name, double Lat, double Lon, double Heading, double Length) rwy)
+        (string Name, double Lat, double Lon, double Heading, double Length, double ThrElevFt, double FarElevFt) rwy)
     {
         // Facility Data names the ends directly (06R/24L); only
         // database-era internal names need the navdata lookup.
@@ -3117,11 +3138,11 @@ public partial class ProgramH4
     // current is outside tail/cross limits or a better end is
     // sustained 120 s (gusts never flip the airport).
     private static (string Name, double Lat, double Lon, double Heading,
-        double Length) SelectRunwayInUse(AircraftInstance aircraft)
+        double Length, double ThrElevFt, double FarElevFt) SelectRunwayInUse(AircraftInstance aircraft)
     {
         var windDir = _simEnvReceived ? _simWindDirectionDeg : 270;
         var windKt = _simEnvReceived ? _simWindVelocityKt : 0;
-        (double Head,double Cross) Comp((string,double,double,double,double) r){
+        (double Head,double Cross) Comp((string,double,double,double,double,double,double) r){
           var rel=(windDir-r.Item4)*Math.PI/180.0;
           return (windKt*Math.Cos(rel), Math.Abs(windKt*Math.Sin(rel))); }
         var best=_runwayEnds.OrderByDescending(r=>Comp(r).Head-Comp(r).Cross*0.2).First();
@@ -3155,7 +3176,7 @@ public partial class ProgramH4
     // re-sequences to the new end; taxi-out re-routes to the new
     // holding; line-up waits; takeoff roll and rollout continue.
     private static void ApplyRunwayChange(
-        (string Name,double Lat,double Lon,double Heading,double Length) rwy)
+        (string Name,double Lat,double Lon,double Heading,double Length,double ThrElevFt,double FarElevFt) rwy)
     {
         foreach (var m in _fleet.ToArray())
         {
@@ -3164,19 +3185,19 @@ public partial class ProgramH4
             {
               case AircraftManager.AircraftState.Final:
               case AircraftManager.AircraftState.FinalApproach:
-                m.SetRunwayAxis(rwy.Lat,rwy.Lon,rwy.Heading,rwy.Length);
+                m.SetRunwayAxis(rwy.Lat,rwy.Lon,rwy.Heading,rwy.Length,rwy.ThrElevFt,rwy.FarElevFt);
                 m.StartGoAround("runway change"); break;
               case AircraftManager.AircraftState.Base:
               case AircraftManager.AircraftState.Downwind:
               case AircraftManager.AircraftState.Cruise:
               case AircraftManager.AircraftState.GoAround:
-                m.SetRunwayAxis(rwy.Lat,rwy.Lon,rwy.Heading,rwy.Length); break;
+                m.SetRunwayAxis(rwy.Lat,rwy.Lon,rwy.Heading,rwy.Length,rwy.ThrElevFt,rwy.FarElevFt); break;
               case AircraftManager.AircraftState.TaxiOut:
               case AircraftManager.AircraftState.HoldingShort:
-                m.SetRunwayAxis(rwy.Lat,rwy.Lon,rwy.Heading,rwy.Length);
+                m.SetRunwayAxis(rwy.Lat,rwy.Lon,rwy.Heading,rwy.Length,rwy.ThrElevFt,rwy.FarElevFt);
                 RerouteTaxiToRunway(m,rwy); break;
               case AircraftManager.AircraftState.LineUp:
-                m.SetRunwayAxis(rwy.Lat,rwy.Lon,rwy.Heading,rwy.Length);
+                m.SetRunwayAxis(rwy.Lat,rwy.Lon,rwy.Heading,rwy.Length,rwy.ThrElevFt,rwy.FarElevFt);
                 Log.Information("✋ {C} en line-up espera nueva configuración RWY {D}",m.Callsign,RunwayDesignator(rwy)); break;
               default:
                 Log.Information("🛫 {C} en {S} continúa (cambio de pista no le afecta)",m.Callsign,st); break;
@@ -3185,7 +3206,7 @@ public partial class ProgramH4
     }
 
     private static void RerouteTaxiToRunway(AircraftManager m,
-        (string Name,double Lat,double Lon,double Heading,double Length) rwy)
+        (string Name,double Lat,double Lon,double Heading,double Length,double ThrElevFt,double FarElevFt) rwy)
     {
         if(_taxiGraph==null) return;
         var pos=m.GetPosition();
@@ -3207,7 +3228,7 @@ public partial class ProgramH4
     // distance this load needs. Logged, not enforced, while Jon
     // picks the runway manually for tests; ATC will enforce later.
     private static void LogRunwaySuitability(
-        (string Name, double Lat, double Lon, double Heading, double Length) rwy,
+        (string Name, double Lat, double Lon, double Heading, double Length, double ThrElevFt, double FarElevFt) rwy,
         AircraftInstance aircraft)
     {
         var manager = _aircraftManager;
@@ -4089,7 +4110,7 @@ public partial class ProgramH4
     }
 
     private static bool UserOnRunway(
-        (string Name, double Lat, double Lon, double Heading, double Length) rwy)
+        (string Name, double Lat, double Lon, double Heading, double Length, double ThrElevFt, double FarElevFt) rwy)
     {
         if (!_userPosition.HasValue || rwy.Name == null) return false;
         var east = (_userPosition.Value.Lon - rwy.Lon) * 111320.0 *

@@ -247,9 +247,10 @@ public class AircraftManager
     private bool _liftoffSent;
     private bool _pendingLiftoffInit;
     private bool _pendingTouchdownInit;
-    // A320: 3 deg glidepath crossing the threshold at ~50 ft aims at
-    // ~300 m; the flare then touches down around 450-550 m, in the zone.
-    private const double TouchdownAimMeters = 350.0;
+    // Aim point is per type and runway (Test 132): 3 deg path
+    // through this type's wheel TCH, pulled in on short runways.
+    private double TouchdownAimMeters =>
+        Profile.Type.AimPointMeters(_runwayLengthM);
     // PLANE ALTITUDE is the aircraft reference point, roughly 12 ft above
     // the pavement on an A320-class model with the gear down. Internal
     // altitude must include it: writing airport elevation as plane
@@ -271,6 +272,98 @@ public class AircraftManager
     private DateTime _spawnedAtUtc = DateTime.MinValue;
     private double _runwayHeading = 0;
     private double _runwayLengthM = 3000;
+    // Runway elevation profile (Test 132): threshold and far-end
+    // elevations from Facility Data (centre altitude + slope),
+    // then calibrated against GROUND ALTITUDE sampled while this
+    // aircraft is actually on the runway. Sloping fields (SEQM
+    // varies ~60 ft) made the airport-elevation reference float
+    // the aircraft and start the flare at the wrong height.
+    private double? _thresholdElevFt;
+    private double? _farEndElevFt;
+    private readonly Dictionary<int, (double Sum, int Count)>
+        _runwayProfileBins = new();
+    private bool _gate1000Checked, _gate500Checked;
+    private bool _gearDownCommanded;
+    public double ThresholdElevationFt
+    { get { lock (_sync) return _thresholdElevFt ?? _groundAltitudeFt; } }
+    /// Internal radio altimeter: gear height above the ground
+    /// actually below the aircraft (sampled GROUND ALTITUDE when
+    /// fresh, else the runway profile / airport reference).
+    public double RadioAltitudeFt
+    {
+        get
+        {
+            lock (_sync)
+            {
+                var below = _localGroundAltitudeFt ??
+                    (_runwayThreshold.HasValue
+                        ? RunwayGroundElevFt(AlongTrackFromThreshold())
+                        : _groundAltitudeFt);
+                return Math.Max(0.0,
+                    _currentAlt - _gearHeightFt - below);
+            }
+        }
+    }
+    private double RunwayGradient =>
+        _thresholdElevFt.HasValue && _farEndElevFt.HasValue &&
+        _runwayLengthM > 0
+            ? (_farEndElevFt.Value - _thresholdElevFt.Value) /
+              3.28084 / _runwayLengthM
+            : 0.0;
+    /// Ground elevation (ft) at a distance along the runway:
+    /// sampled profile bins when available, else the linear
+    /// threshold-to-far-end slope, else airport reference.
+    private double RunwayGroundElevFt(double alongM)
+    {
+        if (_runwayProfileBins.Count >= 2)
+        {
+            var bin = (int)Math.Floor(Math.Clamp(alongM, 0,
+                _runwayLengthM) / 100.0);
+            for (var d = 0; d <= 40; d++)
+            {
+                if (_runwayProfileBins.TryGetValue(bin - d, out var lo) &&
+                    _runwayProfileBins.TryGetValue(bin + d, out var hi))
+                    return (lo.Sum / lo.Count + hi.Sum / hi.Count) / 2.0;
+                if (_runwayProfileBins.TryGetValue(bin - d, out lo) && d > 3)
+                    return lo.Sum / lo.Count;
+                if (_runwayProfileBins.TryGetValue(bin + d, out hi) && d > 3)
+                    return hi.Sum / hi.Count;
+            }
+        }
+        if (_thresholdElevFt.HasValue && _farEndElevFt.HasValue)
+        {
+            var t = Math.Clamp(alongM / Math.Max(1.0, _runwayLengthM),
+                               0.0, 1.0);
+            return _thresholdElevFt.Value +
+                   (_farEndElevFt.Value - _thresholdElevFt.Value) * t;
+        }
+        return _thresholdElevFt ?? _groundAltitudeFt;
+    }
+    private void SampleRunwayProfile()
+    {
+        if (!_localGroundAltitudeFt.HasValue ||
+            !_runwayThreshold.HasValue) return;
+        if (_state is not (AircraftState.TakingOff or
+                           AircraftState.Takeoff or
+                           AircraftState.Rollout or
+                           AircraftState.LineUp or
+                           AircraftState.HoldingShort)) return;
+        var along = AlongTrackFromThreshold();
+        if (along < -50 || along > _runwayLengthM + 50) return;
+        // Only on the runway itself, not a parallel taxiway.
+        var (refLat, refLon) = _runwayThreshold.Value;
+        var east = (_currentLon - refLon) * 111320.0 *
+                   Math.Cos(refLat * Math.PI / 180.0);
+        var north = (_currentLat - refLat) * 111320.0;
+        var hdgRad = _runwayHeading * Math.PI / 180.0;
+        var cross = east * Math.Cos(hdgRad) - north * Math.Sin(hdgRad);
+        if (Math.Abs(cross) > 30) return;
+        var bin = (int)Math.Floor(Math.Clamp(along, 0,
+            _runwayLengthM) / 100.0);
+        _runwayProfileBins.TryGetValue(bin, out var cur);
+        _runwayProfileBins[bin] =
+            (cur.Sum + _localGroundAltitudeFt.Value, cur.Count + 1);
+    }
     
     // Aircraft state
     private uint? _aircraftObjectId;
@@ -542,7 +635,10 @@ public class AircraftManager
             // Keep tracking local terrain after takeover too: the
             // old early-return froze ground at the spawn point.
             if (e.GroundAltitudeFt > -1500 && e.GroundAltitudeFt < 20000)
+            {
                 _localGroundAltitudeFt = e.GroundAltitudeFt;
+                SampleRunwayProfile();
+            }
             if (_takenOver || !e.SimOnGround)
                 return;
             var measured = e.PlaneAltitudeFt - e.GroundAltitudeFt;
@@ -884,6 +980,7 @@ public class AircraftManager
 
     public void SetGear(bool down)
     {
+        lock (_sync) _gearDownCommanded = down;
         SendSystemEvent(down ? ClientEvent.GearDown : ClientEvent.GearUp, 0,
             down ? "GEAR DOWN" : "GEAR UP");
         SendSystemEvent(ClientEvent.GearSet, down ? 1u : 0u, "GEAR_SET");
@@ -986,17 +1083,33 @@ public class AircraftManager
         }
     }
 
-    public void SetRunwayAxis(double thresholdLat, double thresholdLon, double heading, double lengthM = 3000)
+    public void SetRunwayAxis(double thresholdLat, double thresholdLon,
+                              double heading, double lengthM = 3000,
+                              double thresholdElevFt = double.NaN,
+                              double farEndElevFt = double.NaN)
     {
         lock (_sync)
         {
+            var sameRunway = _runwayThreshold.HasValue &&
+                Math.Abs(_runwayThreshold.Value.Lat - thresholdLat) < 1e-6 &&
+                Math.Abs(_runwayThreshold.Value.Lon - thresholdLon) < 1e-6;
             _runwayThreshold = (thresholdLat, thresholdLon);
             _runwayHeading = NormalizeHeading(heading);
             _runwayLengthM = lengthM > 0 ? lengthM : 3000;
             _departureEnd = (thresholdLat, thresholdLon);
+            if (!double.IsNaN(thresholdElevFt))
+                _thresholdElevFt = thresholdElevFt;
+            if (!double.IsNaN(farEndElevFt))
+                _farEndElevFt = farEndElevFt;
+            if (!sameRunway) _runwayProfileBins.Clear();
+            _gate1000Checked = _gate500Checked = false;
         }
-        _logger.LogInformation("Runway axis set: threshold ({Lat:F6}, {Lon:F6}), hdg {Hdg:F1}",
-            thresholdLat, thresholdLon, heading);
+        _logger.LogInformation(
+            "Runway axis set: threshold ({Lat:F6}, {Lon:F6}), hdg {Hdg:F1}, " +
+            "thr elev {Thr:F0} ft, far elev {Far:F0} ft, gradient {Grad:P2}",
+            thresholdLat, thresholdLon, heading,
+            _thresholdElevFt ?? _groundAltitudeFt,
+            _farEndElevFt ?? _groundAltitudeFt, RunwayGradient);
     }
 
     public void StartTakeoff()
@@ -1041,6 +1154,7 @@ public class AircraftManager
             _runwayHeading = NormalizeHeading(heading);
             _finalPoint = (thresholdLat, thresholdLon);
             _approach = new ApproachProcedure(thresholdLat, thresholdLon, heading);
+            _gate1000Checked = _gate500Checked = false;
             SetGear(true);
             SetFlaps(4);
             if (_currentSpeedKts < 80) _currentSpeedKts = APPROACH_SPEED_KTS;
@@ -1468,8 +1582,10 @@ public class AircraftManager
         // A320 profile: rotate at VR 145 kt at 2.5 deg/s towards 11
         // degrees; liftoff when pitch and speed together say the wing is
         // flying (about 155 kt, 8.5 degrees), not on a bare speed trigger.
-        var accelMs2 = Math.Max(1.4, 4.5 * Profile.AccelerationFactor *
-            (1.0 - _currentSpeedKts / 240.0));
+        // Slope in takeoff performance: uphill steals acceleration
+        // (g * gradient), downhill gives it back.
+        var accelMs2 = Math.Max(1.0, 4.5 * Profile.AccelerationFactor *
+            (1.0 - _currentSpeedKts / 240.0) - 9.81 * RunwayGradient);
         _currentSpeedKts += accelMs2 / 0.514444 * dt;
 
         SteerToRunwayCentreline(dt, maxYawRate: _liftoffSent ? 3.0 : 1.5);
@@ -1527,6 +1643,8 @@ public class AircraftManager
             // Rotating about the main gear: the reference point rises
             // with pitch (about 12 ft lever), so the aircraft eases
             // off the ground instead of jumping at liftoff.
+            _groundAltitudeFt =
+                RunwayGroundElevFt(AlongTrackFromThreshold());
             _currentAlt = GroundPlaneAltitudeFt +
                           Math.Sin(Math.Max(0.0, _currentPitch) * Math.PI / 180.0) * 12.0;
             _verticalSpeedFpm = 0;
@@ -1808,6 +1926,7 @@ public class AircraftManager
         {
             _state = AircraftState.FinalApproach;
             _stateEntryTime = DateTime.UtcNow;
+            _gate1000Checked = _gate500Checked = false;
             SetGear(true);
             SetFlaps(4);
             _logger.LogInformation(
@@ -1866,11 +1985,14 @@ public class AircraftManager
             return;
         }
 
-        // Glidepath intercept 150 m past the threshold; the flare carries
-        // the aircraft to a touchdown around 470 m (numerical simulation
-        // of this profile), inside the touchdown zone.
+        // 3 deg glidepath referenced to the THRESHOLD elevation
+        // (not the airport reference: on sloping fields they differ
+        // by tens of feet, which started the flare early/late).
+        // Crosses the threshold at this type's wheel TCH, aim
+        // point per type/runway length.
         var remainingToAimM = TouchdownAimMeters - AlongTrackFromThreshold();
-        var heightAglFt = _currentAlt - GroundPlaneAltitudeFt;
+        var thresholdElevFt = _thresholdElevFt ?? _groundAltitudeFt;
+        var heightAglFt = _currentAlt - _gearHeightFt - thresholdElevFt;
 
         // IAS inertia: the speed chases VAPP plus the longitudinal
         // gust with a lag, so a head gust first balloons the
@@ -1943,6 +2065,50 @@ public class AircraftManager
         var headingErrorDeg = Math.Abs(WrapAngle(_runwayHeading - _currentHeading));
         var notStabilized = heightAglFt is < 700 and > 250 &&
                             (Math.Abs(crossTrackM) > 250 || headingErrorDeg > 25);
+        // Stabilized-approach gates at 1000 and 500 ft above the
+        // threshold: speed VREF..VREF+20, sink within type limit,
+        // configuration, on the glidepath and centreline. Failing
+        // a gate = go-around, like a real stabilized check.
+        foreach (var gateFt in new[] { 1000.0, 500.0 })
+        {
+            var already = gateFt > 750 ? _gate1000Checked : _gate500Checked;
+            if (already || heightAglFt > gateFt) continue;
+            if (gateFt > 750) _gate1000Checked = true;
+            else _gate500Checked = true;
+            var vrefKt = Profile.ApproachSpeedKts - 5.0;
+            var glideDevFt = heightAglFt - glideAglFt;
+            var failures = new List<string>();
+            if (_currentSpeedKts < vrefKt - 2 ||
+                _currentSpeedKts > vrefKt + 20)
+                failures.Add($"speed {_currentSpeedKts:F0} kt " +
+                             $"(VREF {vrefKt:F0}..{vrefKt + 20:F0})");
+            if (_verticalSpeedFpm <
+                -Profile.Type.StabilizedSinkLimitFpm)
+                failures.Add($"sink {_verticalSpeedFpm:F0} fpm " +
+                    $"(limit {Profile.Type.StabilizedSinkLimitFpm:F0}, " +
+                    $"cat {Profile.Type.ApproachCategory})");
+            if (!_gearDownCommanded || _flapTarget < 0.99)
+                failures.Add("not in landing configuration");
+            if (Math.Abs(glideDevFt) > Math.Max(60.0, gateFt * 0.15))
+                failures.Add($"glide deviation {glideDevFt:F0} ft");
+            if (Math.Abs(crossTrackM) > 150)
+                failures.Add($"cross-track {crossTrackM:F0} m");
+            _logger.LogInformation(
+                "📐 Stabilized gate {Gate:F0} ft above threshold: " +
+                "RA {Ra:F0} ft, speed {Speed:F0} kt, sink {Sink:F0} fpm, " +
+                "glide dev {Dev:F0} ft, cross {Cross:F0} m -> {Verdict}",
+                gateFt, RadioAltitudeFt, _currentSpeedKts,
+                _verticalSpeedFpm, glideDevFt, crossTrackM,
+                failures.Count == 0 ? "STABILIZED"
+                                    : string.Join(", ", failures));
+            if (failures.Count > 0)
+            {
+                StartGoAround(
+                    $"not stabilized at {gateFt:F0} ft gate: " +
+                    string.Join(", ", failures));
+                return;
+            }
+        }
         if (RunwayOccupied && secondsToThreshold <= 30)
         {
             StartGoAround("runway occupied");
@@ -1966,24 +2132,33 @@ public class AircraftManager
             return;
         }
 
-        if (heightAglFt <= 50.0)
+        if (heightAglFt <= Profile.Type.FlareHeightFt)
         {
             _state = AircraftState.Landing;
             _stateEntryTime = DateTime.UtcNow;
-            _logger.LogInformation("▶ State: Landing (flare at {Dist:F0} m from threshold)",
-                                   AlongTrackFromThreshold());
+            _logger.LogInformation(
+                "▶ State: Landing (flare at {Dist:F0} m from threshold, " +
+                "RA {Ra:F0} ft, thr elev {Thr:F0} ft)",
+                AlongTrackFromThreshold(), RadioAltitudeFt,
+                thresholdElevFt);
         }
     }
 
     private void UpdateLanding(double dt)
     {
-        // Progressive flare from 50 ft: sink rate scheduled by height
-        // (about -680 fpm at 50 ft, -460 at 30 ft, -240 at 10 ft, -130 at
-        // touchdown), pitch easing up to about 4.5 degrees, speed bleeding
+        // Progressive flare from this type's flare height: sink
+        // scheduled by RA to its touchdown sink, pitch easing up
+        // to about 4.5 degrees, speed bleeding
         // to VREF. No INITPOSITION at touchdown: re-initialising on the
         // ground snapped the aircraft up by the gear height. The ground
         // definition writes take over and the sim settles it.
-        var heightAglFt = Math.Max(0.0, _currentAlt - GroundPlaneAltitudeFt);
+        // Flare by radio altitude over the runway profile at this
+        // point, so an uphill/downhill touchdown zone neither
+        // floats nor drops the aircraft in.
+        var touchdownGroundFt =
+            RunwayGroundElevFt(AlongTrackFromThreshold());
+        var heightAglFt = Math.Max(0.0,
+            _currentAlt - _gearHeightFt - touchdownGroundFt);
 
         // Flare wings-level: de-crab with rudder, wings stay flat.
         _currentBank = Approach(_currentBank, 0, 8.0 * dt);
@@ -2002,16 +2177,22 @@ public class AircraftManager
         var targetPitch = Math.Clamp(5.0 - heightAglFt * 0.05, 2.5, 5.0);
         _currentPitch = Approach(_currentPitch, targetPitch, 1.5 * dt);
 
+        // Sink schedule scaled to this type: touchdown sink at
+        // 0 ft RA rising to glide sink at flare height.
+        var tdSink = Profile.Type.TouchdownSinkFpm;
         var flareSinkFpm = Math.Clamp(
-            -Math.Max(130.0, 130.0 + heightAglFt * 11.0) +
+            -Math.Max(tdSink, tdSink + heightAglFt *
+                (Profile.Type.StabilizedSinkLimitFpm / 1.35 - tdSink) /
+                Math.Max(10.0, Profile.Type.FlareHeightFt)) +
             _turbulence.VerticalFpm * 0.7,
-            -750.0, -70.0);
+            -850.0, -60.0);
         _verticalSpeedFpm = Approach(_verticalSpeedFpm, flareSinkFpm, 500.0 * dt);
         _currentAlt += _verticalSpeedFpm / 60.0 * dt;
 
-        if (_currentAlt <= GroundPlaneAltitudeFt)
+        if (_currentAlt <= touchdownGroundFt + _gearHeightFt)
         {
-            _currentAlt = GroundPlaneAltitudeFt;
+            _currentAlt = touchdownGroundFt + _gearHeightFt;
+            _groundAltitudeFt = touchdownGroundFt;
             _verticalSpeedFpm = 0;
             _exitRouteRequested = false;
             var tdDist = AlongTrackFromThreshold();
@@ -2027,8 +2208,11 @@ public class AircraftManager
             // short runway the rollout brakes that hard too.
             var remainingM = _runwayLengthM - tdDist;
             var speedMs = _currentSpeedKts * 0.514444;
-            var stoppingM = speedMs * speedMs / (2 * 3.0);
-            if (tdDist > 900 || stoppingM > remainingM * 0.9)
+            // Runway gradient in the stopping calculation: uphill
+            // helps, downhill lengthens the roll.
+            var brakeMs2 = Math.Max(1.5, 3.0 + 9.81 * RunwayGradient);
+            var stoppingM = speedMs * speedMs / (2 * brakeMs2);
+            if (tdDist > Math.Min(900.0, Math.Max(450.0, _runwayLengthM / 3.0)) || stoppingM > remainingM * 0.9)
             {
                 _state = AircraftState.GoAround;
                 _stateEntryTime = DateTime.UtcNow;
@@ -2224,6 +2408,8 @@ public class AircraftManager
         }
         
         _currentSpeedKts = Approach(_currentSpeedKts, TAXI_SPEED_KTS, _rolloutDecelKtS * dt);
+        // Follow the runway slope through the rollout.
+        _groundAltitudeFt = RunwayGroundElevFt(AlongTrackFromThreshold());
         _currentAlt = GroundPlaneAltitudeFt;
         _verticalSpeedFpm = 0;
         // Aerodynamic braking: hold the nose up after mains touchdown,
