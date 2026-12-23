@@ -285,9 +285,12 @@ public class SimConnectClient : IDisposable
         _expectedParkings, _expectedNames;
 
     /// <summary>Ask the sim for an object's resting height data (1 Hz).</summary>
-    public void RequestObjectInfo(uint objectId)
+    public void RequestObjectInfo(uint objectId, int requestOffset = 0)
     {
-        Enqueue(sc => sc.RequestDataOnSimObject(DataRequest.ObjectInfo,
+        // One request id per aircraft: sharing id 2 meant each new
+        // spawn replaced the previous aircraft's 1 Hz feed.
+        Enqueue(sc => sc.RequestDataOnSimObject(
+            (DataRequest)(200 + requestOffset),
             DataDefinition.ObjectInfo, objectId, SIMCONNECT_PERIOD.SECOND,
             SIMCONNECT_DATA_REQUEST_FLAG.DEFAULT, 0, 0, 0));
     }
@@ -1149,7 +1152,7 @@ public class SimConnectClient : IDisposable
             return;
         }
 
-        if (data.dwRequestID == (uint)DataRequest.ObjectInfo)
+        if (data.dwRequestID >= 200 && data.dwRequestID < 1000)
         {
             var info = (ObjectInfoData)data.dwData[0];
             ObjectInfoReceived?.Invoke(this, new ObjectInfoEventArgs

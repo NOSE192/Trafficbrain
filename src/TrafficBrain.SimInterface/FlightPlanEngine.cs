@@ -347,8 +347,12 @@ public static class FlightPlanEngine
                     legs.Add(new FlightPlanLeg(
                         leg.Name, FlightPlanLegType.Departure,
                         leg.Latitude, leg.Longitude,
-                        leg.AltitudeConstraintFt ??
-                            origin.ElevationFt + 3000,
+                        // Local circuit: never above pattern alt
+                        // (SEQM SID put legs at field+3000 while
+                        // pattern was field+2000: weird shape).
+                        Math.Min(patternAltitudeFt,
+                            leg.AltitudeConstraintFt ??
+                            patternAltitudeFt),
                         perf.InitialClimbSpeedKts,
                         FlyBy: leg.FlyBy,
                         MinimumAltitudeFt: leg.MinimumAltitudeFt,

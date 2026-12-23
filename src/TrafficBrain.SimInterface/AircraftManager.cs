@@ -261,6 +261,10 @@ public class AircraftManager
     // assumed 12 ft fought the gear compression: magnet down after
     // liftoff, then a sudden release nose-up.
     private double _gearHeightFt = 5.0;
+    // Local terrain under THIS aircraft (GROUND ALTITUDE, 1 Hz).
+    // Airport elevation is one number; SEQM terrain varies ~60 ft
+    // across the field, so a fixed ground plane floats/sinks.
+    private double? _localGroundAltitudeFt;
     private double GearHeightFt => _gearHeightFt;
     private double GroundPlaneAltitudeFt => _groundAltitudeFt + _gearHeightFt;
     private bool _takenOver;
@@ -377,6 +381,9 @@ public class AircraftManager
         GearUp = 33,
         SpoilersSet = 34,
         ReverseThrustToggle = 35,
+        AxisAilerons = 36,
+        AxisElevator = 37,
+        AxisRudder = 38,
     }
 
     public enum AircraftLight
@@ -529,8 +536,14 @@ public class AircraftManager
     {
         lock (_sync)
         {
-            if (_takenOver || !_aircraftObjectId.HasValue ||
-                e.ObjectId != _aircraftObjectId.Value || !e.SimOnGround)
+            if (!_aircraftObjectId.HasValue ||
+                e.ObjectId != _aircraftObjectId.Value)
+                return;
+            // Keep tracking local terrain after takeover too: the
+            // old early-return froze ground at the spawn point.
+            if (e.GroundAltitudeFt > -1500 && e.GroundAltitudeFt < 20000)
+                _localGroundAltitudeFt = e.GroundAltitudeFt;
+            if (_takenOver || !e.SimOnGround)
                 return;
             var measured = e.PlaneAltitudeFt - e.GroundAltitudeFt;
             if (measured is > 3.0 and < 30.0)
@@ -603,13 +616,18 @@ public class AircraftManager
             sc.MapClientEventToSimEvent(ClientEvent.FlapsSet, "FLAPS_SET");
             sc.MapClientEventToSimEvent(ClientEvent.SpoilersSet, "SPOILERS_SET");
             sc.MapClientEventToSimEvent(ClientEvent.ReverseThrustToggle, "THROTTLE_REVERSE_THRUST_TOGGLE");
+            sc.MapClientEventToSimEvent(ClientEvent.AxisAilerons, "AXIS_AILERONS_SET");
+            sc.MapClientEventToSimEvent(ClientEvent.AxisElevator, "AXIS_ELEVATOR_SET");
+            sc.MapClientEventToSimEvent(ClientEvent.AxisRudder, "AXIS_RUDDER_SET");
             foreach (var ev in new[] { ClientEvent.LandingLights, ClientEvent.StrobeLights,
                 ClientEvent.BeaconLights, ClientEvent.NavLights, ClientEvent.TaxiLights,
                 ClientEvent.LogoLights, ClientEvent.WingLights, ClientEvent.CabinLights,
                 ClientEvent.RecognitionLights, ClientEvent.PanelLights,
                 ClientEvent.GearSet, ClientEvent.GearDown, ClientEvent.GearUp,
                 ClientEvent.FlapsSet, ClientEvent.SpoilersSet,
-                ClientEvent.ReverseThrustToggle })
+                ClientEvent.ReverseThrustToggle,
+                ClientEvent.AxisAilerons, ClientEvent.AxisElevator,
+                ClientEvent.AxisRudder })
                 sc.AddClientEventToNotificationGroup(EventGroup.Highest, ev, false);
             sc.AddClientEventToNotificationGroup(EventGroup.Highest, ClientEvent.FreezeLatLon, false);
             sc.AddClientEventToNotificationGroup(EventGroup.Highest, ClientEvent.FreezeAlt, false);
@@ -781,7 +799,7 @@ public class AircraftManager
             {
                 // Let the sim rest it on its gear and measure the real
                 // gear height first; OnObjectInfo then takes over.
-                _simConnect.RequestObjectInfo(objectId);
+                _simConnect.RequestObjectInfo(objectId, _requestOffset);
             }
             else
             {
@@ -901,6 +919,11 @@ public class AircraftManager
         SendSystemEvent(ClientEvent.ReverseThrustToggle, 0,
             _reverseOn ? "REVERSE ON" : "REVERSE OFF");
     }
+
+    public List<TaxiNode>? GetTaxiPath()
+    { lock (_sync) return _taxiPath?.ToList(); }
+    public List<TaxiNode>? GetLineUpPath()
+    { lock (_sync) return _lineUpPath?.ToList(); }
 
     public void SetTaxiPath(List<TaxiNode> path)
     {
@@ -1057,10 +1080,17 @@ public class AircraftManager
                 AircraftState.LineUp)
                 return true;
             if (t.State is AircraftState.FinalApproach or
-                AircraftState.Final or AircraftState.Base)
+                AircraftState.Final or AircraftState.Base or
+                AircraftState.Airborne)
             {
-                var d = Distance(_currentLat, _currentLon, t.Lat, t.Lon);
-                if (d < 5000) return true;
+                // Jon's rule is arrival <5 km from the THRESHOLD,
+                // not from the holding aircraft (SEQM: holding at
+                // the far end measured >5 km and entered).
+                var d = _runwayThreshold.HasValue
+                    ? Distance(_runwayThreshold.Value.Lat,
+                               _runwayThreshold.Value.Lon, t.Lat, t.Lon)
+                    : Distance(_currentLat, _currentLon, t.Lat, t.Lon);
+                if (d < 5500) return true;
             }
         }
         return false;
@@ -1092,6 +1122,22 @@ public class AircraftManager
                 if (_state == AircraftState.NotSpawned) return;
             }
             else if (sc == null || !_aircraftObjectId.HasValue) return;
+
+            // Follow local terrain while on the ground (smooth,
+            // ~3 ft/s) so taxi over sloping scenery neither
+            // floats nor sinks. Airborne: ground stays as the
+            // runway reference for AGL decisions.
+            if (_localGroundAltitudeFt.HasValue && IsOnGroundState() &&
+                _state is not (AircraftState.TakingOff or
+                               AircraftState.Takeoff or
+                               AircraftState.Landing))
+            {
+                var delta = _localGroundAltitudeFt.Value -
+                            _groundAltitudeFt;
+                var step = Math.Clamp(delta, -0.1, 0.1);
+                _groundAltitudeFt += step;
+                _currentAlt += step;
+            }
 
             double dt;
             if (simulationTimeSeconds.HasValue && _lastSimulationTimeSeconds.HasValue)
@@ -2621,6 +2667,20 @@ public class AircraftManager
                 Elevator = elevatorDeg * degToRad,
                 Rudder = rudderDeg * degToRad
             });
+        // Alternative surface path: axis events (some AI models
+        // ignore DEFLECTION vars; Jon: rudder still frozen).
+        // Values -16383..16383, sent to this object only.
+        static uint Axis(double deg, double max) =>
+            (uint)(int)Math.Clamp(deg / max * 16383, -16383, 16383);
+        sc.TransmitClientEvent(objectId, ClientEvent.AxisAilerons,
+            Axis(aileronDeg, 25), EventGroup.Highest,
+            SIMCONNECT_EVENT_FLAG.GROUPID_IS_PRIORITY);
+        sc.TransmitClientEvent(objectId, ClientEvent.AxisElevator,
+            Axis(elevatorDeg, 25), EventGroup.Highest,
+            SIMCONNECT_EVENT_FLAG.GROUPID_IS_PRIORITY);
+        sc.TransmitClientEvent(objectId, ClientEvent.AxisRudder,
+            Axis(rudderDeg, 25), EventGroup.Highest,
+            SIMCONNECT_EVENT_FLAG.GROUPID_IS_PRIORITY);
 
         // Test 7 isolation: no velocity writes at all. The ~1 s
         // teleport pattern matched the velocity-write cadence.

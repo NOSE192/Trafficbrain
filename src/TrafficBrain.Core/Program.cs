@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 129;
+    private const int TestNumber = 130;
 
     private static SimConnectClient? _simConnect;
     private static readonly List<AircraftManager> _fleet = new();
@@ -426,13 +426,23 @@ public partial class ProgramH4
                     }
                     if (_runwayEnds.Count == 0) return;
                     var rwy = _runwayEnds[0];
-                    // Spawn on the apron, drive to the runway.
+                    // Own dispatch goes to the SELECTED aircraft
+                    // (the optional mod cannot choose a target:
+                    // it always responds to the user aircraft).
+                    var target = _aircraftManager
+                        ?.GetCurrentPosition();
+                    var (tLat, tLon) = target.HasValue
+                        ? (target.Value.Lat, target.Value.Lon)
+                        : (rwy.Lat, rwy.Lon);
+                    Log.Information(
+                        "🚒 Dispatch propio al avión seleccionado " +
+                        "{Callsign}", _aircraftManager?.Callsign);
                     var (spawnLat, spawnLon) = OffsetMeters(
-                        rwy.Lat, rwy.Lon, rwy.Heading + 180, 400);
+                        tLat, tLon, rwy.Heading + 180, 400);
                     _simConnect?.DispatchFireTrucks(
                         spawnLat, spawnLon, _groundAltitudeFt,
                         rwy.Heading, captured,
-                        rwy.Lat, rwy.Lon);
+                        tLat, tLon);
                     // Mark both trucks on the minimap (red squares);
                     // if they were not spawned, the app just did.
                     DrawFireTruckMarkers(spawnLat, spawnLon);
@@ -616,6 +626,7 @@ public partial class ProgramH4
                 {
                     _selectedAircraft = fleetList.SelectedIndex;
                     RefreshProfile();
+                    RedrawSelectedRoute();
                 }
             };
             leftPanel.Children.Add(fleetList);
@@ -1411,11 +1422,18 @@ public partial class ProgramH4
                         pr.Legs[^1].Latitude, pr.Legs[^1].Longitude,
                         _originLat, _originLon))
                     .FirstOrDefault();
+                // Local circuit only: a SID that leaves the
+                // neighbourhood (SEQM QIT4A, 107 km circuit)
+                // makes a weird pattern; fall back to the
+                // rectangular circuit instead.
                 var sidLegs = sid?.Legs.Where(l =>
                     PreparedTaxiGraph.DistanceMeters(
                         l.Latitude, l.Longitude,
-                        _originLat, _originLon) < 20000).ToList();
-                var sidPlan = sid == null || sidLegs!.Count < 2
+                        _originLat, _originLon) < 10000).ToList();
+                if (sidLegs != null && sid != null &&
+                    sidLegs.Count < sid.Legs.Count)
+                    sidLegs = null;
+                var sidPlan = sid == null || sidLegs == null || sidLegs.Count < 2
                     ? null : new ProcedurePlan(
                         sid.Name,
                         sidLegs.Select(l => new ProcedureLeg(
@@ -3287,6 +3305,9 @@ public partial class ProgramH4
             (_originLat == 0 && _originLon == 0)) return;
         _mapBuilt = true;
         _worldLayer.Children.Clear();
+        _fleetMarkers.Clear();
+        _trafficMarkers.Clear();
+        _userMarker = null;
         _loadedTiles.Clear();
         // Real satellite map under the airport drawing (Esri World
         // Imagery tiles, cached by WPF). If there is no internet the
@@ -3927,6 +3948,26 @@ public partial class ProgramH4
         return ms.ToArray();
     }
 
+    // Route of the SELECTED aircraft, not the first spawned:
+    // redraw taxi/line-up/flight-plan from its own manager.
+    private static void RedrawSelectedRoute()
+    {
+        var m = _aircraftManager;
+        if (m == null) return;
+        var taxi = m.GetTaxiPath();
+        if (taxi is { Count: >= 2 }) DrawRoute(taxi);
+        else if (_routeLine != null)
+            _routeLine.Points = new PointCollection();
+        var lineup = m.GetLineUpPath();
+        if (lineup is { Count: >= 2 }) DrawLineUp(lineup);
+        if (m.CurrentFlightPlan != null)
+            DrawFlightPlan(m.CurrentFlightPlan);
+        var pos = m.GetCurrentPosition();
+        if (pos.HasValue)
+            CentreMapOn(pos.Value.Lat, pos.Value.Lon,
+                pixelsPerMeter: _pixelsPerMeter);
+    }
+
     private static void DrawRoute(List<TaxiNode> path)
     {
         _lastRoutePath = path;
@@ -4174,8 +4215,13 @@ public partial class ProgramH4
     private static void DrawUserMarker()
     {
         if (_worldLayer == null || !_userPosition.HasValue) return;
-        if (_userMarker == null)
+        if (_userMarker == null || _userMarker.Parent == null)
         {
+            // BuildMap clears the world layer on layout load; the
+            // old marker object survived but was detached, so Jon's
+            // blue dot never came back (Test 129 report).
+            if (_userMarker?.Parent is Canvas oldParent)
+                oldParent.Children.Remove(_userMarker);
             _userMarker = new Ellipse
             {
                 Fill = Brushes.DodgerBlue,
