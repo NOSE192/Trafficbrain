@@ -56,20 +56,20 @@ public sealed class GroundVehicleCatalog
         NativeTitles = new()
     {
         [GroundVehicleRole.Catering] =
-            new[] { "ASO_CateringTruck", "Catering Truck" },
+            new[] { "ASO_Catering_Truck_01", "ASO_CateringTruck", "Catering Truck" },
         [GroundVehicleRole.BaggageLoader] =
-            new[] { "ASO_BaggageLoader", "Baggage Loader" },
+            new[] { "Aso_Baggage_Loader_01", "ASO_BaggageLoader", "Baggage Loader" },
         [GroundVehicleRole.BaggageCart] =
-            new[] { "ASO_BaggageCart", "Baggage Cart" },
+            new[] { "ASO_Baggage_Cart01", "ASO_BaggageTruck01", "ASO_BaggageCart", "Baggage Cart" },
         [GroundVehicleRole.BoardingStairs] =
-            new[] { "ASO_BoardingStairs", "Boarding Stairs" },
+            new[] { "ASO_Boarding_Stairs", "ASO_BoardingStairs", "Boarding Stairs" },
         [GroundVehicleRole.FuelTruck] =
-            new[] { "ASO_FuelTruck", "Fuel Truck" },
+            new[] { "Microsoft_Truck_EUR_Fuel_Short", "ASO_FuelTruck", "Fuel Truck" },
         [GroundVehicleRole.LavatoryTruck] =
-            new[] { "ASO_LavatoryTruck", "Lavatory Truck",
+            new[] { "Microsoft_Truck_Lavatory", "ASO_LavatoryTruck", "Lavatory Truck",
                     "ASO_ToiletTruck" },
         [GroundVehicleRole.PotableWaterTruck] =
-            new[] { "ASO_WaterTruck", "Water Truck",
+            new[] { "Microsoft_Truck_Water_02", "ASO_WaterTruck", "Water Truck",
                     "ASO_PotableWaterTruck" },
         [GroundVehicleRole.CleaningTruck] =
             new[] { "ASO_CleaningTruck", "Cleaning Truck",
@@ -78,8 +78,8 @@ public sealed class GroundVehicleCatalog
             new[] { "ASO_DeicingTruck", "Deicing Truck",
                     "ASO_DeIceTruck" },
         [GroundVehicleRole.GroundPowerUnit] =
-            new[] { "ASO_GroundPowerUnit", "Ground Power Unit",
-                    "ASO_GPU", "FSDT_GPU" },
+            new[] { "Car Ground Power Unit", "ASO_GroundPowerUnit",
+                    "Ground Power Unit", "ASO_GPU", "FSDT_GPU" },
         [GroundVehicleRole.AirConditioningUnit] =
             new[] { "ASO_AirConditioningUnit",
                     "Air Conditioning Unit", "ASO_ACU",
@@ -88,8 +88,8 @@ public sealed class GroundVehicleCatalog
             new[] { "ASO_AirStartUnit", "Air Start Unit",
                     "ASO_ASU", "FSDT_ASU" },
         [GroundVehicleRole.Cobus] =
-            new[] { "ASO_Cobus", "Cobus", "ASO_AirportBus",
-                    "Airport Bus", "FSDT_Cobus" },
+            new[] { "FSDT_Cobus_3000", "ASO_Shuttle_01", "ASO_Cobus",
+                    "Cobus", "ASO_AirportBus", "Airport Bus" },
         [GroundVehicleRole.UldLoader] =
             new[] { "ASO_UldLoader", "ULD Loader",
                     "ASO_CargoLoader", "Cargo Loader",
@@ -107,9 +107,9 @@ public sealed class GroundVehicleCatalog
             new[] { "ASO_GroundCrew", "GroundCrew",
                     "ASO_Wingwalker", "Wingwalker" },
         [GroundVehicleRole.PushbackTug] =
-            new[] { "ASO_Pushback", "ASO_Pushback_Tug",
-                    "Pushback Tug", "ASO_Tug01", "Tug",
-                    "Ground Tug" },
+            new[] { "ASO_Pushback_Blue", "ASO_Pushback_White",
+                    "ASO_Pushback", "ASO_Pushback_Tug",
+                    "Pushback Tug", "ASO_Tug01_White", "Tug" },
     };
 
     /// Ordered spawn candidates for a role: GSX livery matching the
@@ -119,7 +119,8 @@ public sealed class GroundVehicleCatalog
     {
         List<GroundVehicleModel> gsx;
         lock (_sync)
-            gsx = _models.Where(m => m.Role == role).ToList();
+            gsx = _models.Where(m => m.Role == role &&
+                !IsEditorObject(m.Title)).ToList();
         var ordered = gsx
             .OrderByDescending(m => airlineIcao != null &&
                 string.Equals(m.IcaoAirline, airlineIcao,
@@ -151,7 +152,8 @@ public sealed class GroundVehicleCatalog
                     lock (_sync)
                     {
                         _models.Clear();
-                        _models.AddRange(cached);
+                        _models.AddRange(cached.Where(m =>
+                            !IsEditorObject(m.Title)));
                         GsxFound = true;
                     }
                     _logger.LogInformation(
@@ -251,8 +253,27 @@ public sealed class GroundVehicleCatalog
         Flush();
     }
 
+    /// Test 156: GSX ships editor/marker/label objects inside
+    /// the same GroundVehicles folders (Jon's screenshot: giant
+    /// "GSX Editor" panels and "GPU"/"Stairs End" labels spawned
+    /// as vehicles). They are authoring aids, never vehicles:
+    /// exclude by name before any role keyword can claim them.
+    public static bool IsEditorObject(string text)
+    {
+        var t = text.ToLowerInvariant();
+        return t.Contains("editor") || t.Contains("marker") ||
+            t.Contains("label") || t.Contains("gizmo") ||
+            t.Contains("dummy") || t.Contains("debug") ||
+            t.Contains("helper") || t.Contains("waypoint") ||
+            t.Contains("_point") || t.Contains(" point") ||
+            t.Contains("_end") || t.Contains(" end") ||
+            t.Contains("position") || t.Contains("test_") ||
+            t.Contains("_test");
+    }
+
     private static GroundVehicleRole? Classify(string text)
     {
+        if (IsEditorObject(text)) return null;
         var t = text.ToLowerInvariant();
         // People are not vehicles: GSX passenger/crew figures
         // live inside vehicle folders and must never spawn as

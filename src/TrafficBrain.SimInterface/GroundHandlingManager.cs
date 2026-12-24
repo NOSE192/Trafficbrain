@@ -112,6 +112,10 @@ public sealed class GroundHandlingManager
         public bool PushbackStarted;
         public bool DoorsToggled;
         public bool JetwayToggled;
+        // Test 156 jetway verification (concept from Apron Life
+        // comparison): only toggle when the aircraft is actually
+        // parked aligned on its stand; otherwise rear stairs.
+        public bool JetwayFallbackStairs;
         public DateTime StartedUtc = DateTime.UtcNow;
     }
 
@@ -1274,12 +1278,56 @@ public sealed class GroundHandlingManager
         if (t.Jetway && !t.JetwayConnected &&
             m.ObjectId is { } oid)
         {
+            // Test 156: verify geometry before toggling. The
+            // sim only docks a bridge when the L1 door is where
+            // the stand expects it; toggling a misaligned
+            // aircraft just swings the bridge at nothing (and
+            // a second toggle would retract a good dock).
+            // Aligned on stand -> one toggle, guarded forever
+            // by JetwayToggled. Misaligned -> rear-left stairs
+            // clear of the retracted bridge, no bus at a
+            // contact gate.
+            var aligned = true;
+            var detail = "no stand pose, trusting gate type";
+            if (m.ArrivalStandPose is { } pose)
+            {
+                var pos = m.GetPosition();
+                var dist = DistanceM(pos.Lat, pos.Lon,
+                    pose.Lat, pose.Lon);
+                var hdgErr = Math.Abs(Wrap(
+                    m.GetHeading() - pose.HeadingDeg));
+                aligned = dist <= 8 && hdgErr <= 10;
+                detail = $"{dist:F1} m off stand, " +
+                    $"heading error {hdgErr:F0} deg";
+            }
             t.JetwayConnected = true;
-            t.JetwayToggled = true;
-            _sim.ToggleJetway(oid);
-            _logger.LogInformation(
-                "🧰 Jetway connected {Callsign} stand {Stand}",
-                m.Callsign, m.OriginStand);
+            if (aligned && !t.JetwayToggled)
+            {
+                t.JetwayToggled = true;
+                _sim.ToggleJetway(oid);
+                _logger.LogInformation(
+                    "🧰 Jetway connected {Callsign} stand " +
+                    "{Stand} ({Detail})",
+                    m.Callsign, m.OriginStand, detail);
+            }
+            else if (!aligned)
+            {
+                t.JetwayFallbackStairs = true;
+                foreach (var js in t.Services.Where(x => x.Jetway))
+                    js.Completed = true;
+                t.Services.Add(new Service
+                {
+                    Phase = 0, Name = "Escalera trasera",
+                    Detail = "sin pasarela: avión desalineado",
+                    DurationSec = 60,
+                    Role = GroundVehicleRole.BoardingStairs,
+                    PersistentUntilDeparture = true
+                });
+                _logger.LogWarning(
+                    "🧰 No jetway for {Callsign} ({Detail}) " +
+                    "-> rear stairs, clear of the bridge",
+                    m.Callsign, detail);
+            }
         }
         else if (!t.Jetway && !t.JetwayConnected)
         {
@@ -1318,9 +1366,11 @@ public sealed class GroundHandlingManager
                 _sim.ToggleAircraftExit(oid, 0);
                 _sim.ToggleAircraftExit(oid, 2);
             }
-            if (t.JetwayConnected && m.ObjectId is { } joid)
+            if (t.JetwayConnected && t.JetwayToggled &&
+                m.ObjectId is { } joid)
             {
                 t.JetwayConnected = false;
+                t.JetwayToggled = false;
                 foreach (var js in t.Services.Where(x => x.Jetway))
                     js.Completed = true;
                 _sim.ToggleJetway(joid);
@@ -1821,9 +1871,11 @@ public sealed class GroundHandlingManager
             // Bubble culling skips this: logical connections
             // survive, only visuals despawn.
             var m = t.Aircraft;
-            if (t.JetwayConnected && m.ObjectId is { } oid)
+            if (t.JetwayConnected && t.JetwayToggled &&
+                m.ObjectId is { } oid)
             {
                 t.JetwayConnected = false;
+                t.JetwayToggled = false;
                 _sim.ToggleJetway(oid);
             }
             if (t.DoorsToggled && m.ObjectId is { } doid)
