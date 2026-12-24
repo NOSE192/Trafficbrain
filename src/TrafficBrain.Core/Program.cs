@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 160;
+    private const int TestNumber = 161;
 
     private static SimConnectClient? _simConnect;
     private static GroundHandlingManager? _groundHandling;
@@ -255,7 +255,7 @@ public partial class ProgramH4
                         AppDomain.CurrentDomain.BaseDirectory,
                         // v153: new roles (ACU/ASU/cobus/ULD/
                         // chocks) force a fresh GSX scan.
-                        "ground-vehicles-cache-v159.json")));
+                        "ground-vehicles-cache-v161.json")));
             var firstManager = new AircraftManager(
                 loggerFactory.CreateLogger<AircraftManager>(), _simConnect, _nextRequestOffset);
             _nextRequestOffset += 10;

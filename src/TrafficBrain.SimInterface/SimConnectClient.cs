@@ -604,6 +604,10 @@ public class SimConnectClient : IDisposable
         public bool LightsSent;
         public bool AwaitingCreate;
         public double[] LastAnim = { -1, -1, -1, -1 };
+        // Test 161: FSDT/GSX animation LVars of the title
+        // actually created (from its model.xml).
+        public string[] AnimVars = Array.Empty<string>();
+        public double[] LastLVar = Array.Empty<double>();
         public DateTime LastAnimUtc = DateTime.MinValue;
     }
     private readonly ConcurrentDictionary<string, GroundVehicleState>
@@ -647,7 +651,24 @@ public class SimConnectClient : IDisposable
     // fire trucks); each animation var has its own definition
     // so a bad one can only lose its own animation.
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    // Test 161: driving vehicles do NOT write PLANE
+    // ALTITUDE. It was the aircraft's ground altitude, not
+    // the vehicle's terrain, and pinning a frozen vehicle
+    // to it fought the model's own ground contact/animation
+    // (sunk/floating, ramps frozen). Frozen lat/lon + the
+    // spawn altitude keep it on the apron. People climbing
+    // stairs keep the altitude definition (2192).
     private struct GroundVehicleData
+    {
+        public double Latitude;
+        public double Longitude;
+        public double Pitch;
+        public double Heading;
+        public double VelocityBodyZ;      // feet/second
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct GroundVehicleAltData
     {
         public double Latitude;
         public double Longitude;
@@ -707,15 +728,25 @@ public class SimConnectClient : IDisposable
                 SimConnect.SIMCONNECT_UNUSED);
         Add("PLANE LATITUDE", "degrees");
         Add("PLANE LONGITUDE", "degrees");
-        // Test 158: altitude written too, so walking people
-        // climb the boarding stairs step by step (lat/lon/alt
-        // interpolated) instead of sliding at ground level.
-        Add("PLANE ALTITUDE", "feet");
         Add("PLANE PITCH DEGREES", "degrees");
         Add("PLANE HEADING DEGREES TRUE", "degrees");
         Add("VELOCITY BODY Z", "feet per second");
         sc.RegisterDataDefineStruct<GroundVehicleData>(
             (DataDefinition)2190);
+        // People only (2192): altitude written so they climb
+        // the boarding stairs step by step (Test 158).
+        void AddAlt(string name, string unit) =>
+            sc.AddToDataDefinition((DataDefinition)2192, name,
+                unit, SIMCONNECT_DATATYPE.FLOAT64, 0.0f,
+                SimConnect.SIMCONNECT_UNUSED);
+        AddAlt("PLANE LATITUDE", "degrees");
+        AddAlt("PLANE LONGITUDE", "degrees");
+        AddAlt("PLANE ALTITUDE", "feet");
+        AddAlt("PLANE PITCH DEGREES", "degrees");
+        AddAlt("PLANE HEADING DEGREES TRUE", "degrees");
+        AddAlt("VELOCITY BODY Z", "feet per second");
+        sc.RegisterDataDefineStruct<GroundVehicleAltData>(
+            (DataDefinition)2192);
         // Animation vars isolated, one definition each.
         var animVars = new[]
         {
@@ -761,6 +792,27 @@ public class SimConnectClient : IDisposable
             "FREEZE_ALTITUDE_SET");
         sc.MapClientEventToSimEvent(TruckEvent.FreezeAtt,
             "FREEZE_ATTITUDE_SET");
+    }
+
+    // Test 161 second animation channel: one isolated
+    // definition per FSDT/GSX LVar (ids 2300+), registered
+    // on the pump thread when a vehicle is created.
+    private readonly Dictionary<string, int> _lvarDefs =
+        new(StringComparer.OrdinalIgnoreCase);
+    private int _nextLVarDef = 2300;
+
+    private int LVarDef(SimConnect sc, string name)
+    {
+        if (_lvarDefs.TryGetValue(name, out var id)) return id;
+        id = _nextLVarDef++;
+        _lvarDefs[name] = id;
+        sc.AddToDataDefinition((DataDefinition)id,
+            "L:" + name, "number",
+            SIMCONNECT_DATATYPE.FLOAT64, 0.0f,
+            SimConnect.SIMCONNECT_UNUSED);
+        sc.RegisterDataDefineStruct<GroundAnimData>(
+            (DataDefinition)id);
+        return id;
     }
 
     private void CreateGroundVehicleLocked(SimConnect sc,
@@ -860,15 +912,27 @@ public class SimConnectClient : IDisposable
         v.SpeedMps = speedMps;
         if (altitudeFt.HasValue) v.AltFt = altitudeFt.Value;
         if (_simConnect == null || v.ObjectId == 0) return;
-        _simConnect.SetDataOnSimObject((DataDefinition)2190,
-            v.ObjectId, SIMCONNECT_DATA_SET_FLAG.DEFAULT,
-            new GroundVehicleData
-            {
-                Latitude = lat, Longitude = lon,
-                Altitude = v.AltFt, Pitch = 0,
-                Heading = heading,
-                VelocityBodyZ = speedMps * 3.28084
-            });
+        if (altitudeFt.HasValue)
+            _simConnect.SetDataOnSimObject(
+                (DataDefinition)2192, v.ObjectId,
+                SIMCONNECT_DATA_SET_FLAG.DEFAULT,
+                new GroundVehicleAltData
+                {
+                    Latitude = lat, Longitude = lon,
+                    Altitude = v.AltFt, Pitch = 0,
+                    Heading = heading,
+                    VelocityBodyZ = speedMps * 3.28084
+                });
+        else
+            _simConnect.SetDataOnSimObject(
+                (DataDefinition)2190, v.ObjectId,
+                SIMCONNECT_DATA_SET_FLAG.DEFAULT,
+                new GroundVehicleData
+                {
+                    Latitude = lat, Longitude = lon, Pitch = 0,
+                    Heading = heading,
+                    VelocityBodyZ = speedMps * 3.28084
+                });
         // Animations: only the relevant one, only when it
         // changes, at most 4 Hz. A rejected anim var then
         // costs a few exceptions, never the vehicle's motion.
@@ -889,6 +953,37 @@ public class SimConnectClient : IDisposable
                     (DataDefinition)(2201 + i), v.ObjectId,
                     SIMCONNECT_DATA_SET_FLAG.DEFAULT,
                     new GroundAnimData { Value = anim[i] });
+            }
+        // Test 161: same deployment value to the model's
+        // own FSDT/GSX LVars (percent, or 0/1 for bool-like
+        // names), isolated definitions, 4 Hz on change.
+        var deploy01 = Math.Max(Math.Max(cateringOpen01,
+            baggageRamp01),
+            Math.Max(boardingRamp01, fuelHose01));
+        if (v.AnimVars.Length > 0 &&
+            (DateTime.UtcNow - v.LastAnimUtc)
+                .TotalMilliseconds >= 0)
+            for (var i = 0; i < v.AnimVars.Length; i++)
+            {
+                var name = v.AnimVars[i];
+                var value = name.Contains("deployed",
+                        StringComparison.OrdinalIgnoreCase) ||
+                    name.Contains("_on",
+                        StringComparison.OrdinalIgnoreCase) ||
+                    name.Contains("active",
+                        StringComparison.OrdinalIgnoreCase)
+                    ? (deploy01 > 0.5 ? 1 : 0)
+                    : Math.Round(deploy01 * 50) * 2;
+                if (i < v.LastLVar.Length &&
+                    Math.Abs(value - v.LastLVar[i]) < 0.01)
+                    continue;
+                if (i < v.LastLVar.Length)
+                    v.LastLVar[i] = value;
+                _simConnect.SetDataOnSimObject(
+                    (DataDefinition)LVarDef(_simConnect, name),
+                    v.ObjectId,
+                    SIMCONNECT_DATA_SET_FLAG.DEFAULT,
+                    new GroundAnimData { Value = value });
             }
         if (marshallerDistanceM.HasValue)
             _simConnect.SetDataOnSimObject((DataDefinition)2191,
@@ -2558,6 +2653,15 @@ public class SimConnectClient : IDisposable
             }
             gv.AwaitingCreate = false;
             gv.ObjectId = data.dwObjectID;
+            gv.AnimVars = GroundVehicleCatalog.Shared
+                .AnimVarsFor(gv.Titles[Math.Min(gv.TitleIndex,
+                    gv.Titles.Length - 1)]);
+            gv.LastLVar = Enumerable.Repeat(-1.0,
+                gv.AnimVars.Length).ToArray();
+            if (gv.AnimVars.Length > 0)
+                _logger.LogInformation(
+                    "🧰 {Key} anim LVars: {Vars}", gv.Key,
+                    string.Join(", ", gv.AnimVars));
             _logger.LogInformation(
                 "🧰 Vehicle {Title} created {Key}",
                 gv.Titles[Math.Min(gv.TitleIndex,
@@ -2580,7 +2684,7 @@ public class SimConnectClient : IDisposable
                 new GroundVehicleData
                 {
                     Latitude = gv.Lat, Longitude = gv.Lon,
-                    Altitude = gv.AltFt, Pitch = 0, Heading = gv.HeadingDeg,
+                    Pitch = 0, Heading = gv.HeadingDeg,
                     VelocityBodyZ = gv.SpeedMps * 3.28084
                 });
             ApplyGroundVehicleLightsLocked(sender, gv);

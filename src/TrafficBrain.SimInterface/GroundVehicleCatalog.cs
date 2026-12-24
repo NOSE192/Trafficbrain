@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
 
 namespace TrafficBrain.SimInterface;
@@ -22,7 +23,7 @@ public enum GroundVehicleRole
 
 public sealed record GroundVehicleModel(
     string Title, GroundVehicleRole Role, string? IcaoAirline,
-    string Source);
+    string Source, string[]? AnimVars = null);
 
 /// <summary>
 /// Catalog of ground vehicles actually installed on Jon's machine.
@@ -141,12 +142,41 @@ public sealed class GroundVehicleCatalog
             .OrderByDescending(m => airlineIcao != null &&
                 string.Equals(m.IcaoAirline, airlineIcao,
                     StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(m => CompletenessScore(m.Title))
             .ThenBy(m => m.Title, StringComparer.OrdinalIgnoreCase)
             .Select(m => m.Title)
             .Concat(NativeTitles[role])
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
         return ordered;
+    }
+
+    /// Test 161: GSX vehicles are modular; some titles are a
+    /// lone attachment (container/trailer/dolly) that GSX
+    /// couples to a tractor at runtime. Spawned alone they
+    /// look like half a vehicle (Jon's screenshots). Prefer
+    /// complete vehicles; attachments are excluded below.
+    private static int CompletenessScore(string title)
+    {
+        var t = title.ToLowerInvariant();
+        var score = 0;
+        foreach (var w in new[] { "truck", "vehicle", "unit",
+                     "loader", "stairs", "bus", "tug", "tractor" })
+            if (t.Contains(w)) score += 2;
+        foreach (var w in new[] { "cart", "dolly", "trailer",
+                     "container", "attachment" })
+            if (t.Contains(w)) score -= 3;
+        return score;
+    }
+
+    /// Animation LVars read from the model's model.xml at
+    /// scan time (Test 161), for the title actually created.
+    public string[] AnimVarsFor(string title)
+    {
+        lock (_sync)
+            return _models.FirstOrDefault(m => m.Title.Equals(
+                title, StringComparison.OrdinalIgnoreCase))
+                ?.AnimVars ?? Array.Empty<string>();
     }
 
     /// Scan the given Community roots (Steam/Store/custom). Safe to
@@ -242,7 +272,7 @@ public sealed class GroundVehicleCatalog
         // so people spawned as the bus (Jon's log). Parse every
         // title, classify by the TITLE, folder only as a hint
         // when the title itself is generic.
-        string? title = null, airline = null;
+        string? title = null, airline = null, model = null;
         void Flush()
         {
             if (string.IsNullOrWhiteSpace(title)) return;
@@ -254,7 +284,7 @@ public sealed class GroundVehicleCatalog
             // full stop; the folder is only a hint for a title
             // that is merely generic, never for a person/editor.
             if (IsExcludedTitle(title))
-            { title = null; airline = null; return; }
+            { title = null; airline = null; model = null; return; }
             var role = Classify(title) ??
                 (IsExcludedTitle(folder)
                     ? null : Classify(folder));
@@ -263,8 +293,9 @@ public sealed class GroundVehicleCatalog
                     StringComparison.OrdinalIgnoreCase)))
                 into.Add(new GroundVehicleModel(title, role.Value,
                     string.IsNullOrWhiteSpace(airline)
-                        ? null : airline, "GSX"));
-            title = null; airline = null;
+                        ? null : airline, "GSX",
+                    ReadModelAnimVars(cfgPath, model)));
+            title = null; airline = null; model = null;
         }
         foreach (var raw in File.ReadLines(cfgPath))
         {
@@ -279,8 +310,51 @@ public sealed class GroundVehicleCatalog
                 .Trim('"').Split(';')[0].Trim();
             if (key == "title") { Flush(); title = value; }
             else if (key == "icao_airline") airline = value;
+            else if (key == "model") model = value;
         }
         Flush();
+    }
+
+    /// Test 161: GSX service animations are driven by its
+    /// own LVars in model.xml, not (only) the native ground-
+    /// service simvars, so writing simvars alone left them
+    /// frozen. Read the FSDT/GSX LVars that look like service
+    /// deployment; SimConnectClient writes them alongside
+    /// the native vars, each in its own definition.
+    private static string[] ReadModelAnimVars(
+        string cfgPath, string? model)
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(cfgPath) ?? "";
+            var candidates = new List<string>();
+            if (!string.IsNullOrWhiteSpace(model))
+                candidates.Add(Path.Combine(dir,
+                    "model." + model, "model.xml"));
+            candidates.Add(Path.Combine(dir, "model", "model.xml"));
+            foreach (var path in candidates)
+            {
+                if (!File.Exists(path)) continue;
+                var xml = File.ReadAllText(path);
+                return Regex.Matches(xml,
+                        @"L:([A-Za-z0-9_]+)")
+                    .Select(m => m.Groups[1].Value)
+                    .Where(v =>
+                        (v.StartsWith("FSDT",
+                             StringComparison.OrdinalIgnoreCase) ||
+                         v.StartsWith("GSX",
+                             StringComparison.OrdinalIgnoreCase)) &&
+                        Regex.IsMatch(v,
+                            "anim|deploy|open|extend|lift|raise|" +
+                            "ramp|door|position|percent|height|" +
+                            "level|platform|boom|hose",
+                            RegexOptions.IgnoreCase))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Take(12).ToArray();
+            }
+        }
+        catch { /* unreadable model.xml: native vars only */ }
+        return Array.Empty<string>();
     }
 
     /// Test 156: GSX ships editor/marker/label objects inside
@@ -311,6 +385,14 @@ public sealed class GroundVehicleCatalog
     {
         if (IsEditorObject(text)) return true;
         var t = text.ToLowerInvariant();
+        // Test 161: modular attachments spawned alone are
+        // half a vehicle. A container/trailer/attachment is
+        // only a vehicle if the title also says loader/truck.
+        if ((t.Contains("container") || t.Contains("trailer") ||
+             t.Contains("attachment") || t.Contains("_module") ||
+             t.Contains(" module")) &&
+            !t.Contains("loader") && !t.Contains("truck"))
+            return true;
         if (t.Contains("marshaller") ||
             t.Contains("wingwalker") ||
             t.Contains("wing_walker") ||
