@@ -121,6 +121,13 @@ public sealed class GroundHandlingManager
         public double FollowRetireSec = -1;
         public (double Lat, double Lon) FollowRetireTarget;
         public bool FollowLights;
+        // Test 154 arrival escort: car drives to its station
+        // 50 m ahead of the holding aircraft before release.
+        public bool FollowArriving;
+        public (double Lat, double Lon, double Heading)
+            FollowRendezvous;
+        public int FollowRendezvousIndex;
+        public bool MarshallerReleaseDone;
         public Vehicle? WingLeft;
         public Vehicle? WingRight;
         public bool WingRetiring;
@@ -298,6 +305,14 @@ public sealed class GroundHandlingManager
                 DistanceM(pos.Lat, pos.Lon,
                     user.Value.Lat, user.Value.Lon) <= BubbleMeters;
 
+            // Test 154: arrival ground handling does not begin
+            // until the marshaller has crossed wands and left.
+            // Guidance (above) owns that release; until then no
+            // turnaround is built and no service clock runs.
+            if (state ==
+                    AircraftManager.AircraftState.Complete &&
+                !m.MarshallerReleased)
+                continue;
             if (!parked || m.ObjectId == null)
             {
                 if (_active.TryGetValue(key, out var old))
@@ -431,14 +446,22 @@ public sealed class GroundHandlingManager
         var lowVis = visibilityMeters < 1500;
         UpdateMarshaller(g, m, state, pos, inBubble,
             night || lowVis, dt, standPose);
-        UpdateFollowMe(g, m, state, pos, inBubble,
-            lowVis || forceFollowMe ||
+        // Test 154: every arrival is escorted, visibility or
+        // not, until the marshaller takes over at the stand.
+        var arrivalEscort = state is
+            AircraftManager.AircraftState.AwaitingFollowMe or
+            AircraftManager.AircraftState.TaxiIn;
+        UpdateFollowMe(g, m, state, pos,
+            inBubble || arrivalEscort,
+            arrivalEscort || lowVis || forceFollowMe ||
                 (night && parkingCount >= 80), dt);
         UpdateWingwalkers(g, m, fleet, state, pos, inBubble, dt);
         // Drop empty sessions so dictionaries stay fleet-sized.
         if (g.Marshaller == null && g.FollowMe == null &&
             g.WingLeft == null && g.WingRight == null &&
-            state is not (AircraftManager.AircraftState.TaxiIn or
+            state is not (
+                AircraftManager.AircraftState.AwaitingFollowMe or
+                AircraftManager.AircraftState.TaxiIn or
                 AircraftManager.AircraftState
                     .MarshallerGuidance or
                 AircraftManager.AircraftState.Pushback or
@@ -491,6 +514,7 @@ public sealed class GroundHandlingManager
             standPose)
     {
         var relevant = state is
+            AircraftManager.AircraftState.AwaitingFollowMe or
             AircraftManager.AircraftState.TaxiIn or
             AircraftManager.AircraftState.MarshallerGuidance or
             AircraftManager.AircraftState.Complete;
@@ -513,13 +537,33 @@ public sealed class GroundHandlingManager
                         (end.Latitude, end.Longitude)));
             }
         }
-        if (pose == null) return;
+        if (pose == null)
+        {
+            // No stand pose to marshal to: never wedge the
+            // arrival. Logical release a few seconds after
+            // completion so shutdown/handling can begin.
+            if (state ==
+                    AircraftManager.AircraftState.Complete &&
+                !g.MarshallerReleaseDone)
+            {
+                if (g.MarshallerDoneSec < 0)
+                    g.MarshallerDoneSec = 0;
+                g.MarshallerDoneSec += dt;
+                if (g.MarshallerDoneSec >= 3)
+                {
+                    g.MarshallerReleaseDone = true;
+                    m.MarkMarshallerReleased();
+                }
+            }
+            return;
+        }
         var (sLat, sLon, sHdg) = pose.Value;
         var distToStand = DistanceM(pos.Lat, pos.Lon, sLat, sLon);
-        // Spawn visual at 80 m, ahead of the stop line facing
-        // the aircraft, inside the bubble only.
-        if (g.Marshaller == null && inBubble &&
-            distToStand <= 80 &&
+        // Test 154: the marshaller waits AT the stand from
+        // the moment the stand is assigned, facing the
+        // arriving aircraft. Guidance visuals are exempt from
+        // the turnaround bubble (one figure per arrival).
+        if (g.Marshaller == null &&
             state != AircraftManager.AircraftState.Complete)
         {
             var at = Offset(sLat, sLon, sHdg,
@@ -530,13 +574,10 @@ public sealed class GroundHandlingManager
                 at.Lat, at.Lon, (sHdg + 180) % 360);
             _logger.LogInformation(
                 "🧍 Marshaller {Callsign} on stand {Stand} " +
-                "({Dist:F0} m out)", m.Callsign, m.OriginStand,
+                "waiting ({Dist:F0} m out)", m.Callsign,
+                m.OriginStand,
                 distToStand);
         }
-        if (!inBubble && g.Marshaller != null &&
-            state != AircraftManager.AircraftState
-                .MarshallerGuidance)
-            RemoveVehicle(ref g.Marshaller);
         // Hand over at 45 m: from here signals only.
         if (state == AircraftManager.AircraftState.TaxiIn &&
             distToStand <= 45)
@@ -576,21 +617,28 @@ public sealed class GroundHandlingManager
             _sim.UpdateGroundVehicle(mv.Key, mv.Lat, mv.Lon,
                 mv.HeadingDeg, 0, 0, 0, 0, 0,
                 Math.Max(0, stopDist), headingError);
-            // Crossed wands / chocks: despawn 8 s after stop.
-            if (m.GetState() ==
-                AircraftManager.AircraftState.Complete)
+        }
+        // Crossed wands: marshaller leaves 8 s after the stop
+        // (3 s logical if the visual never spawned). Only
+        // then: engines/lights off + ground handling begins.
+        if (m.GetState() ==
+                AircraftManager.AircraftState.Complete &&
+            !g.MarshallerReleaseDone)
+        {
+            if (g.MarshallerDoneSec < 0)
+                g.MarshallerDoneSec = 0;
+            g.MarshallerDoneSec += dt;
+            var wait = g.Marshaller != null ? 8 : 3;
+            if (g.MarshallerDoneSec >= wait)
             {
-                if (g.MarshallerDoneSec < 0)
-                    g.MarshallerDoneSec = 0;
-                g.MarshallerDoneSec += dt;
-                if (g.MarshallerDoneSec >= 8)
-                {
-                    RemoveVehicle(ref g.Marshaller);
-                    g.MarshallerDoneSec = -1;
-                    _logger.LogInformation(
-                        "🧍 Marshaller {Callsign} done, " +
-                        "despawned", m.Callsign);
-                }
+                RemoveVehicle(ref g.Marshaller);
+                g.MarshallerDoneSec = -1;
+                g.MarshallerReleaseDone = true;
+                _logger.LogInformation(
+                    "🧍 Marshaller {Callsign} done, leaving " +
+                    "stand {Stand}", m.Callsign,
+                    m.OriginStand);
+                m.MarkMarshallerReleased();
             }
         }
     }
@@ -602,6 +650,7 @@ public sealed class GroundHandlingManager
     {
         var taxiing = state is
             AircraftManager.AircraftState.TaxiOut or
+            AircraftManager.AircraftState.AwaitingFollowMe or
             AircraftManager.AircraftState.TaxiIn or
             AircraftManager.AircraftState.RunwayExit;
         if (!taxiing || !inBubble)
@@ -616,6 +665,7 @@ public sealed class GroundHandlingManager
             }
             g.FollowPath = null;
             g.FollowRetiring = false;
+            g.FollowArriving = false;
             return;
         }
         var path = m.GetTaxiPath();
@@ -625,23 +675,67 @@ public sealed class GroundHandlingManager
             path[^1].Longitude.ToString("F5");
         if (g.FollowMe == null && wanted && !g.FollowRetiring)
         {
-            // Spawn 50 m ahead of the aircraft along its path.
-            var start = PointAheadOnPath(path,
+            var holding = state ==
+                AircraftManager.AircraftState.AwaitingFollowMe;
+            // Arrival: car drives in from a lateral staging
+            // point and takes station 50 m ahead of the
+            // holding aircraft; the aircraft is released only
+            // when it is in position. Other taxi: on station.
+            var station = PointAheadOnPath(path,
                 m.GetTaxiWaypointIndex(), pos, 50);
+            var staging = Offset(station.Lat, station.Lon,
+                station.Heading, 25, 40);
+            (double Lat, double Lon, double Heading,
+                int Index) start = holding
+                ? (staging.Lat, staging.Lon,
+                    Bearing(staging,
+                        (station.Lat, station.Lon)),
+                    station.Index)
+                : station;
             g.FollowPath = path;
             g.FollowSignature = signature;
-            g.FollowIndex = start.Index;
+            g.FollowIndex = station.Index;
+            g.FollowRendezvous = (station.Lat, station.Lon,
+                station.Heading);
+            g.FollowRendezvousIndex = station.Index;
+            g.FollowArriving = holding;
             g.FollowMe = SpawnGuidanceVehicle(
                 KeyOf(m) + "-followme",
                 GroundVehicleRole.FollowMe, m,
                 start.Lat, start.Lon, start.Heading);
             g.FollowLights = true;
             _sim.SetGroundVehicleLights(g.FollowMe.Key, true);
-            _logger.LogInformation(
-                "🚗 Follow-me {Callsign}: guiding 50 m ahead " +
-                "(low vis/night/forced)", m.Callsign);
+            _logger.LogInformation(holding
+                ? "🚗 Follow-me {Callsign}: dispatched to " +
+                  "holding point, aircraft waits for it"
+                : "🚗 Follow-me {Callsign}: guiding 50 m " +
+                  "ahead (low vis/night/forced)",
+                m.Callsign);
         }
         if (g.FollowMe is not { } fv) return;
+        if (g.FollowArriving)
+        {
+            var arrived = DriveTowards(fv,
+                g.FollowRendezvous.Lat, g.FollowRendezvous.Lon,
+                dt, g.FollowRendezvous.Heading);
+            _sim.UpdateGroundVehicle(fv.Key, fv.Lat, fv.Lon,
+                fv.HeadingDeg, fv.SpeedMps, 0, 0, 0, 0);
+            var holdGap = DistanceM(pos.Lat, pos.Lon,
+                fv.Lat, fv.Lon);
+            m.SetFollowMeGuide(false, holdGap, 0);
+            if (arrived || holdGap <= 52 &&
+                DistanceM(fv.Lat, fv.Lon,
+                    g.FollowRendezvous.Lat,
+                    g.FollowRendezvous.Lon) < 8)
+            {
+                g.FollowArriving = false;
+                g.FollowIndex = g.FollowRendezvousIndex;
+                fv.SpeedMps = 0;
+                m.SetFollowMeGuide(true, holdGap, 0);
+                m.ReleaseArrivalBehindFollowMe();
+            }
+            return;
+        }
         if (signature != g.FollowSignature && !g.FollowRetiring)
         {
             // Route changed under it (exit -> taxi-in, replan):
@@ -946,8 +1040,10 @@ public sealed class GroundHandlingManager
             !string.Equals(plan.Origin.Ident[..2],
                 plan.Destination.Ident[..2],
                 StringComparison.OrdinalIgnoreCase);
-        var longServices = full || estMinutes > 45 ||
-            international;
+        // Test 154 (testing): every service runs, each for
+        // its own duration in seconds. Nothing is stretched
+        // to a 45-minute scale; estMinutes is only reported.
+        var longServices = true;
         var uld = type.WingspanMeters >= 45 ||
             type.Role == AircraftRole.CargoAirliner;
         var t = new Turnaround
@@ -1007,7 +1103,7 @@ public sealed class GroundHandlingManager
             $"{load.BaggageKg:F0} kg equipaje · " +
             $"{load.CargoKg:F0} kg carga",
             120 + load.BaggageKg / 16.0, loaderRole);
-        // Long scale (>45 min) or international only.
+        // All services, each at its own testing duration.
         if (longServices)
         {
             Add(1, "Lavatory", "vaciado aguas residuales", 150,
@@ -1107,8 +1203,20 @@ public sealed class GroundHandlingManager
     /// GPU first, shutdown second — never the other way round.
     private void TickArrivalShutdown(Turnaround t)
     {
-        if (t.ArrivalShutdownDone) return;
         var m = t.Aircraft;
+        // Test 154 sequence: marshaller leaves -> engines and
+        // lights off -> ground handling (this turnaround,
+        // GPU included) begins. Shutdown no longer waits for
+        // the GPU on an arrival; FULL from Parked keeps the
+        // GPU-first rule below.
+        if (!t.ArrivalShutdownDone && !t.Full &&
+            m.GetState() ==
+                AircraftManager.AircraftState.Complete &&
+            m.MarshallerReleased)
+        {
+            m.ShutdownEnginesAndLightsAtStand();
+            t.ArrivalShutdownDone = true;
+        }
         bool Ready(GroundVehicleRole role)
         {
             var s = t.Services.FirstOrDefault(x =>
@@ -1123,6 +1231,8 @@ public sealed class GroundHandlingManager
             !Ready(GroundVehicleRole.GroundPowerUnit))
             return;
         m.SetGroundPowerConnected(true);
+        if (t.ArrivalShutdownDone && t.JetwayConnected)
+            return;
         // Shutdown only on arrival (marshaller -> Complete)
         // or inside FULL TURNAROUND. An aircraft spawned
         // Parked ready to depart keeps engines/lights until
@@ -1141,10 +1251,13 @@ public sealed class GroundHandlingManager
                 "🧰 Jetway connected {Callsign} stand {Stand}",
                 m.Callsign, m.OriginStand);
         }
-        else if (!t.Jetway)
+        else if (!t.Jetway && !t.JetwayConnected)
+        {
+            t.JetwayConnected = true; // access connected
             _logger.LogInformation(
                 "🧰 Remote stand {Callsign}: stairs + cobus, " +
                 "no jetway", m.Callsign);
+        }
     }
 
     /// Departure preparation (FULL TURNAROUND): APU start (or

@@ -49,6 +49,7 @@ internal static class ShellPhase
             "Rollout" => (ShellPhaseGroup.Runway, "Frenando en pista"),
             "RunwayExit" => (ShellPhaseGroup.Taxi, "Abandonando pista"),
             "AwaitingStand" => (ShellPhaseGroup.Taxi, "Esperando stand"),
+            "AwaitingFollowMe" => (ShellPhaseGroup.Taxi, "Esperando follow-me"),
             "TaxiIn" => (ShellPhaseGroup.Taxi, "Rodando al stand"),
             "Taxi" or "Taxiing" or "TaxiOut" => (ShellPhaseGroup.Taxi, "Rodando"),
             "HoldingShort" => (ShellPhaseGroup.Taxi, "En punto de espera"),

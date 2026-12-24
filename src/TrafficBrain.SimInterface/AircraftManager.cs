@@ -484,6 +484,9 @@ public class AircraftManager
     private double _followMeGapM = 50;
     private double _followMeSpeedKts;
     private bool _wingwalkerHold;
+    private DateTime _awaitingFollowMeSince;
+    private bool _marshallerReleased;
+    public bool MarshallerReleased => _marshallerReleased;
     private DateTime _yieldCooldownUntil = DateTime.MinValue;
     
     // Spawn parameters
@@ -665,6 +668,10 @@ public class AircraftManager
         Rollout,
         RunwayExit,
         AwaitingStand,
+        // Test 154: stand route ready but the aircraft holds
+        // at the holding/await point until the follow-me car
+        // has arrived ahead of it (no ATC yet to sequence it).
+        AwaitingFollowMe,
         TaxiIn,
         GoAround,
         LineUp,
@@ -1137,7 +1144,7 @@ public class AircraftManager
         lock (_sync)
         {
             if (_shutdownAtStand) return;
-            if (!_groundPowerConnected)
+            if (!_groundPowerConnected && !_marshallerReleased)
             {
                 _logger.LogWarning(
                     "🔌 Shutdown refused {Callsign}: GPU not " +
@@ -1160,8 +1167,10 @@ public class AircraftManager
                  })
             SetLight(light, false);
         _logger.LogInformation(
-            "🔌 {Callsign} parked: engines off, lights off, " +
-            "on GPU power", Callsign);
+            "🔌 {Callsign} parked: engines off, lights off" +
+            (_groundPowerConnected ? ", on GPU power"
+                : " (marshaller released, GPU next)"),
+            Callsign);
     }
 
     /// APU start before GPU disconnect / pushback.
@@ -1273,6 +1282,7 @@ public class AircraftManager
                 pose.Value.Lat, pose.Value.Lon);
             if (dist > 45.0) return false;
             _marshallerStand = pose;
+            _marshallerReleased = false;
             _marshallerCommand = MarshallerCommand.StraightAhead;
             _marshallerStopDistanceM = dist;
             _state = AircraftState.MarshallerGuidance;
@@ -1316,6 +1326,38 @@ public class AircraftManager
             _followMeGapM = gapM;
             _followMeSpeedKts = guideSpeedKts;
         }
+    }
+
+    /// Test 154: follow-me is in position ahead; only now may
+    /// the arrival leave the holding point for its stand.
+    public bool ReleaseArrivalBehindFollowMe()
+    {
+        lock (_sync)
+        {
+            if (_state != AircraftState.AwaitingFollowMe)
+                return false;
+            _state = AircraftState.TaxiIn;
+            _stateEntryTime = DateTime.UtcNow;
+            _logger.LogInformation(
+                "🚗 Follow-me in position {Callsign}: leaving " +
+                "holding point behind it to stand {Stand} " +
+                "(overtaking forbidden)", Callsign, OriginStand);
+            return true;
+        }
+    }
+
+    /// Test 154: marshaller crossed wands and left. Engines/
+    /// lights may stop and ground handling may begin.
+    public void MarkMarshallerReleased()
+    {
+        lock (_sync)
+        {
+            if (_marshallerReleased) return;
+            _marshallerReleased = true;
+        }
+        _logger.LogInformation(
+            "🧍 Marshaller released {Callsign}: shutdown + " +
+            "ground handling may begin", Callsign);
     }
 
     /// Wingwalker obstacle stop during pushback/tow.
@@ -2195,6 +2237,9 @@ public class AircraftManager
                 case AircraftState.AwaitingStand:
                     UpdateAwaitingStand(dt);
                     break;
+                case AircraftState.AwaitingFollowMe:
+                    UpdateAwaitingFollowMe(dt);
+                    break;
                 case AircraftState.Takeoff:
                 case AircraftState.TakingOff:
                     UpdateTakeoff(dt);
@@ -2289,6 +2334,7 @@ public class AircraftManager
             AircraftState.TaxiOut or AircraftState.TaxiIn or
             AircraftState.MarshallerGuidance or
             AircraftState.RunwayExit or AircraftState.AwaitingStand or
+            AircraftState.AwaitingFollowMe or
             AircraftState.HoldingShort or AircraftState.LineUp => 1 | 2 | 16 | 32,
             AircraftState.TakingOff or AircraftState.Takeoff => 1 | 2 | 4 | 8 | 32,
             AircraftState.Climb or AircraftState.Cruise or
@@ -3431,11 +3477,8 @@ public class AircraftManager
                 _arrivalParkingId = pre.ParkingId;
                 _lastReplanWaypointIndex = -1;
                 OriginStand = pre.StandName;
-                _state = AircraftState.TaxiIn;
-                _stateEntryTime = DateTime.UtcNow;
-                _logger.LogInformation(
-                    "🅿 Stand assigned: {Stand} ({Count} taxi nodes)",
-                    pre.StandName, pre.Path.Count);
+                EnterAwaitingFollowMeLocked(pre.StandName,
+                    pre.Path.Count);
                 return;
             }
             _state = AircraftState.AwaitingStand;
@@ -3456,6 +3499,15 @@ public class AircraftManager
         var targetSpeed = turnError > 25.0
             ? TaxiSpeedForTurn(bearing)
             : Math.Min(Math.Max(TaxiSpeedForTurn(bearing), 12.0), 35.0);
+        // Test 154: the exit ends at a holding point where the
+        // aircraft waits for its follow-me, so brake
+        // progressively into it instead of arriving at taxi
+        // speed and freezing.
+        var exitRemaining = RemainingPathMeters(
+            _taxiPath, _currentWaypointIndex);
+        if (exitRemaining < 100)
+            targetSpeed = Math.Min(targetSpeed, Math.Max(
+                StopSpeedCapKts(exitRemaining), 1.5));
         MoveToward(waypoint.Latitude, waypoint.Longitude, bearing,
                    targetSpeed, dt, onGround: true);
     }
@@ -3479,17 +3531,57 @@ public class AircraftManager
             _arrivalParkingId = route.ParkingId;
             _lastReplanWaypointIndex = -1;
             OriginStand = route.StandName;
-            _state = AircraftState.TaxiIn;
-            _stateEntryTime = DateTime.UtcNow;
-            _logger.LogInformation(
-                "🅿 Stand assigned: {Stand} ({Count} taxi nodes)",
-                route.StandName, route.Path.Count);
+            EnterAwaitingFollowMeLocked(route.StandName,
+                route.Path.Count);
         }
         else
         {
             _awaitingStandSince = DateTime.UtcNow;
             _logger.LogWarning(
                 "⏸ No suitable free stand yet; holding at await point");
+        }
+    }
+
+    // Caller holds _sync. Route to the stand exists, but
+    // without ATC the arrival does not pass the holding point
+    // until its follow-me car is ahead of it (Test 154).
+    private void EnterAwaitingFollowMeLocked(string stand,
+        int nodes)
+    {
+        _state = AircraftState.AwaitingFollowMe;
+        _stateEntryTime = DateTime.UtcNow;
+        _awaitingFollowMeSince = DateTime.UtcNow;
+        _marshallerReleased = false;
+        _logger.LogInformation(
+            "🚗 Stand {Stand} ready ({Count} taxi nodes) " +
+            "{Callsign}: holding for follow-me car",
+            stand, nodes, Callsign);
+    }
+
+    private void UpdateAwaitingFollowMe(double dt)
+    {
+        // Progressive stop at the holding point, engines and
+        // taxi lights stay on while waiting for the car.
+        _currentSpeedKts = Approach(_currentSpeedKts, 0,
+            1.3 * dt);
+        _yawRateDegSec = Approach(_yawRateDegSec, 0, 5.0 * dt);
+        _currentBank = 0;
+        // Deadlock audit: GroundHandling drives the car in
+        // logically even outside the visual bubble, so this
+        // only fires if guidance never runs at all (manager
+        // not ticking / route vanished). 120 s is far beyond
+        // the car's rendezvous drive; then proceed unescorted
+        // with a loud log instead of holding forever.
+        if ((DateTime.UtcNow - _awaitingFollowMeSince)
+                .TotalSeconds > 120)
+        {
+            _logger.LogWarning(
+                "🚗 Follow-me never arrived {Callsign} after " +
+                "120 s: proceeding to stand {Stand} " +
+                "unescorted (deadlock failsafe)",
+                Callsign, OriginStand);
+            _state = AircraftState.TaxiIn;
+            _stateEntryTime = DateTime.UtcNow;
         }
     }
 
@@ -3705,12 +3797,14 @@ public class AircraftManager
                 AircraftState.TaxiIn or
                 AircraftState.RunwayExit)
         {
+            // Never overtake: at any gap the cap is the car's
+            // own speed plus a closing allowance that vanishes
+            // at the 50 m station. A stopped car = full stop
+            // once the gap closes to station.
             var cap = _followMeGapM < 45
                 ? Math.Max(0.0, (_followMeGapM - 36.0) * 0.45)
-                : _followMeGapM <= 55
-                    ? _followMeSpeedKts +
-                      Math.Max(0.0, _followMeGapM - 50.0) * 0.35
-                    : double.MaxValue;
+                : _followMeSpeedKts + Math.Max(0.0,
+                    (_followMeGapM - 50.0) * 0.25);
             speedKts = Math.Min(speedKts, cap);
         }
         // Follow the aircraft ahead: keep ~80 m, stop if it stops.
@@ -3799,6 +3893,7 @@ public class AircraftManager
         (_state is AircraftState.Parked or AircraftState.TaxiOut or AircraftState.TaxiIn
             or AircraftState.MarshallerGuidance
             or AircraftState.RunwayExit or AircraftState.AwaitingStand
+            or AircraftState.AwaitingFollowMe
             or AircraftState.HoldingShort or AircraftState.Rollout or AircraftState.RejectedTakeoff or AircraftState.Pushback or AircraftState.Towing or AircraftState.Complete) ||
         ((_state == AircraftState.TakingOff || _state == AircraftState.Takeoff) &&
             !_liftoffSent) ||
@@ -3825,7 +3920,8 @@ public class AircraftManager
                 AircraftState.Parked => "parked",
                 AircraftState.TaxiOut or AircraftState.TaxiIn or
             AircraftState.MarshallerGuidance or
-            AircraftState.RunwayExit or AircraftState.AwaitingStand => "taxi",
+            AircraftState.RunwayExit or AircraftState.AwaitingStand or
+            AircraftState.AwaitingFollowMe => "taxi",
                 AircraftState.HoldingShort => "holding_short",
                 AircraftState.Pushback => "pushback",
                 AircraftState.Towing => "towing",
@@ -4140,6 +4236,7 @@ public class AircraftManager
             _pushbackDone = false;
             _marshallerStand = null;
             _followMeActive = false;
+            _marshallerReleased = false;
             _wingwalkerHold = false;
             _enginesRunning = false;
             _apuRunning = false;

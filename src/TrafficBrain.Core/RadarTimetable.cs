@@ -298,6 +298,7 @@ public partial class ProgramH4
                 "Rollout" => "EN PISTA",
                 "RunwayExit" => "ABANDONANDO PISTA",
                 "AwaitingStand" => "ESPERANDO STAND",
+                "AwaitingFollowMe" => "ESPERANDO FOLLOW-ME",
                 "TaxiIn" => "RODANDO AL STAND",
                 "GoAround" => "MOTOR Y AL AIRE",
                 "Complete" => $"PARQUEO {stand}",
