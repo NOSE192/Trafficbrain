@@ -33,7 +33,18 @@ public sealed record GroundVehicleModel(
     string Source, string[]? AnimVars = null,
     string? CouatlType = null, string? TrailerTitle = null,
     string? AttachTitle = null, double[]? AttachXyz = null,
-    GroundAnimChannel[]? Channels = null, string? Folder = null);
+    GroundAnimChannel[]? Channels = null, string? Folder = null,
+    bool CargoOnly = false, string? ModelName = null,
+    bool PaxOnly = false, string[]? Conditions = null);
+
+/// Aircraft context Couatl conditions are evaluated against
+/// (Test 165 lupa): pushback by aircraftWeight (lb, verified
+/// in FSDT forum examples), fuel by capacity, ULD/stairs by
+/// sill height, bus by passenger count, isCargo by role.
+public sealed record GroundVehicleContext(
+    bool Cargo = false, double? AircraftWeightLb = null,
+    double? FuelCapacityKg = null, double? ExitAltMeters = null,
+    int? Passengers = null, double? CargoAltMeters = null);
 
 /// <summary>
 /// Catalog of ground vehicles actually installed on Jon's machine.
@@ -66,103 +77,116 @@ public sealed class GroundVehicleCatalog
 
     // Native MSFS 2024 titles (undocumented; vary by install, hence
     // candidate lists with CREATE_OBJECT_FAILED fallthrough).
+    // Documented MSFS container titles only (SDK SimObjects
+    // list). GSX titles come from the scan, never invented
+    // here: a guessed FSDT_* title only burns a create retry.
+    // Roles with no documented native title rely on GSX.
     private static readonly Dictionary<GroundVehicleRole, string[]>
         NativeTitles = new()
     {
         [GroundVehicleRole.Catering] =
-            new[] { "ASO_Catering_Truck_01", "ASO_CateringTruck", "Catering Truck" },
+            new[] { "ASO_Catering_Truck_01" },
         [GroundVehicleRole.BaggageLoader] =
-            new[] { "Aso_Baggage_Loader_01", "ASO_BaggageLoader", "Baggage Loader" },
+            new[] { "Aso_Baggage_Loader_01" },
         [GroundVehicleRole.BaggageCart] =
-            new[] { "ASO_Baggage_Cart01", "ASO_BaggageTruck01", "ASO_BaggageCart", "Baggage Cart" },
+            new[] { "ASO_Baggage_Cart01", "ASO_Baggage_Cart02",
+                    "ASO_BaggageTruck01" },
         [GroundVehicleRole.BoardingStairs] =
-            new[] { "ASO_Boarding_Stairs", "ASO_BoardingStairs", "Boarding Stairs" },
+            new[] { "ASO_Boarding_Stairs",
+                    "ASO_Boarding_Stairs_Red",
+                    "ASO_Boarding_Stairs_Yellow" },
         [GroundVehicleRole.FuelTruck] =
-            new[] { "Microsoft_Truck_EUR_Fuel_Short", "ASO_FuelTruck", "Fuel Truck" },
-        [GroundVehicleRole.LavatoryTruck] =
-            new[] { "Microsoft_Truck_Lavatory", "ASO_LavatoryTruck", "Lavatory Truck",
-                    "ASO_ToiletTruck" },
+            new[] { "ASO_FuelTruck01_White",
+                    "ASO_FuelTruck01_Black",
+                    "ASO_FuelTruck02_White",
+                    "ASO_FuelTruck02_Black" },
+        [GroundVehicleRole.LavatoryTruck] = Array.Empty<string>(),
         [GroundVehicleRole.PotableWaterTruck] =
-            new[] { "Microsoft_Truck_Water_02", "ASO_WaterTruck", "Water Truck",
-                    "ASO_PotableWaterTruck" },
-        [GroundVehicleRole.CleaningTruck] =
-            new[] { "ASO_CleaningTruck", "Cleaning Truck",
-                    "ASO_CabinCleaning" },
-        [GroundVehicleRole.DeicingTruck] =
-            new[] { "ASO_DeicingTruck", "Deicing Truck",
-                    "ASO_DeIceTruck" },
+            Array.Empty<string>(),
+        [GroundVehicleRole.CleaningTruck] = Array.Empty<string>(),
+        [GroundVehicleRole.DeicingTruck] = Array.Empty<string>(),
         [GroundVehicleRole.GroundPowerUnit] =
-            new[] { "Car Ground Power Unit", "ASO_GroundPowerUnit",
-                    "Ground Power Unit", "ASO_GPU", "FSDT_GPU" },
+            new[] { "ASO_Ground_Power_Unit" },
         [GroundVehicleRole.AirConditioningUnit] =
-            new[] { "ASO_AirConditioningUnit",
-                    "Air Conditioning Unit", "ASO_ACU",
-                    "FSDT_ACU", "ASO_PCA" },
-        [GroundVehicleRole.AirStartUnit] =
-            new[] { "ASO_AirStartUnit", "Air Start Unit",
-                    "ASO_ASU", "FSDT_ASU" },
+            Array.Empty<string>(),
+        [GroundVehicleRole.AirStartUnit] = Array.Empty<string>(),
         [GroundVehicleRole.Cobus] =
-            new[] { "FSDT_Cobus_3000", "ASO_Shuttle_01", "ASO_Cobus",
-                    "Cobus", "ASO_AirportBus", "Airport Bus" },
-        [GroundVehicleRole.UldLoader] =
-            new[] { "ASO_UldLoader", "ULD Loader",
-                    "ASO_CargoLoader", "Cargo Loader",
-                    "FSDT_ULDLoader" },
-        [GroundVehicleRole.ChocksCones] =
-            new[] { "ASO_Chocks", "Chocks", "ASO_SafetyCones",
-                    "Safety Cones", "FSDT_Chocks" },
+            new[] { "ASO_Shuttle_01_Gray",
+                    "ASO_Shuttle_01_Yellow" },
+        [GroundVehicleRole.UldLoader] = Array.Empty<string>(),
+        [GroundVehicleRole.ChocksCones] = Array.Empty<string>(),
         [GroundVehicleRole.Marshaller] =
-            new[] { "ASO_Marshaller", "Marshaller",
-                    "FSDT_Marshaller" },
+            new[] { "Marshaller_Male_Summer_Caucasian",
+                    "Marshaller_Female_Summer_Caucasian" },
         [GroundVehicleRole.FollowMe] =
-            new[] { "ASO_FollowMe", "Asobo_FollowMe",
-                    "FollowMe", "Follow Me" },
+            new[] { "aso_operation_truck", "ASO_CarUtility01" },
         [GroundVehicleRole.Wingwalker] =
-            new[] { "ASO_GroundCrew", "GroundCrew",
-                    "ASO_Wingwalker", "Wingwalker" },
+            new[] { "Tarmac_Male_Summer_Caucasian",
+                    "Tarmac_Female_Summer_Caucasian" },
         [GroundVehicleRole.Passenger] =
-            new[] { "FSDT_Passenger", "Asobo_Human_Passenger",
-                    "Passenger", "ASO_Passenger" },
+            new[] { "Tarmac_Male_Summer_Caucasian",
+                    "Tarmac_Female_Summer_Caucasian" },
         [GroundVehicleRole.RampAgent] =
-            new[] { "FSDT_GroundCrew", "FSDT_Operator",
-                    "ASO_GroundCrew", "GroundCrew",
-                    "ASO_RampAgent", "RampAgent" },
-        [GroundVehicleRole.Ambulift] =
-            new[] { "ASO_Ambulift", "Ambulift",
-                    "FSDT_Ambulift", "PRM Lift" },
+            new[] { "Tarmac_Male_Summer_Caucasian",
+                    "Tarmac_Female_Summer_Caucasian" },
+        [GroundVehicleRole.Ambulift] = Array.Empty<string>(),
         [GroundVehicleRole.CrewVan] =
-            new[] { "FSDT_Van_Passengers", "ASO_CrewVan",
-                    "Crew Van" },
-        [GroundVehicleRole.CargoUld] =
-            new[] { "FSDT_Pallet_AKE", "FSDT_Pallet_Cargo_01" },
+            new[] { "ASO_CarUtility01", "ASO_TruckUtility01" },
+        [GroundVehicleRole.CargoUld] = Array.Empty<string>(),
         [GroundVehicleRole.PushbackTug] =
             new[] { "ASO_Pushback_Blue", "ASO_Pushback_White",
-                    "ASO_Pushback", "ASO_Pushback_Tug",
-                    "Pushback Tug", "ASO_Tug01_White", "Tug" },
+                    "ASO_Tug01_White", "ASO_Tug02_White" },
     };
 
-    /// Ordered spawn candidates for a role: GSX livery matching the
-    /// flight's airline first, then other GSX, then native titles.
+    /// Ordered spawn candidates for a role. Open baggage
+    /// wagon beats airline livery (a closed wagon of the
+    /// right airline still hides the luggage); then GSX
+    /// livery matching the flight, then other GSX, then
+    /// documented native titles. Couatl conditions
+    /// (condition/condition_1..3) are evaluated against the
+    /// aircraft context when known: a condition that is
+    /// definitely false excludes the model, an unknown
+    /// variable only deprioritises it (never invents a no).
     public string[] Candidates(GroundVehicleRole role,
-        string? airlineIcao = null)
+        string? airlineIcao = null, bool cargo = false,
+        GroundVehicleContext? context = null)
     {
+        var ctx = (context ?? new GroundVehicleContext()) with
+            { Cargo = cargo };
         List<GroundVehicleModel> gsx;
         lock (_sync)
-            // Test 164: RoleFor already classified by folder/
-            // Couatl type; IsExcludedTitle here re-discarded
-            // _man/woman/crew titles (belt loader, stairs,
-            // cleaning crew). Only editor objects stay out.
+            // Test 165: Couatl isCargo / cargo-only liveries
+            // (UPS/FedEx/DHL...) must never serve a passenger
+            // aircraft, and PaxOnly models never a freighter.
+            // A generic RampAgent is never the fuel man, a
+            // hydrant operator, a catering-HALF man or a cabin
+            // attendant: those have their own Couatl types.
             gsx = _models.Where(m => m.Role == role &&
-                !IsEditorObject(m.Title)).ToList();
-        // Test 164: shortest-title ordering picked loose
-        // pieces (cargo dolly as baggage cart). Pin roles to
-        // their verified GSX folder when present.
+                !IsEditorObject(m.Title) &&
+                !HasPlaceholder(m.Title) &&
+                (cargo
+                    ? !IsPaxOnly(m)
+                    : !IsCargoOnly(m, airlineIcao)) &&
+                (role != GroundVehicleRole.RampAgent ||
+                    !IsExcludedRampAgent(m)) &&
+                (role != GroundVehicleRole.Passenger ||
+                    !m.Title.Contains("SEATED",
+                        StringComparison.OrdinalIgnoreCase)) &&
+                ConditionsPass(m, ctx))
+                .ToList();
+        // Pin roles to their verified GSX folder when present.
+        // Loader folder is cargo/pax specific and exact:
+        // StartsWith admitted FSDT_Baggage_Loader_Man_CARGO
+        // into passenger service, and the exact pax folder
+        // excluded the cargo man from freighters (165 lupa).
         var folders = new Dictionary<GroundVehicleRole, string>
         {
             [GroundVehicleRole.Catering] = "FSDT_Van_Catering",
-            [GroundVehicleRole.BaggageLoader] =
-                "FSDT_Baggage_Loader_Man",
-            [GroundVehicleRole.BaggageCart] = "FSDT_BaggageWagon",
+            [GroundVehicleRole.BaggageLoader] = cargo
+                ? "FSDT_Baggage_Loader_Man_CARGO"
+                : "FSDT_Baggage_Loader_Man",
+            [GroundVehicleRole.BaggageCart] = cargo
+                ? "FSDT_CargoWagon" : "FSDT_BaggageWagon",
             [GroundVehicleRole.FuelTruck] =
                 "FSDT_FuelTruck_Mercedes",
             [GroundVehicleRole.LavatoryTruck] =
@@ -175,15 +199,31 @@ public sealed class GroundVehicleCatalog
         };
         if (folders.TryGetValue(role, out var dir))
         {
+            var exact = role is GroundVehicleRole.BaggageLoader
+                or GroundVehicleRole.BaggageCart;
             var ok = gsx.Where(m => m.Folder != null &&
-                m.Folder.StartsWith(dir,
-                    StringComparison.OrdinalIgnoreCase)).ToList();
+                (exact
+                    ? m.Folder.Equals(dir,
+                        StringComparison.OrdinalIgnoreCase)
+                    : m.Folder.StartsWith(dir,
+                        StringComparison.OrdinalIgnoreCase)))
+                .ToList();
             if (ok.Count > 0) gsx = ok;
         }
         var ordered = gsx
-            .OrderByDescending(m => airlineIcao != null &&
+            // Open/railing wagon BEFORE airline (165 lupa).
+            .OrderBy(m => role == GroundVehicleRole.BaggageCart
+                ? m.Title.Contains("Open",
+                    StringComparison.OrdinalIgnoreCase) ? 0
+                  : m.Title.Contains("Railing",
+                    StringComparison.OrdinalIgnoreCase) ? 1 : 2
+                : 0)
+            .ThenByDescending(m => airlineIcao != null &&
                 string.Equals(m.IcaoAirline, airlineIcao,
                     StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(m => cargo && m.CargoOnly)
+            .ThenBy(m => UnknownConditions(m, ctx))
+            .ThenBy(m => (m.ModelName ?? "").Length)
             .ThenBy(m => m.Title.Length)
             .ThenBy(m => m.Title, StringComparer.OrdinalIgnoreCase)
             .Select(m => m.Title)
@@ -191,6 +231,216 @@ public sealed class GroundVehicleCatalog
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
         return ordered;
+    }
+
+    private static string ModelText(GroundVehicleModel m) =>
+        (m.Folder + "_" + m.Title + "_" + m.ModelName + "_" +
+         m.CouatlType).ToUpperInvariant();
+
+    private static bool IsCargoOnly(GroundVehicleModel m,
+        string? airlineIcao)
+    {
+        if (m.CargoOnly) return true;
+        var text = ModelText(m);
+        if (text.Contains("_CARGO") ||
+            text.Contains("CARGOLOADERMAN"))
+            return true;
+        // Cargo brands are only right when the flight itself
+        // is that brand; otherwise they are wrong-livery
+        // people/vehicles on a passenger turnaround.
+        foreach (var (token, icao) in new[]
+                 {
+                     ("UPS", "UPS"), ("FEDEX", "FDX"),
+                     ("DHL", "DHL"), ("AMAZON", "GTI"),
+                     ("CARGOLUX", "CLX"), ("KALITTA", "CKS"),
+                     ("ABX", "ABX")
+                 })
+            if ((text.Contains("_" + token) ||
+                 text.Contains(token + "_")) &&
+                !string.Equals(airlineIcao, icao,
+                    StringComparison.OrdinalIgnoreCase))
+                return true;
+        return false;
+    }
+
+    private static bool IsPaxOnly(GroundVehicleModel m)
+    {
+        if (m.PaxOnly) return true;
+        var text = ModelText(m);
+        return text.Contains("JETWAYPASSENGER") ||
+            text.Contains("JETWAYCREW") ||
+            text.Contains("CLEANINGCREW") ||
+            text.Contains("ATTENDANT") ||
+            text.Contains("_PASSENGER") &&
+                !text.Contains("PASSENGERBUS") &&
+                !text.Contains("VAN_PASSENGERS");
+    }
+
+    private static bool IsExcludedRampAgent(GroundVehicleModel m)
+    {
+        var text = ModelText(m);
+        return text.Contains("FUELMAN") ||
+            text.Contains("FUEL_MAN") ||
+            text.Contains("HYDRANT") ||
+            text.Contains("ATTENDANT") ||
+            text.Contains("JETWAYCREW") ||
+            text.Contains("_HALF") ||
+            text.Contains("HALF_") ||
+            text.Contains("CATERINGHALF");
+    }
+
+    private static bool HasPlaceholder(string? text) =>
+        text != null && (text.Contains("%(") ||
+            text.Contains("%s") || text.Contains("{") ||
+            text.Contains("}"));
+
+    private static bool ConditionsPass(GroundVehicleModel m,
+        GroundVehicleContext ctx) =>
+        (m.Conditions ?? Array.Empty<string>())
+            .All(c => EvaluateCondition(c, ctx) != false);
+
+    private static int UnknownConditions(GroundVehicleModel m,
+        GroundVehicleContext ctx) =>
+        (m.Conditions ?? Array.Empty<string>())
+            .Count(c => EvaluateCondition(c, ctx) == null);
+
+    /// Basic Couatl condition evaluator: %(name)g/f/d/s
+    /// placeholders, comparisons, and/or/not, parentheses,
+    /// True/False. Returns null when a variable is unknown
+    /// or the expression is beyond this grammar.
+    private static bool? EvaluateCondition(string condition,
+        GroundVehicleContext ctx)
+    {
+        try
+        {
+            var expr = Regex.Replace(condition,
+                @"%\((\w+)\)[a-zA-Z]",
+                match =>
+                {
+                    var value = ConditionVariable(
+                        match.Groups[1].Value, condition, ctx);
+                    return value ?? "\u0001";
+                });
+            if (expr.Contains('\u0001')) return null;
+            var tokens = Regex.Matches(expr,
+                    @"\(|\)|==|!=|>=|<=|>|<|-?\d+(?:\.\d+)?|" +
+                    @"[A-Za-z_]+")
+                .Select(x => x.Value).ToList();
+            var pos = 0;
+            string? Peek() => pos < tokens.Count
+                ? tokens[pos] : null;
+            bool Eat(string t)
+            {
+                if (!string.Equals(Peek(), t,
+                        StringComparison.OrdinalIgnoreCase))
+                    return false;
+                pos++;
+                return true;
+            }
+            double Operand()
+            {
+                var t = Peek() ??
+                    throw new FormatException();
+                pos++;
+                if (double.TryParse(t,
+                        System.Globalization.NumberStyles.Any,
+                        System.Globalization.CultureInfo
+                            .InvariantCulture, out var n))
+                    return n;
+                if (t.Equals("True",
+                        StringComparison.OrdinalIgnoreCase))
+                    return 1;
+                if (t.Equals("False",
+                        StringComparison.OrdinalIgnoreCase))
+                    return 0;
+                throw new FormatException();
+            }
+            bool Primary()
+            {
+                if (Eat("not")) return !Primary();
+                if (Eat("("))
+                {
+                    var v = Or();
+                    if (!Eat(")")) throw new FormatException();
+                    return v;
+                }
+                var left = Operand();
+                var op = Peek();
+                if (op is "==" or "!=" or ">=" or "<=" or
+                    ">" or "<")
+                {
+                    pos++;
+                    var right = Operand();
+                    return op switch
+                    {
+                        "==" => Math.Abs(left - right) < 1e-9,
+                        "!=" => Math.Abs(left - right) >= 1e-9,
+                        ">=" => left >= right,
+                        "<=" => left <= right,
+                        ">" => left > right,
+                        _ => left < right
+                    };
+                }
+                return left != 0;
+            }
+            bool And()
+            {
+                var v = Primary();
+                while (Eat("and")) v = Primary() && v;
+                return v;
+            }
+            bool Or()
+            {
+                var v = And();
+                while (Eat("or")) v = And() || v;
+                return v;
+            }
+            var result = Or();
+            return pos == tokens.Count ? result : null;
+        }
+        catch { return null; }
+    }
+
+    private static string? ConditionVariable(string name,
+        string condition, GroundVehicleContext ctx)
+    {
+        var inv = System.Globalization.CultureInfo
+            .InvariantCulture;
+        string Num(double v) => v.ToString("0.###", inv);
+        // Unit heuristics from the literal the cfg compares
+        // against: sill heights are metres (<=8) or feet;
+        // fuel capacity kg, lb (>=25000) or gallons (<12000).
+        var literals = Regex.Matches(condition,
+                @"(?<![\w.])-?\d+(?:\.\d+)?")
+            .Select(x => double.Parse(x.Value, inv)).ToList();
+        double Height(double meters) =>
+            literals.Any(x => Math.Abs(x) > 8)
+                ? meters * 3.28084 : meters;
+        return name.ToLowerInvariant() switch
+        {
+            "iscargo" => ctx.Cargo ? "True" : "False",
+            "aircraftweight" or "weight" or "totalweight" or
+                "grossweight" => ctx.AircraftWeightLb is { } w
+                    ? Num(w) : null,
+            "fuelcapacity" or "maxfuel" or "fuelquantity" =>
+                ctx.FuelCapacityKg is { } f
+                    ? Num(literals.Any(x => x >= 25000)
+                        ? f * 2.20462
+                        : literals.Any(x => x is > 0 and < 12000)
+                            ? f / 3.04 : f)
+                    : null,
+            "exitalt" or "dooralt" or "sillheight" =>
+                ctx.ExitAltMeters is { } e
+                    ? Num(Height(e)) : null,
+            "cargoalt" or "cargodooralt" or "uldheight" or
+                "holdalt" => (ctx.CargoAltMeters ??
+                    ctx.ExitAltMeters) is { } c
+                    ? Num(Height(c)) : null,
+            "passengers" or "numpassengers" or
+                "passengercount" or "pax" =>
+                ctx.Passengers is { } p ? Num(p) : null,
+            _ => null
+        };
     }
 
     /// Test 161: GSX vehicles are modular; some titles are a
@@ -250,7 +500,8 @@ public sealed class GroundVehicleCatalog
                         // titles misclassified via their folder;
                         // never resurrect them from cache either.
                         _models.AddRange(cached.Where(m =>
-                            !IsEditorObject(m.Title)));
+                            !IsEditorObject(m.Title) &&
+                            !HasPlaceholder(m.Title)));
                         GsxFound = true;
                     }
                     _logger.LogInformation(
@@ -321,8 +572,16 @@ public sealed class GroundVehicleCatalog
     // writing frame numbers into reused A-vars, not LVars.
     private sealed class CfgEntry
     {
-        public string? Title, Airline, Model, CouatlType, Trailer;
+        public string? Title, Airline, Model, Texture,
+            CouatlType, Trailer;
+        public List<string> Conditions = new();
     }
+
+    private static bool IsConditionKey(string key) =>
+        key is "condition" or "condition_1" or "condition_2" or
+            "condition_3" or "couatl.condition" or
+            "couatl.condition_1" or "couatl.condition_2" or
+            "couatl.condition_3";
 
     private static void ParseSimCfg(string cfgPath,
         List<GroundVehicleModel> into)
@@ -333,6 +592,7 @@ public sealed class GroundVehicleCatalog
         CfgEntry? cur = null;
         var section = "";
         string? couatlType = null, attach = null;
+        var conditions = new List<string>();
         double[]? attachXyz = null;
         var channels = new Dictionary<string,
             (string SimVar, double Initial,
@@ -353,23 +613,32 @@ public sealed class GroundVehicleCatalog
             if (eq < 0) continue;
             var key = line[..eq].Trim().ToLowerInvariant();
             var value = line[(eq + 1)..].Trim()
-                .Split(';')[0].Trim().Trim('"');
+                .Split(';')[0].Trim();
+            var slash = value.IndexOf(" //",
+                StringComparison.Ordinal);
+            if (slash >= 0) value = value[..slash].Trim();
+            value = value.Trim('"');
             if (section.StartsWith("fltsim") && cur != null)
             {
                 if (key == "title") cur.Title = value;
                 else if (key == "icao_airline")
                     cur.Airline = value;
                 else if (key == "model") cur.Model = value;
+                else if (key == "texture") cur.Texture = value;
                 else if (key == "couatl.type")
                     cur.CouatlType = value;
                 else if (key == "couatl.trailer")
                     cur.Trailer = value;
+                else if (IsConditionKey(key))
+                    cur.Conditions.Add(value);
                 else if (key.StartsWith("couatl.anim_"))
                     ParseAnim(key[7..], value, channels);
             }
             else if (section == "couatl")
             {
                 if (key == "type") couatlType = value;
+                else if (IsConditionKey(key))
+                    conditions.Add(value);
                 else if (key == "attach_object")
                     attach = value.Split(',')[0].Trim();
                 else if (key == "attach_xyz")
@@ -390,6 +659,17 @@ public sealed class GroundVehicleCatalog
             channels["lift"] = ("LIGHT HEADLIGHT INTENSITY", 0,
                 new List<GroundAnimSegment>
                 { new("lift", 0, 100, 10, false) });
+        // Test 165 ROOT CAUSE empty cart: BaggageWagon sim.cfg
+        // declares NO anim channel, so the WAGON BACK=11
+        // luggage-visibility write never ran. The behaviour
+        // XML shows 11 dummies gated by that A-var; give the
+        // wagon its synthetic channel at full luggage.
+        if (folder.Equals("FSDT_BaggageWagon",
+                StringComparison.OrdinalIgnoreCase) &&
+            channels.Count == 0)
+            channels["luggage"] =
+                ("WAGON BACK LINK ORIENTATION", 11,
+                 new List<GroundAnimSegment>());
         var chans = channels
             .Where(kv => kv.Value.SimVar.Length > 0)
             .Select(kv => new GroundAnimChannel(kv.Key,
@@ -399,16 +679,103 @@ public sealed class GroundVehicleCatalog
         {
             if (string.IsNullOrWhiteSpace(e.Title)) continue;
             var type = e.CouatlType ?? couatlType;
-            var role = RoleFor(folder, type, e.Title);
-            if (role == null) continue;
-            if (into.Any(m => m.Title.Equals(e.Title,
-                    StringComparison.OrdinalIgnoreCase)))
-                continue;
-            into.Add(new GroundVehicleModel(e.Title, role.Value,
-                string.IsNullOrWhiteSpace(e.Airline)
-                    ? null : e.Airline, "GSX",
-                Array.Empty<string>(), type, e.Trailer,
-                attach, attachXyz, chans, folder));
+            var conds = conditions.Concat(e.Conditions)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            var condText = string.Join(" and ", conds)
+                .Replace(" ", "").ToLowerInvariant();
+            var cargoOnly =
+                Regex.IsMatch(condText,
+                    @"\(iscargo\)[a-z]==true|not\(iscargo\)[a-z]==false") ||
+                folder.Contains("_CARGO",
+                    StringComparison.OrdinalIgnoreCase) ||
+                (type?.Contains("CargoLoaderMan",
+                    StringComparison.OrdinalIgnoreCase) ?? false);
+            var paxOnly =
+                Regex.IsMatch(condText,
+                    @"\(iscargo\)[a-z]==false|not\(iscargo\)[a-z]==true") ||
+                (type?.Contains("JetwayPassenger",
+                    StringComparison.OrdinalIgnoreCase) ?? false) ||
+                (type?.Contains("JetwayCrew",
+                    StringComparison.OrdinalIgnoreCase) ?? false) ||
+                (type?.Contains("CleaningCrew",
+                    StringComparison.OrdinalIgnoreCase) ?? false);
+            // Placeholder titles (passengers/cleaning crew
+            // variants Couatl generates): expand %(model)s /
+            // %(texture)s from the real model.*/texture.*
+            // folders beside sim.cfg; a title still holding a
+            // placeholder is never a spawnable SimObject.
+            foreach (var title in ExpandTitle(e, cfgPath))
+            {
+                var role = RoleFor(folder, type, title);
+                if (role == null) continue;
+                if (into.Any(m => m.Title.Equals(title,
+                        StringComparison.OrdinalIgnoreCase)))
+                    continue;
+                into.Add(new GroundVehicleModel(title,
+                    role.Value,
+                    string.IsNullOrWhiteSpace(e.Airline) ||
+                        HasPlaceholder(e.Airline)
+                        ? null : e.Airline, "GSX",
+                    Array.Empty<string>(), type,
+                    HasPlaceholder(e.Trailer) ? null : e.Trailer,
+                    HasPlaceholder(attach) ? null : attach,
+                    attachXyz, chans, folder, cargoOnly,
+                    HasPlaceholder(e.Model) ? null : e.Model,
+                    paxOnly, conds));
+            }
+        }
+    }
+
+    private static IEnumerable<string> ExpandTitle(
+        CfgEntry e, string cfgPath)
+    {
+        var title = e.Title!;
+        if (!HasPlaceholder(title))
+        {
+            yield return title;
+            yield break;
+        }
+        var dir = Path.GetDirectoryName(cfgPath) ?? "";
+        List<string> Variants(string prefix, string? concrete)
+        {
+            if (!string.IsNullOrWhiteSpace(concrete) &&
+                !HasPlaceholder(concrete))
+                return new List<string> { concrete };
+            try
+            {
+                return Directory.EnumerateDirectories(dir,
+                        prefix + ".*")
+                    .Select(d => Path.GetFileName(d)
+                        [(prefix.Length + 1)..])
+                    .Where(x => x.Length > 0)
+                    .OrderBy(x => x,
+                        StringComparer.OrdinalIgnoreCase)
+                    .Take(32).ToList();
+            }
+            catch { return new List<string>(); }
+        }
+        var models = Variants("model", e.Model);
+        var textures = Variants("texture", e.Texture);
+        if (models.Count == 0) models.Add("");
+        if (textures.Count == 0) textures.Add("");
+        var made = 0;
+        foreach (var model in models)
+        foreach (var texture in textures)
+        {
+            var expanded = Regex.Replace(title,
+                @"%\((model|texture)\)[a-zA-Z]|\{(model|texture)\}",
+                m => (m.Groups[1].Success
+                        ? m.Groups[1].Value
+                        : m.Groups[2].Value)
+                    .Equals("model",
+                        StringComparison.OrdinalIgnoreCase)
+                    ? model : texture,
+                RegexOptions.IgnoreCase);
+            if (HasPlaceholder(expanded) ||
+                expanded.Contains("__")) continue;
+            if (++made > 64) yield break;
+            yield return expanded;
         }
     }
 
@@ -495,6 +862,12 @@ public sealed class GroundVehicleCatalog
         if (f.Contains("catering_man") ||
             f.Contains("catering_woman"))
             return GroundVehicleRole.RampAgent;
+        // Belt-loader man, pax and cargo folders alike: the
+        // GsxCargoLoaderMan type alone mapped him to
+        // RampAgent, leaving freighters with no loader man
+        // and passenger turnarounds with a UPS agent.
+        if (f.Contains("baggage_loader_man"))
+            return GroundVehicleRole.BaggageLoader;
         return t switch
         {
             "catering" => GroundVehicleRole.Catering,
@@ -521,8 +894,10 @@ public sealed class GroundVehicleCatalog
             "gsxwingwalker" => GroundVehicleRole.Wingwalker,
             "gsxjetwaypassenger" =>
                 GroundVehicleRole.Passenger,
-            "gsxjetwaycrew" or "gsxcargoloaderman" or
-            "gsxstaircaseman" or "gsxfuelman" =>
+            // GsxFuelMan / GsxJetwayCrew (attendants) are
+            // not generic ramp agents (165 lupa): unmapped,
+            // they only ever appear with their own service.
+            "gsxcargoloaderman" or "gsxstaircaseman" =>
                 GroundVehicleRole.RampAgent,
             "uld" => GroundVehicleRole.CargoUld,
             _ => Classify(title)

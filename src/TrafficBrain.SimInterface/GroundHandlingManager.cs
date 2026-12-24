@@ -58,6 +58,11 @@ public sealed partial class GroundHandlingManager
         // Test 160: planned arrival and departure (VehicleNav.cs).
         public VehicleNav.Drive? In, Out;
         public double AgeSec;
+        // 165 lupa movement gate: seconds spent waiting for
+        // GSX channels to stow before driving (timeout is a
+        // failsafe, logged, never the normal path).
+        public double GateWaitSec;
+        public bool GateTimeoutLogged;
     }
 
     private sealed class Service
@@ -226,6 +231,39 @@ public sealed partial class GroundHandlingManager
 
     private static string KeyOf(AircraftManager m) =>
         m.Callsign + "-" + (m.ObjectId?.ToString() ?? "x");
+
+    /// Couatl condition context from the real flight: gross
+    /// weight in lb (pushback), fuel capacity estimate
+    /// (MTOW-MZFW), door/cargo sill heights from type size
+    /// (stairs/ULD exitAlt), passenger count (bus).
+    private static GroundVehicleContext ContextFor(
+        AircraftManager m)
+    {
+        var type = m.Profile.Type;
+        var load = m.Profile.Load;
+        var exitAlt = Math.Clamp(
+            1.1 + type.LengthMeters * 0.058, 1.6, 5.4);
+        return new GroundVehicleContext(
+            Cargo: type.Role == AircraftRole.CargoAirliner,
+            AircraftWeightLb: (type.OperatingEmptyWeightKg +
+                load.PayloadKg + load.FuelKg) * 2.20462,
+            FuelCapacityKg: Math.Max(1000,
+                type.MaxTakeoffWeightKg -
+                type.MaxZeroFuelWeightKg),
+            ExitAltMeters: exitAlt,
+            Passengers: load.Passengers,
+            CargoAltMeters: Math.Clamp(exitAlt - 1.1, 1.2, 4.2));
+    }
+
+    private static string[] CandidatesFor(
+        AircraftManager m, GroundVehicleRole role)
+    {
+        var airline = m.Callsign.Length >= 3
+            ? m.Callsign[..3] : null;
+        var ctx = ContextFor(m);
+        return GroundVehicleCatalog.Shared.Candidates(role,
+            airline, cargo: ctx.Cargo, context: ctx);
+    }
 
     /// Snapshot for the flight card; null when no turnaround.
     public TurnaroundStatus? StatusFor(AircraftManager m)
@@ -527,6 +565,8 @@ public sealed partial class GroundHandlingManager
         public required GroundVehicleRole Role;
         public double Lat, Lon, HeadingDeg, AgeSec, LogSec;
         public int Index;
+        public double Anim01, PhaseSec;
+        public int Phase;
     }
     private readonly List<ServiceTest> _serviceTests = new();
 
@@ -553,7 +593,12 @@ public sealed partial class GroundHandlingManager
         var slot = _serviceTests.Select(t => t.Role)
             .Distinct().Count();
         var candidates =
-            GroundVehicleCatalog.Shared.Candidates(role);
+            GroundVehicleCatalog.Shared.Candidates(role,
+                context: new GroundVehicleContext(
+                    AircraftWeightLb: 150000,
+                    FuelCapacityKg: 19000,
+                    ExitAltMeters: 3.3, Passengers: 160,
+                    CargoAltMeters: 2.2));
         _logger.LogInformation(
             "🧪 SERVICIO {Role}: spawn x{Units} junto al avión, " +
             "candidatos GSX/nativos [{Candidates}]",
@@ -593,18 +638,66 @@ public sealed partial class GroundHandlingManager
         foreach (var t in _serviceTests)
         {
             t.AgeSec += dt;
-            // Slow circle: heading turns 12 deg/s at 2 m/s, so
-            // wheel spin and steering are both visible; people
-            // walk the same circle.
-            t.HeadingDeg = (t.HeadingDeg + 12 * dt) % 360;
-            var speed = 2.0;
+            t.PhaseSec += dt;
+            var people = t.Role is GroundVehicleRole.Passenger
+                or GroundVehicleRole.RampAgent or
+                GroundVehicleRole.Marshaller or
+                GroundVehicleRole.Wingwalker;
+            double speed;
+            double anim;
+            if (t.Role == GroundVehicleRole.BaggageLoader)
+            {
+                // Belt button is SUSTAINED (165 lupa): deploy
+                // once and hold, man running mantoposition ->
+                // unload/load at cfg fps until toggled off.
+                // The old 16 s cycle reversed him mid-unload.
+                t.Anim01 = Math.Min(1, t.Anim01 + dt / 12);
+                speed = 0;
+                anim = t.Anim01;
+            }
+            else if (people)
+            {
+                speed = 2.0;
+                anim = 0;
+                t.HeadingDeg =
+                    (t.HeadingDeg + 12 * dt) % 360;
+            }
+            else
+            {
+                // Deploy -> hold -> stow -> wait channels
+                // stowed (timeout 15 s) -> drive circle with
+                // deploy 0. Never drive deployed (165 lupa).
+                switch (t.Phase)
+                {
+                    case 0:
+                        t.Anim01 = Math.Min(1,
+                            t.Anim01 + dt / 6);
+                        if (t.Anim01 >= 1 && t.PhaseSec > 8)
+                        { t.Phase = 1; t.PhaseSec = 0; }
+                        speed = 0;
+                        break;
+                    case 1:
+                        t.Anim01 = Math.Max(0,
+                            t.Anim01 - dt / 4);
+                        if (t.Anim01 <= 0 &&
+                            (_sim.GroundVehicleChannelsStowed(
+                                 t.Key) || t.PhaseSec > 15))
+                        { t.Phase = 2; t.PhaseSec = 0; }
+                        speed = 0;
+                        break;
+                    default:
+                        speed = 2.0;
+                        t.Anim01 = 0;
+                        t.HeadingDeg =
+                            (t.HeadingDeg + 12 * dt) % 360;
+                        if (t.PhaseSec > 8)
+                        { t.Phase = 0; t.PhaseSec = 0; }
+                        break;
+                }
+                anim = t.Anim01;
+            }
             (t.Lat, t.Lon) = Offset(t.Lat, t.Lon,
                 t.HeadingDeg, speed * dt, 0);
-            // Deployment animation cycles 0->1 (6 s), hold,
-            // 1->0: catering box, belt, stairs, hose, LVars.
-            var cyc = t.AgeSec % 16;
-            var anim = cyc < 6 ? cyc / 6
-                : cyc < 10 ? 1 : 1 - (cyc - 10) / 6;
             _sim.UpdateGroundVehicle(t.Key, t.Lat, t.Lon,
                 t.HeadingDeg, speed, anim, anim, anim, anim,
                 marshallerDistanceM:
@@ -612,7 +705,8 @@ public sealed partial class GroundHandlingManager
                         ? 20 : null,
                 marshallerHeadingErrorDeg:
                     t.Role == GroundVehicleRole.Marshaller
-                        ? 0 : null);
+                        ? 0 : null,
+                deploy: anim);
             t.LogSec += dt;
             if (t.LogSec >= 2)
             {
@@ -703,10 +797,8 @@ public sealed partial class GroundHandlingManager
             TargetLon = lon, TargetHeadingDeg = heading,
             HomeLat = lat, HomeLon = lon, Spawned = true
         };
-        var airline = m.Callsign.Length >= 3
-            ? m.Callsign[..3] : null;
         _sim.SpawnGroundVehicle(key,
-            GroundVehicleCatalog.Shared.Candidates(role, airline),
+            CandidatesFor(m, role),
             lat, lon, m.GroundAltitudeFt, heading);
         return v;
     }
@@ -1300,6 +1392,7 @@ public sealed partial class GroundHandlingManager
     private bool Deployed(Service s) =>
         s.Vehicle is { Phase: VehiclePhase.Working } v &&
         v.Anim01 >= 0.99 && VisualSettled(v) &&
+        _sim.GroundVehicleChannelsDeployed(v.Key) &&
         (s.Role is not (GroundVehicleRole.ChocksCones or
                 GroundVehicleRole.GroundPowerUnit) ||
          s.ElapsedSec >= 10 || s.WorkDone) ||
@@ -1810,11 +1903,8 @@ public sealed partial class GroundHandlingManager
             Spawned = true
         };
         PlanDrive(v, m);
-        var airline = m.Callsign.Length >= 3
-            ? m.Callsign[..3] : null;
         _sim.SpawnGroundVehicle(v.Key,
-            GroundVehicleCatalog.Shared.Candidates(
-                GroundVehicleRole.AirStartUnit, airline),
+            CandidatesFor(m, GroundVehicleRole.AirStartUnit),
             v.Lat, v.Lon, m.GroundAltitudeFt, v.HeadingDeg);
         t.AsuVehicle = v;
     }
@@ -1943,8 +2033,6 @@ public sealed partial class GroundHandlingManager
         var m = t.Aircraft;
         var pos = m.GetPosition();
         var hdg = m.GetHeading();
-        var airline = m.Callsign.Length >= 3
-            ? m.Callsign[..3] : null;
         Vehicle Attach(Service s, GroundVehicleRole role,
             string suffix = "", double mirrorRight = 1)
         {
@@ -1960,8 +2048,7 @@ public sealed partial class GroundHandlingManager
             };
             PlanDrive(v, m);
             _sim.SpawnGroundVehicle(v.Key,
-                GroundVehicleCatalog.Shared.Candidates(role,
-                    airline),
+                CandidatesFor(m, role),
                 v.Lat, v.Lon, m.GroundAltitudeFt, v.HeadingDeg);
             v.Spawned = true;
             return v;
@@ -2245,11 +2332,8 @@ public sealed partial class GroundHandlingManager
                 Waypoints = route.Skip(1).ToList(),
                 Spawned = true
             };
-            var airline = m.Callsign.Length >= 3
-                ? m.Callsign[..3] : null;
             _sim.SpawnGroundVehicle(person.Key,
-                GroundVehicleCatalog.Shared.Candidates(role,
-                    airline),
+                CandidatesFor(m, role),
                 person.Lat, person.Lon, person.AltFt, hdg);
             folks.Add(person);
             return person;
@@ -2449,7 +2533,17 @@ public sealed partial class GroundHandlingManager
                         !t.GpuReleaseStarted)));
         if (v.Phase == VehiclePhase.DrivingIn)
         {
-            if (FollowDrive(v, v.In!, dt))
+            // Movement gate (165 lupa): deploy must be 0
+            // and every GSX channel stowed before driving.
+            if ((v.Anim01 > 0.001 ||
+                    !_sim.GroundVehicleChannelsStowed(v.Key)) &&
+                v.GateWaitSec < 20)
+            {
+                v.GateWaitSec += dt;
+                v.Anim01 = Math.Max(0, v.Anim01 - dt / 4);
+                v.SpeedMps = 0;
+            }
+            else if (FollowDrive(v, v.In!, dt))
             {
                 v.Phase = VehiclePhase.Working;
                 _logger.LogInformation(
@@ -2460,13 +2554,20 @@ public sealed partial class GroundHandlingManager
         else if (v.Phase == VehiclePhase.Working)
         {
             v.SpeedMps = 0;
-            v.Anim01 = Math.Min(1, v.Anim01 + dt / 6);
+            // Belt man needs ~11 s mantoposition at cfg fps
+            // before unload; Anim01 must not declare deployed
+            // (or withdrawn) ahead of the visible animation.
+            v.Anim01 = Math.Min(1, v.Anim01 + dt /
+                (v.Role == GroundVehicleRole.BaggageLoader
+                    ? 12 : 6));
             if (s != null && countElapsed)
                 s.ElapsedSec = Math.Min(s.DurationSec,
                     s.ElapsedSec + dt);
             if (done && v.Anim01 >= 1 && !holdDocked)
             {
                 v.Phase = VehiclePhase.Withdrawing;
+                v.GateWaitSec = 0;
+                v.GateTimeoutLogged = false;
                 _logger.LogInformation(
                     "🧰 {Role} done {Callsign}, withdrawing",
                     v.Role, t.Aircraft.Callsign);
@@ -2474,8 +2575,32 @@ public sealed partial class GroundHandlingManager
         }
         else if (v.Phase == VehiclePhase.Withdrawing)
         {
-            v.Anim01 = Math.Max(0, v.Anim01 - dt / 4);
-            if (v.Anim01 <= 0 && FollowDrive(v, v.Out!, dt))
+            v.Anim01 = Math.Max(0, v.Anim01 - dt /
+                (v.Role == GroundVehicleRole.BaggageLoader
+                    ? 12 : 4));
+            // No driving until deploy 0 AND channels stowed
+            // (belt man back out through 645), 30 s timeout
+            // failsafe so a long unload reverse cannot wedge
+            // the turnaround (165 lupa).
+            var stowed = v.Anim01 <= 0 &&
+                _sim.GroundVehicleChannelsStowed(v.Key);
+            if (!stowed && v.Anim01 <= 0)
+                v.GateWaitSec += dt;
+            if (!stowed && v.GateWaitSec >= 30 &&
+                !v.GateTimeoutLogged)
+            {
+                v.GateTimeoutLogged = true;
+                _logger.LogWarning(
+                    "🧰 {Role} stow timeout {Callsign}: " +
+                    "driving out with channels not settled",
+                    v.Role, t.Aircraft.Callsign);
+            }
+            if (v.Anim01 > 0 || (!stowed &&
+                    v.GateWaitSec < 30))
+                v.SpeedMps = 0;
+            if (v.Anim01 <= 0 &&
+                (stowed || v.GateWaitSec >= 30) &&
+                FollowDrive(v, v.Out!, dt))
             {
                 v.Phase = VehiclePhase.Gone;
                 _sim.RemoveGroundVehicle(v.Key);

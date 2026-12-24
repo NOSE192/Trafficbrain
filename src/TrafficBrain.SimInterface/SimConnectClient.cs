@@ -613,6 +613,17 @@ public class SimConnectClient : IDisposable
         public GroundAnimChannel[] Channels =
             Array.Empty<GroundAnimChannel>();
         public double[] LastFrame = Array.Empty<double>();
+        // Test 165: per-channel animation clock. GSX segments
+        // advance at their cfg fps (belt unload 645->4213
+        // @30 = 119 s); scrubbing them with Anim01 over 6 s
+        // played the man at ~20x real speed.
+        public double[] ChannelFrame = Array.Empty<double>();
+        public string[] ChannelSegment = Array.Empty<string>();
+        public double[] ChannelTarget = Array.Empty<double>();
+        public bool[] ChannelEntry = Array.Empty<bool>();
+        public bool[] ChannelStowed = Array.Empty<bool>();
+        public bool[] ChannelDeployed = Array.Empty<bool>();
+        public DateTime LastChannelUtc = DateTime.MinValue;
         public List<(string Key, bool Trailer,
             double[]? Xyz, double Lat, double Lon,
             double Heading)> Companions = new();
@@ -694,6 +705,34 @@ public class SimConnectClient : IDisposable
     public bool GroundVehicleReady(string key) =>
         _groundVehicles.TryGetValue(key, out var v) &&
         v.ObjectId != 0;
+
+    /// Movement gate (165 lupa): every GSX channel is back
+    /// at its stowed/drive pose. No object / failed / no
+    /// channels counts as stowed (invisible service); a
+    /// create still in flight does not.
+    public bool GroundVehicleChannelsStowed(string key)
+    {
+        if (!_groundVehicles.TryGetValue(key, out var v) ||
+            v.Failed || v.Channels.Length == 0)
+            return true;
+        if (v.ObjectId == 0) return false;
+        return v.ChannelStowed.Length == v.Channels.Length &&
+            v.ChannelStowed.All(x => x);
+    }
+
+    /// Deploy gate: every channel reached its deployed/work
+    /// pose (belt man at/past mantoposition end, unload/load
+    /// running; lift/open segments at their end frame).
+    public bool GroundVehicleChannelsDeployed(string key)
+    {
+        if (!_groundVehicles.TryGetValue(key, out var v) ||
+            v.Failed || v.Channels.Length == 0)
+            return true;
+        if (v.ObjectId == 0) return false;
+        return v.ChannelDeployed.Length ==
+                v.Channels.Length &&
+            v.ChannelDeployed.All(x => x);
+    }
 
     // Test 162 service-test diagnostics: exact title created,
     // object id, animation LVars and wheel-speed write, so
@@ -932,35 +971,200 @@ public class SimConnectClient : IDisposable
         }
     }
 
-    private static double Cycle(GroundAnimSegment seg,
-        double nowSec)
-    {
-        var span = seg.To - seg.From;
-        if (Math.Abs(span) < 0.01 || seg.Fps <= 0)
-            return seg.From;
-        var t = nowSec * seg.Fps % Math.Abs(span);
-        return seg.From + Math.Sign(span) * t;
-    }
+    // Desired segment + target frame for one GSX channel.
+    // Sequence matters and frames NEVER snap (165 lupa):
+    // belt man drive -> mantoposition (324->645) ->
+    // unload <-> load, and back out through 645 ->
+    // mantoposition reverse -> drive pose. AdvanceChannel
+    // walks the frame through every intermediate pose at
+    // the segment fps, including entering a loop segment.
+    // (A loop still wraps To->From at its own boundary;
+    // that is the segment as authored, not a phase jump
+    // we introduce.)
+    private static double StowTarget(GroundAnimSegment seg) =>
+        seg.Name is "unload" or "load"
+            ? Math.Min(seg.From, seg.To) : seg.From;
 
-    private static GroundAnimSegment? PickSegment(
-        GroundAnimChannel ch, double speed, double deploy)
+    private static (GroundAnimSegment? Seg, double Target)
+        PickSegment(GroundAnimChannel ch, double speed,
+            double deploy, double frame, string current)
     {
         GroundAnimSegment? Loop(params string[] k) =>
-            ch.Segments.FirstOrDefault(s => s.Loop &&
-                k.Any(w => s.Name.Contains(w,
+            ch.Segments.FirstOrDefault(x => x.Loop &&
+                k.Any(w => x.Name.Contains(w,
                     StringComparison.OrdinalIgnoreCase)));
+        GroundAnimSegment? Named(string n) =>
+            ch.Segments.FirstOrDefault(x => x.Name == n);
+
+        // Stowed sequence, shared by withdraw (deploy 0)
+        // and any movement request: work segment back to
+        // its exit frame (belt: 645), mantoposition back
+        // to drive pose, deploy segment back to From, and
+        // only then the idle/drive loop.
+        (GroundAnimSegment?, double) Stow()
+        {
+            if (Named(current) is { Loop: false } cur &&
+                Math.Abs(frame - StowTarget(cur)) > 1)
+                return (cur, StowTarget(cur));
+            if (Named("mantoposition") is { } mp &&
+                frame > mp.From + 1)
+                return (mp, mp.From);
+            foreach (var n in new[] { "unload", "load",
+                         "lift", "extend", "up", "open",
+                         "openclose", "raiselower", "close",
+                         "closearms", "right", "adjust",
+                         "towbarclose" })
+                if (Named(n) is { Loop: false } d &&
+                    Math.Abs(frame - StowTarget(d)) > 1 &&
+                    frame > Math.Min(d.From, d.To) + 1)
+                    return (d, StowTarget(d));
+            var loop = speed > 0.1
+                ? Loop("walk", "drive", "ahead") ??
+                    Loop("idle")
+                : Loop("idle") ??
+                    Loop("walk", "drive", "ahead");
+            return (loop, loop?.To ?? ch.Initial);
+        }
+
+        if (deploy <= 0.01) return Stow();
         if (speed > 0.1 &&
             Loop("walk", "drive", "ahead") is { } mv)
-            return mv;
-        if (deploy > 0.01)
-            foreach (var n in new[] { "lift", "extend", "up",
-                "open", "openclose", "raiselower", "close",
-                "closearms", "unload", "load", "right",
-                "adjust", "towbarclose" })
-                if (ch.Segments.FirstOrDefault(s =>
-                        s.Name == n && !s.Loop) is { } d)
-                    return d;
-        return Loop("idle");
+        {
+            var lo = Math.Min(mv.From, mv.To);
+            var hi = Math.Max(mv.From, mv.To);
+            // Still in a work pose: stow first, drive after.
+            // The manager gate holds the vehicle still
+            // meanwhile; this is the second line of defence.
+            if (frame < lo - 1 || frame > hi + 1)
+                return Stow();
+            return (mv, mv.To);
+        }
+        if (Named("mantoposition") is { } mp2 &&
+            current is not ("unload" or "load") &&
+            frame < mp2.To - 1)
+            return (mp2, mp2.To);
+        if (Named("unload") is { } un &&
+            Named("load") is { } lo2)
+        {
+            // Work cycle at cfg fps, ping-ponging
+            // unload/load for as long as docked. Entry
+            // alignment in AdvanceChannel walks to the
+            // next segment's From when it differs, so the
+            // 645 exit / cycle change never jumps.
+            if (current == "load" &&
+                Math.Abs(frame - lo2.To) <= 1)
+                return (un, un.To);
+            if (current == "unload" &&
+                Math.Abs(frame - un.To) <= 1)
+                return (lo2, lo2.To);
+            if (current == "load") return (lo2, lo2.To);
+            return (un, un.To);
+        }
+        foreach (var n in new[] { "lift", "extend", "up",
+            "open", "openclose", "raiselower", "close",
+            "closearms", "unload", "load", "right",
+            "adjust", "towbarclose" })
+            if (Named(n) is { Loop: false } d)
+                return (d, d.To);
+        var idle = Loop("idle");
+        return (idle, idle?.To ?? ch.Initial);
+    }
+
+    private static double AdvanceChannel(
+        GroundVehicleState v, int i, GroundAnimChannel ch,
+        GroundAnimSegment? seg, double target, double dt)
+    {
+        if (i >= v.ChannelFrame.Length)
+            return seg == null ? ch.Initial : seg.From;
+        var frame = v.ChannelFrame[i];
+        if (seg == null)
+        {
+            v.ChannelSegment[i] = "";
+            v.ChannelFrame[i] = ch.Initial;
+            v.ChannelTarget[i] = ch.Initial;
+            v.ChannelEntry[i] = false;
+            v.ChannelStowed[i] = true;
+            v.ChannelDeployed[i] =
+                !ch.Segments.Any(x => !x.Loop);
+            return ch.Initial;
+        }
+        var changed = v.ChannelSegment[i] != seg.Name;
+        v.ChannelSegment[i] = seg.Name;
+        v.ChannelTarget[i] = target;
+        var fps = seg.Fps > 0 ? seg.Fps : 24;
+        var lo = Math.Min(seg.From, seg.To);
+        var hi = Math.Max(seg.From, seg.To);
+        if (changed)
+            // Entering a segment from outside its range, or
+            // at its end frame when the target is that same
+            // end (unload->load sharing a range), first walk
+            // to From: mantoposition is entered through its
+            // start pose, never snapped to 324/645.
+            v.ChannelEntry[i] =
+                Math.Abs(frame - seg.From) > 1 &&
+                (frame < lo - 1 || frame > hi + 1 ||
+                 (!seg.Loop &&
+                  Math.Abs(target - seg.To) < 0.01 &&
+                  Math.Abs(frame - seg.To) <= 1));
+        if (v.ChannelEntry[i])
+        {
+            var step = fps * dt;
+            frame = frame < seg.From
+                ? Math.Min(seg.From, frame + step)
+                : Math.Max(seg.From, frame - step);
+            if (Math.Abs(frame - seg.From) <= 0.01)
+                v.ChannelEntry[i] = false;
+        }
+        else if (seg.Loop)
+        {
+            var span = seg.To - seg.From;
+            if (Math.Abs(span) < 0.01) frame = seg.From;
+            else if (frame < lo || frame > hi)
+            {
+                // Walk into the loop range, no reset snap.
+                var bound = frame < lo ? lo : hi;
+                var step = fps * dt;
+                frame = frame < bound
+                    ? Math.Min(bound, frame + step)
+                    : Math.Max(bound, frame - step);
+            }
+            else
+            {
+                frame += Math.Sign(span) * fps * dt;
+                if (frame > hi) frame = lo + (frame - hi);
+                if (frame < lo) frame = hi - (lo - frame);
+            }
+        }
+        else
+        {
+            var step = fps * dt;
+            frame = frame < target
+                ? Math.Min(target, frame + step)
+                : Math.Max(target, frame - step);
+        }
+        v.ChannelFrame[i] = frame;
+        var work = seg.Name is "unload" or "load";
+        v.ChannelStowed[i] = !v.ChannelEntry[i] &&
+            (seg.Loop
+                ? frame >= lo - 1 && frame <= hi + 1 &&
+                    seg.Name.Contains("idle",
+                        StringComparison.OrdinalIgnoreCase) ||
+                    frame >= lo - 1 && frame <= hi + 1 &&
+                    (seg.Name.Contains("drive",
+                        StringComparison.OrdinalIgnoreCase) ||
+                     seg.Name.Contains("walk",
+                        StringComparison.OrdinalIgnoreCase) ||
+                     seg.Name.Contains("ahead",
+                        StringComparison.OrdinalIgnoreCase))
+                : Math.Abs(frame - StowTarget(seg)) <= 1 &&
+                    Math.Abs(target - StowTarget(seg)) <= 1);
+        v.ChannelDeployed[i] = work
+            ? frame >= Math.Min(seg.From, seg.To) - 1
+            : !v.ChannelEntry[i] && (seg.Loop
+                    ? !ch.Segments.Any(x => !x.Loop)
+                    : Math.Abs(frame - seg.To) <= 1 &&
+                        Math.Abs(target - seg.To) <= 1);
+        return frame;
     }
 
     private static (double Lat, double Lon) OffsetM(
@@ -1052,7 +1256,12 @@ public class SimConnectClient : IDisposable
         var deploy01 = Math.Max(deploy,
             Math.Max(Math.Max(cateringOpen01, baggageRamp01),
             Math.Max(boardingRamp01, fuelHose01)));
-        var nowSec = DateTime.UtcNow.TimeOfDay.TotalSeconds;
+        var nowUtc = DateTime.UtcNow;
+        var channelDt = v.LastChannelUtc == DateTime.MinValue
+            ? 0
+            : Math.Clamp((nowUtc - v.LastChannelUtc)
+                .TotalSeconds, 0, 0.25);
+        v.LastChannelUtc = nowUtc;
         for (var i = 0; i < v.Channels.Length; i++)
         {
             var ch = v.Channels[i];
@@ -1070,29 +1279,25 @@ public class SimConnectClient : IDisposable
                                 ? "slow" : "straight";
                 var seg = ch.Segments.FirstOrDefault(x =>
                     x.Name == segName) ?? ch.Segments[0];
-                frame = Cycle(seg, nowSec);
+                frame = AdvanceChannel(v, i, ch, seg,
+                    seg.To, channelDt);
             }
             else
             {
-                var seg = PickSegment(ch, v.SpeedMps,
-                    deploy01);
-                frame = seg == null ? ch.Initial
-                    : seg.Loop ? Cycle(seg, nowSec)
-                    : seg.From +
-                        (seg.To - seg.From) * deploy01;
-                // Baggage wagon: WAGON BACK is the luggage
-                // visibility count (11 dummies, verified in
-                // BaggageWagon_beh.xml), not a frame.
-                if (ch.SimVar.Equals(
-                        "WAGON BACK LINK ORIENTATION",
-                        StringComparison.OrdinalIgnoreCase) &&
-                    v.Titles[v.TitleIndex].Contains(
-                        "BaggageWagon",
-                        StringComparison.OrdinalIgnoreCase))
-                    frame = 11;
+                var curFrame = i < v.ChannelFrame.Length
+                    ? v.ChannelFrame[i] : ch.Initial;
+                var curSeg = i < v.ChannelSegment.Length
+                    ? v.ChannelSegment[i] : "";
+                var (seg, target) = PickSegment(ch,
+                    v.SpeedMps, deploy01, curFrame, curSeg);
+                frame = AdvanceChannel(v, i, ch, seg, target,
+                    channelDt);
+                // Baggage wagon luggage visibility (synthetic
+                // channel, Test 165): always full in service.
+                if (ch.Name == "luggage") frame = 11;
             }
             if (i < v.LastFrame.Length &&
-                Math.Abs(frame - v.LastFrame[i]) < 0.5)
+                Math.Abs(frame - v.LastFrame[i]) < 0.25)
                 continue;
             if (i < v.LastFrame.Length) v.LastFrame[i] = frame;
             _simConnect.SetDataOnSimObject(
@@ -1243,9 +1448,13 @@ public class SimConnectClient : IDisposable
     // where the nose gear goes, the body extends ahead of the
     // gear under the nose, and tug heading = aircraft heading
     // when coupled (Test 147 had it backwards at +180).
-    private string[] TugTitlesFor(string? airline) =>
+    private string[] TugTitlesFor(string? airline,
+        bool cargo = false, double aircraftWeightLb = 0) =>
         GroundVehicleCatalog.Shared.Candidates(
-            GroundVehicleRole.PushbackTug, airline);
+            GroundVehicleRole.PushbackTug, airline, cargo,
+            new GroundVehicleContext(cargo,
+                aircraftWeightLb > 0
+                    ? aircraftWeightLb : null));
 
     private enum TugPhase
     {
@@ -1364,7 +1573,8 @@ public class SimConnectClient : IDisposable
         double altFt, double heading, double noseGearOffsetM,
         string aircraftType,
         Func<(double Lat, double Lon, double Heading,
-            bool Active)> follow, string? airlineIcao = null)
+            bool Active)> follow, string? airlineIcao = null,
+        bool cargo = false, double aircraftWeightLb = 0)
     {
         Enqueue(sc =>
         {
@@ -1393,7 +1603,8 @@ public class SimConnectClient : IDisposable
                 HeadingDeg = TugBearingDeg(staging.Lat,
                     staging.Lon, preCouple.Lat, preCouple.Lon),
                 AskedAtUtc = DateTime.UtcNow,
-                Titles = TugTitlesFor(airlineIcao)
+                Titles = TugTitlesFor(airlineIcao, cargo,
+                    aircraftWeightLb)
             };
             _tugs[key] = tug;
             _logger.LogInformation(
@@ -2815,6 +3026,20 @@ public class SimConnectClient : IDisposable
                 Array.Empty<GroundAnimChannel>();
             gv.LastFrame = Enumerable.Repeat(-9999.0,
                 gv.Channels.Length).ToArray();
+            gv.ChannelFrame = gv.Channels
+                .Select(c => c.Initial).ToArray();
+            gv.ChannelSegment = Enumerable.Repeat("",
+                gv.Channels.Length).ToArray();
+            gv.ChannelTarget = gv.Channels
+                .Select(c => c.Initial).ToArray();
+            gv.ChannelEntry =
+                new bool[gv.Channels.Length];
+            gv.ChannelStowed = Enumerable.Repeat(true,
+                gv.Channels.Length).ToArray();
+            gv.ChannelDeployed = gv.Channels
+                .Select(c => !c.Segments.Any(x => !x.Loop))
+                .ToArray();
+            gv.LastChannelUtc = DateTime.MinValue;
             if (gv.Channels.Length > 0)
                 _logger.LogInformation(
                     "🧰 {Key} canales GSX: {Vars}", gv.Key,
@@ -2838,6 +3063,27 @@ public class SimConnectClient : IDisposable
                     model.AttachXyz, 0, 0, gv.HeadingDeg));
                 SpawnGroundVehicle(ck, new[] { attachTitle },
                     gv.Lat, gv.Lon, gv.AltFt, gv.HeadingDeg);
+            }
+            // Test 165: GSX FSDT_Baggage_Loader_Man is ONLY
+            // the man + suitcases (verified in its glTF node
+            // list); Couatl pairs it with a belt-loader
+            // vehicle. Spawn the native belt loader as a
+            // glued companion so the service is complete and
+            // visible, man animating on it at cfg fps.
+            if (model?.Role == GroundVehicleRole.BaggageLoader &&
+                model.Source == "GSX" &&
+                !gv.Companions.Any(c =>
+                    c.Key == gv.Key + "-belt"))
+            {
+                var ck = gv.Key + "-belt";
+                gv.Companions.Add((ck, false,
+                    new double[] { 0, 0, 0 }, 0, 0,
+                    gv.HeadingDeg));
+                SpawnGroundVehicle(ck,
+                    new[] { "Aso_Baggage_Loader_01" },
+                    gv.Lat, gv.Lon, gv.AltFt, gv.HeadingDeg);
+                _logger.LogInformation(
+                    "🧰 Belt loader companion for {Key}", gv.Key);
             }
             _logger.LogInformation(
                 "🧰 Vehicle {Title} created {Key}",

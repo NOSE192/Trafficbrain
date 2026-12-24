@@ -1797,7 +1797,13 @@ public class AircraftManager
                         _state is AircraftState.Pushback or
                             AircraftState.Towing);
             }, airlineIcao: Callsign.Length >= 3
-                ? Callsign[..3] : null);
+                ? Callsign[..3] : null,
+            cargo: Profile.Type.Role ==
+                AircraftRole.CargoAirliner,
+            aircraftWeightLb:
+                (Profile.Type.OperatingEmptyWeightKg +
+                 Profile.Load.PayloadKg +
+                 Profile.Load.FuelKg) * 2.20462);
     }
 
     // Unhitch + withdraw (aircraft waits for TugClear where
