@@ -877,6 +877,22 @@ public class SimConnectClient : IDisposable
     private readonly Dictionary<string, int> _avarDefs =
         new(StringComparer.OrdinalIgnoreCase);
     private int _nextAVarDef = 2300;
+    // Test 167 write probe (Gemini/ChatGPT/Claude agree):
+    // SDK Settable column is empty for WAGON/TOUCHDOWN/
+    // HEADLIGHT vars, yet people DO move via VELOCITY BODY
+    // Y since 164, so writability is per-var and only the
+    // sim decides. Track each channel write's packet id;
+    // an exception naming it marks the var rejected for
+    // the session and stops writing it (capability gate),
+    // instead of thousands of DATA_ERROR. No exception =
+    // accepted OR silently ignored: visual still rules.
+    private readonly Dictionary<uint, string> _probeWrites =
+        new();
+    private readonly Queue<uint> _probeOrder = new();
+    private readonly HashSet<string> _channelRejected =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _channelProbed =
+        new(StringComparer.OrdinalIgnoreCase);
 
     private int AVarDef(SimConnect sc, string name)
     {
@@ -1299,11 +1315,29 @@ public class SimConnectClient : IDisposable
             if (i < v.LastFrame.Length &&
                 Math.Abs(frame - v.LastFrame[i]) < 0.25)
                 continue;
+            if (_channelRejected.Contains(ch.SimVar))
+                continue;
             if (i < v.LastFrame.Length) v.LastFrame[i] = frame;
             _simConnect.SetDataOnSimObject(
                 (DataDefinition)AVarDef(_simConnect, ch.SimVar),
                 v.ObjectId, SIMCONNECT_DATA_SET_FLAG.DEFAULT,
                 new GroundAnimData { Value = frame });
+            var sendId = LastSentPacketId(_simConnect);
+            if (sendId.HasValue)
+            {
+                _probeWrites[sendId.Value] =
+                    $"{ch.SimVar}={frame:F0} obj={v.ObjectId} {v.Key}";
+                _probeOrder.Enqueue(sendId.Value);
+                while (_probeOrder.Count > 4000)
+                    _probeWrites.Remove(_probeOrder.Dequeue());
+            }
+            if (_channelProbed.Add(ch.SimVar))
+                _logger.LogInformation(
+                    "🧪 probe canal {Var}: primera escritura " +
+                    "frame {Frame:F0} en {Key}; si el sim la " +
+                    "rechaza saldrá 🧪 RECHAZADO, si no, " +
+                    "aceptada o ignorada en silencio (manda " +
+                    "lo visual)", ch.SimVar, frame, v.Key);
         }
         // Companions: trailer articulated behind, driver
         // glued at attach_xyz (x right, z back in GSX cfg).
@@ -2962,6 +2996,18 @@ public class SimConnectClient : IDisposable
             _suppressedExceptions = 0;
         }
         else _suppressedExceptions++;
+        if (_probeWrites.TryGetValue(data.dwSendID,
+                out var probeWhat))
+        {
+            _probeWrites.Remove(data.dwSendID);
+            var varName = probeWhat.Split('=')[0];
+            if (_channelRejected.Add(varName))
+                _logger.LogWarning(
+                    "🧪 RECHAZADO canal {Var} ({Exception}): " +
+                    "{What}; no se escribe más esta sesión, " +
+                    "ese rol cae a pose/fallback",
+                    varName, exceptionName, probeWhat);
+        }
         if (exceptionName.Contains("CREATE_OBJECT_FAILED"))
             AttributeCreateFailure(sender, data.dwSendID);
         ExceptionReceived?.Invoke(this, exceptionName);
@@ -3551,6 +3597,8 @@ public class SimConnectClient : IDisposable
             _tugDefsRegistered = false;
             _gvDefsRegistered = false;
             _avarDefs.Clear();
+            _probeWrites.Clear(); _probeOrder.Clear();
+            _channelRejected.Clear(); _channelProbed.Clear();
             _nextAVarDef = 2300;
 
             // Live objects of the dead session.

@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 165;
+    private const int TestNumber = 167;
 
     private static SimConnectClient? _simConnect;
     private static GroundHandlingManager? _groundHandling;
@@ -255,7 +255,7 @@ public partial class ProgramH4
                         AppDomain.CurrentDomain.BaseDirectory,
                         // v153: new roles (ACU/ASU/cobus/ULD/
                         // chocks) force a fresh GSX scan.
-                        "ground-vehicles-cache-v165b.json")));
+                        "ground-vehicles-cache-v167.json")));
             var firstManager = new AircraftManager(
                 loggerFactory.CreateLogger<AircraftManager>(), _simConnect, _nextRequestOffset);
             _nextRequestOffset += 10;
@@ -583,11 +583,21 @@ public partial class ProgramH4
                 statusText.Text += ok
                     ? $"\n\n🧰 FULL TURNAROUND {m.Callsign}: " +
                       "servicios GSX/nativos en orden, deicing " +
-                      "solo frío/nieve, pushback al final."
+                      "solo frío/nieve, pushback al final. " +
+                      "Ground handling con referencia " +
+                      "autorizada de Rampflow Team."
                     : $"\n\n🧰 FULL TURNAROUND: {m.Callsign} " +
                       "debe estar Parked en gate.";
             };
             phaseRow.Children.Add(fullTurnaroundButton);
+            phaseRow.Children.Add(new TextBlock
+            {
+                Text = "Ground handling: referencia " +
+                    "autorizada © Rampflow Team",
+                Margin = new Thickness(6, 8, 6, 0),
+                FontSize = 10,
+                Opacity = 0.7
+            });
             var followMeButton = MakeButton("🚗 FOLLOW-ME");
             followMeButton.Click += (s, e) =>
             {

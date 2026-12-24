@@ -78,6 +78,11 @@ public sealed partial class GroundHandlingManager
         // turnaround (lavatory/water/unload together, etc.).
         public int Phase;
         public GroundVehicleRole? Role;
+        // Test 166 multi-unit (Rampflow reference, own
+        // rules): 0 = main unit, 1 = second unit at its
+        // own coupling point (widebody catering/cobus,
+        // rear stairs). Same role, different station.
+        public int UnitVariant;
         public bool VehicleSpawned;
         // Test 153: GPU/chocks/jetway-stairs-cobus/ACU stay
         // docked for the whole scale and only withdraw in the
@@ -1474,13 +1479,28 @@ public sealed partial class GroundHandlingManager
             // departure instead of APU bleed.
             ApuInop = Random.Shared.NextDouble() < 0.05
         };
+        // Test 166 (Rampflow Team reference, authorized;
+        // implementation and data are TrafficBrain's own):
+        // bounded per-service jitter so no two turnarounds
+        // run on identical clocks. Deterministic per
+        // aircraft+service (stable across bubble culling),
+        // +-12% on duration, never on GPU-first ordering.
+        double Jitter(string name)
+        {
+            var h = 2166136261u;
+            foreach (var c in key + "|" + name)
+            { h ^= c; h *= 16777619u; }
+            return 0.88 + (h % 1000) / 1000.0 * 0.24;
+        }
         void Add(int phase, string name, string detail,
             double seconds, GroundVehicleRole? role = null,
-            bool isJetway = false, bool persistent = false) =>
+            bool isJetway = false, bool persistent = false,
+            int unitVariant = 0) =>
             t.Services.Add(new Service
             {
                 Phase = phase, Name = name, Detail = detail,
-                DurationSec = seconds * size, Role = role,
+                DurationSec = seconds * size * Jitter(name),
+                Role = role, UnitVariant = unitVariant,
                 Jetway = isJetway,
                 PersistentUntilDeparture = persistent
             });
@@ -1509,6 +1529,20 @@ public sealed partial class GroundHandlingManager
             Add(0, "Ambulift", "PRM, puerta trasera",
                 60, GroundVehicleRole.Ambulift,
                 persistent: true);
+            // Test 166 multi-unit by pax/size (own rule):
+            // a widebody remote stand boards through two
+            // doors with two buses, not one of each.
+            if (load.Passengers >= 220 ||
+                type.WingspanMeters >= 45)
+            {
+                Add(0, "Escalera trasera",
+                    "segunda puerta, stand remoto", 60,
+                    GroundVehicleRole.BoardingStairs,
+                    persistent: true, unitVariant: 1);
+                Add(0, "Cobus 2", "segundo autobús pasajeros",
+                    60, GroundVehicleRole.Cobus,
+                    persistent: true, unitVariant: 1);
+            }
         }
         if (acu)
             Add(0, "ACU / PCA",
@@ -1543,6 +1577,13 @@ public sealed partial class GroundHandlingManager
             Add(2, "Catering", $"{load.CateringKg:F0} kg",
                 120 + load.CateringKg / 4.0,
                 GroundVehicleRole.Catering);
+            if (type.WingspanMeters >= 45 ||
+                load.Passengers >= 280)
+                Add(2, "Catering delantero",
+                    "segunda unidad, puerta delantera der.",
+                    120 + load.CateringKg / 6.0,
+                    GroundVehicleRole.Catering,
+                    unitVariant: 1);
         }
         Add(2, "Repostaje", $"{load.FuelKg:F0} kg block fuel",
             150 + load.FuelKg / 45.0,
@@ -1568,6 +1609,12 @@ public sealed partial class GroundHandlingManager
             Add(5, "Deicing",
                 "fluido antihielo, holdover desde aplicación",
                 240, GroundVehicleRole.DeicingTruck);
+        _logger.LogInformation(
+            "🧰 Ground handling {Callsign}: secuencia con " +
+            "referencia autorizada de Rampflow Team " +
+            "(crédito visible en UI); implementación y " +
+            "datos propios de TrafficBrain",
+            m.Callsign);
         return t;
     }
 
@@ -2005,7 +2052,7 @@ public sealed partial class GroundHandlingManager
                 (-0.38 * len, -(span * 0.14 + 3), 90),
             // Rear-left door for cleaning crew
             GroundVehicleRole.CleaningTruck =>
-                (-0.34 * len, -(span * 0.16 + 4), 90),
+                (-0.30 * len, -(span * 0.16 + 4), 90),
             // Beside the wing, spraying across it
             GroundVehicleRole.DeicingTruck =>
                 (-0.02 * len, span * 0.5 + 12, 0),
@@ -2037,6 +2084,25 @@ public sealed partial class GroundHandlingManager
             string suffix = "", double mirrorRight = 1)
         {
             var (fwd, right, hOff) = Coupling(role, m.Profile.Type);
+            // Test 166 second-unit stations (own offsets):
+            // catering fwd-right door, rear stairs aft-left,
+            // cobus queued behind the first bus.
+            if (s.UnitVariant == 1)
+            {
+                var len = m.Profile.Type.LengthMeters;
+                var span = m.Profile.Type.WingspanMeters;
+                (fwd, right, hOff) = role switch
+                {
+                    GroundVehicleRole.Catering =>
+                        (0.34 * len, span * 0.16 + 4, -90),
+                    GroundVehicleRole.BoardingStairs =>
+                        (-0.30 * len, -(span * 0.16 + 4), 90),
+                    GroundVehicleRole.Cobus =>
+                        (fwd - 22, right, hOff),
+                    _ => (fwd, right, hOff)
+                };
+                suffix += "-2";
+            }
             right *= mirrorRight;
             var target = Offset(pos.Lat, pos.Lon, hdg, fwd, right);
             var v = new Vehicle
@@ -2078,6 +2144,7 @@ public sealed partial class GroundHandlingManager
             // left the hold, etc.
             if (s.Role is { } r0 && t.Services.Any(x =>
                     x != s && x.Role == r0 &&
+                    x.UnitVariant == s.UnitVariant &&
                     x.Vehicle is { Phase: not
                         VehiclePhase.Gone }))
                 continue;

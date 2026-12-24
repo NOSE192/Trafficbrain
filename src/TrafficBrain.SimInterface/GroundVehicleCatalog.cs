@@ -179,9 +179,20 @@ public sealed class GroundVehicleCatalog
         // StartsWith admitted FSDT_Baggage_Loader_Man_CARGO
         // into passenger service, and the exact pax folder
         // excluded the cargo man from freighters (165 lupa).
+        // Capability gate (Gemini/ChatGPT): Van_Catering only
+        // reaches exitAlt <= 1.457 m; above that the high
+        // trucks (CT8000/EU/01, world-of-jetways) must serve,
+        // never the van glued to a high door. No high truck
+        // installed -> native fallback, logged by caller via
+        // Capability().
+        var highDoor = ctx.ExitAltMeters is > 1.457;
         var folders = new Dictionary<GroundVehicleRole, string>
         {
-            [GroundVehicleRole.Catering] = "FSDT_Van_Catering",
+            [GroundVehicleRole.Catering] = highDoor
+                ? "FSDT_Catering_" : "FSDT_Van_Catering",
+            [GroundVehicleRole.BoardingStairs] =
+                "FSDT_Staircase_",
+            [GroundVehicleRole.GroundPowerUnit] = "FSDT_GPU",
             [GroundVehicleRole.BaggageLoader] = cargo
                 ? "FSDT_Baggage_Loader_Man_CARGO"
                 : "FSDT_Baggage_Loader_Man",
@@ -209,6 +220,13 @@ public sealed class GroundVehicleCatalog
                         StringComparison.OrdinalIgnoreCase)))
                 .ToList();
             if (ok.Count > 0) gsx = ok;
+            if (role == GroundVehicleRole.Catering && highDoor)
+                gsx = gsx.Where(m =>
+                    !(m.Folder ?? "").Contains("Half",
+                        StringComparison.OrdinalIgnoreCase) &&
+                    !(m.Folder ?? "").Contains("Van",
+                        StringComparison.OrdinalIgnoreCase))
+                    .ToList();
         }
         var ordered = gsx
             // Open/railing wagon BEFORE airline (165 lupa).
@@ -231,6 +249,34 @@ public sealed class GroundVehicleCatalog
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
         return ordered;
+    }
+
+    /// Capability gate: does installed GSX cover this role
+    /// for this aircraft, or must native fallback serve?
+    public (bool Gsx, string Reason) Capability(
+        GroundVehicleRole role,
+        GroundVehicleContext? context = null)
+    {
+        var ctx = context ?? new GroundVehicleContext();
+        lock (_sync)
+        {
+            var any = _models.Any(m => m.Role == role &&
+                !IsEditorObject(m.Title));
+            if (!any)
+                return (false,
+                    "sin modelo GSX para el rol; nativo");
+            if (role == GroundVehicleRole.Catering &&
+                ctx.ExitAltMeters is > 1.457 &&
+                !_models.Any(m => m.Role == role &&
+                    (m.Folder ?? "").StartsWith(
+                        "FSDT_Catering_",
+                        StringComparison.OrdinalIgnoreCase) &&
+                    !(m.Folder ?? "").Contains("Half",
+                        StringComparison.OrdinalIgnoreCase)))
+                return (false,
+                    "puerta alta sin catering alto GSX; nativo");
+            return (true, "GSX instalado cubre el rol");
+        }
     }
 
     private static string ModelText(GroundVehicleModel m) =>
@@ -512,12 +558,32 @@ public sealed class GroundVehicleCatalog
             }
 
             var found = new List<GroundVehicleModel>();
-            foreach (var root in communityRoots.Distinct(
+            // Test 167 (ChatGPT right, verified on Jon's PC):
+            // high catering (CT8000/EU/01) and main stairs
+            // (CDS/TLD/Aviramp) live in
+            // fsdreamteam-gsx-world-of-jetways, NOT gsx-pro:
+            // the old pro* pattern never saw them. Scan every
+            // fsdreamteam-gsx* package, plus the Addon Manager
+            // install root as fallback (Community entries are
+            // junctions to it; titles deduped below).
+            var roots = communityRoots.Concat(new[]
+            {
+                System.IO.Path.Combine(
+                    Environment.GetFolderPath(
+                        Environment.SpecialFolder
+                            .ProgramFilesX86),
+                    "Addon Manager", "MSFS"),
+                System.IO.Path.Combine(
+                    Environment.GetFolderPath(
+                        Environment.SpecialFolder.ProgramFiles),
+                    "Addon Manager", "MSFS"),
+            });
+            foreach (var root in roots.Distinct(
                          StringComparer.OrdinalIgnoreCase))
             {
                 if (!Directory.Exists(root)) continue;
                 foreach (var pkg in Directory.EnumerateDirectories(
-                             root, "fsdreamteam-gsx-pro*"))
+                             root, "fsdreamteam-gsx*"))
                 {
                     var vehiclesDir = Path.Combine(pkg,
                         "SimObjects", "GroundVehicles");
@@ -535,6 +601,10 @@ public sealed class GroundVehicleCatalog
                     }
                 }
             }
+            found = found
+                .GroupBy(m => m.Title,
+                    StringComparer.OrdinalIgnoreCase)
+                .Select(g => g.First()).ToList();
             lock (_sync)
             {
                 _models.Clear();
