@@ -28,7 +28,12 @@ public class SimConnectClient : IDisposable
     private SimConnect? _simConnect;
     private Thread? _simThread;
     private readonly AutoResetEvent _simConnectEvent = new(false);
-    private readonly ConcurrentQueue<Action<SimConnect>> _commandQueue = new();
+    // Commands carry the connection generation they were queued
+    // in: a spawn/despawn queued against a dead session (or while
+    // MSFS was closed) must never run against the next connection.
+    private readonly ConcurrentQueue<(int Generation,
+        Action<SimConnect> Command)> _commandQueue = new();
+    private volatile int _connectionGeneration;
     private volatile bool _running;
     private volatile bool _connected;
     private int _connectionAttempts;
@@ -364,6 +369,7 @@ public class SimConnectClient : IDisposable
         public double TargetLat, TargetLon;
         public double SpeedMps;
         public bool Arrived;
+        public bool Failed;
         public bool Fire;
         public double AimLat, AimLon;
     }
@@ -381,6 +387,7 @@ public class SimConnectClient : IDisposable
     {
         public double Latitude;
         public double Longitude;
+        public double Altitude;           // feet (stairs climb)
         public double Pitch;
         public double Heading;
         // Own water VFX command (package still pending, honest):
@@ -498,13 +505,11 @@ public class SimConnectClient : IDisposable
                     Heading = (upwind + 180) % 360,
                     OnGround = 1, Airspeed = 0
                 };
-                sc.AICreateSimulatedObject(
-                    titles[i], pos, (DataDefinition)(1900 + i));
                 // Aim at the nearer engine (wing root offset).
                 var side = i % 2 == 0 ? -1 : 1;
                 var aimRad = (acHdg + side * 90) *
                     Math.PI / 180.0;
-                _fireTrucks.Add(new FireTruckState
+                var truck = new FireTruckState
                 {
                     Lat = sLat, Lon = sLon,
                     HeadingDeg = pos.Heading,
@@ -515,7 +520,30 @@ public class SimConnectClient : IDisposable
                     AimLon = cLon + 14 * Math.Sin(aimRad) /
                         (111320.0 *
                         Math.Cos(cLat * Math.PI / 180.0))
-                });
+                };
+                _fireTrucks.Add(truck);
+                sc.AICreateSimulatedObject(
+                    titles[i], pos, (DataDefinition)(1900 + i));
+                var slot = i;
+                var truckTitle = titles[i];
+                TrackPendingCreate(sc, (uint)(1900 + slot),
+                    $"fire truck slot {slot} '{truckTitle}'",
+                    () =>
+                    {
+                        // No candidate list for trucks: mark
+                        // this exact truck dead and log it; the
+                        // next EMERG re-dispatches. Identity
+                        // check: a late failure must not kill a
+                        // re-dispatched ring's truck. Never
+                        // charged to a vehicle/aircraft (P0-2).
+                        if (_fireTrucks.Contains(truck))
+                            truck.Failed = true;
+                        _logger.LogWarning(
+                            "🚒 Fire truck title '{Title}' not in " +
+                            "this sim (slot {Slot}); ring continues " +
+                            "without it", truckTitle, slot);
+                    },
+                    timeoutSeconds: 15);
                 _logger.LogInformation(
                     "🚒 Ring slot {Slot}: {Title} level {Level} " +
                     "fire={Fire}", i, titles[i], level, fire);
@@ -556,12 +584,22 @@ public class SimConnectClient : IDisposable
     // ignores them. Candidate titles retry on CREATE_OBJECT_FAILED.
     private sealed class GroundVehicleState
     {
+        public required string Key;
         public uint ObjectId;
         public string[] Titles = Array.Empty<string>();
         public int TitleIndex;
-        public double Lat, Lon, AltFt, HeadingDeg;
+        // Desired pose, updated every frame even while the
+        // create is still in flight, so a retry/late creation
+        // lands where the vehicle logically is, not where it
+        // was first requested.
+        public double Lat, Lon, AltFt, HeadingDeg, SpeedMps;
         public DateTime AskedAtUtc;
         public volatile bool Failed;
+        // Removed before the sim answered: the pending create
+        // is a tombstone. Its late object is removed on
+        // arrival and its late failure is consumed, never
+        // retried and never orphaned frozen in the sim.
+        public volatile bool Cancelled;
         public bool DesiredLights;
         public bool LightsSent;
         public bool AwaitingCreate;
@@ -570,7 +608,16 @@ public class SimConnectClient : IDisposable
     }
     private readonly ConcurrentDictionary<string, GroundVehicleState>
         _groundVehicles = new();
-    private readonly Dictionary<uint, string> _gvRequestKeys = new();
+    // Request id -> the exact state instance that asked.
+    // Keying by string let a reused key (bubble cull/respawn)
+    // or a wrapped request id adopt another vehicle's object.
+    private readonly Dictionary<uint, GroundVehicleState>
+        _gvRequestStates = new();
+    // Every create still unanswered, tombstones included, in
+    // ask order: CREATE_OBJECT_FAILED carries no request id,
+    // so the oldest unanswered create owns the failure.
+    private readonly List<GroundVehicleState> _gvPending = new();
+    private DateTime _lastGvTimeoutCheckUtc = DateTime.MinValue;
     private uint _nextGvRequest = 2100;
     private bool _gvDefsRegistered;
     private enum GvEvent
@@ -604,6 +651,7 @@ public class SimConnectClient : IDisposable
     {
         public double Latitude;
         public double Longitude;
+        public double Altitude;           // feet (stairs climb)
         public double Pitch;
         public double Heading;
         public double VelocityBodyZ;      // feet/second
@@ -621,24 +669,31 @@ public class SimConnectClient : IDisposable
     public void SpawnGroundVehicle(string key, string[] titles,
         double lat, double lon, double altFt, double heading)
     {
+        // Register synchronously, create asynchronously: from
+        // this instant Ready/Failed/Remove see this exact
+        // vehicle. Before, the entry only appeared when the
+        // queued command drained, so GroundHandling drove,
+        // docked and even removed vehicles the sim had never
+        // heard of, then the object popped in at the stale
+        // spawn point (or was orphaned by an early remove).
+        if (_groundVehicles.TryGetValue(key, out var old) &&
+            !old.Failed && !old.Cancelled)
+            return; // already created/creating: keep it (154)
+        var v = new GroundVehicleState
+        {
+            Key = key, Titles = titles, Lat = lat, Lon = lon,
+            AltFt = altFt, HeadingDeg = heading,
+            AskedAtUtc = DateTime.UtcNow
+        };
+        _groundVehicles[key] = v;
         Enqueue(sc =>
         {
-            // Same key already created/creating: keep it. Test
-            // 154 re-dispatch overwrote the entry and orphaned
-            // the first object in the sim.
-            if (_groundVehicles.TryGetValue(key, out var old) &&
-                (old.ObjectId != 0 || old.AwaitingCreate) &&
-                !old.Failed)
-                return;
+            if (v.Cancelled ||
+                !_groundVehicles.TryGetValue(key, out var cur) ||
+                cur != v)
+                return; // superseded/removed before draining
             RegisterGroundVehicleDefinitions(sc);
-            var v = new GroundVehicleState
-            {
-                Titles = titles, Lat = lat, Lon = lon,
-                AltFt = altFt, HeadingDeg = heading,
-                AskedAtUtc = DateTime.UtcNow
-            };
-            _groundVehicles[key] = v;
-            CreateGroundVehicleLocked(sc, key, v);
+            CreateGroundVehicleLocked(sc, v);
         });
     }
 
@@ -652,6 +707,10 @@ public class SimConnectClient : IDisposable
                 SimConnect.SIMCONNECT_UNUSED);
         Add("PLANE LATITUDE", "degrees");
         Add("PLANE LONGITUDE", "degrees");
+        // Test 158: altitude written too, so walking people
+        // climb the boarding stairs step by step (lat/lon/alt
+        // interpolated) instead of sliding at ground level.
+        Add("PLANE ALTITUDE", "feet");
         Add("PLANE PITCH DEGREES", "degrees");
         Add("PLANE HEADING DEGREES TRUE", "degrees");
         Add("VELOCITY BODY Z", "feet per second");
@@ -705,8 +764,9 @@ public class SimConnectClient : IDisposable
     }
 
     private void CreateGroundVehicleLocked(SimConnect sc,
-        string key, GroundVehicleState v)
+        GroundVehicleState v)
     {
+        if (v.Cancelled) return;
         if (v.TitleIndex >= v.Titles.Length)
         {
             v.Failed = true;
@@ -714,12 +774,18 @@ public class SimConnectClient : IDisposable
             _logger.LogWarning(
                 "🧰 No ground vehicle title for {Key} " +
                 "(GSX/native absent); service continues invisible",
-                key);
+                v.Key);
             return;
         }
-        var request = _nextGvRequest++;
-        if (_nextGvRequest > 2179) _nextGvRequest = 2100;
-        _gvRequestKeys[request] = key;
+        // Never reuse a request id still awaiting an answer:
+        // the late answer would be adopted by the wrong state.
+        var request = _nextGvRequest;
+        for (var i = 0; i < 80 &&
+             _gvRequestStates.ContainsKey(request); i++)
+            request = request >= 2179 ? 2100 : request + 1;
+        _nextGvRequest = request >= 2179 ? 2100 : request + 1;
+        _gvRequestStates[request] = v;
+        if (!_gvPending.Contains(v)) _gvPending.Add(v);
         v.AskedAtUtc = DateTime.UtcNow;
         v.AwaitingCreate = true;
         sc.AICreateSimulatedObject(v.Titles[v.TitleIndex],
@@ -729,8 +795,49 @@ public class SimConnectClient : IDisposable
                 Altitude = v.AltFt, Pitch = 0, Bank = 0,
                 Heading = v.HeadingDeg, OnGround = 1, Airspeed = 0
             }, (DataDefinition)request);
+        var askedTitle = v.TitleIndex;
+        TrackPendingCreate(sc, request,
+            $"ground vehicle {v.Key} '{v.Titles[askedTitle]}'",
+            () => FailGroundVehicleCreate(sender: sc, v, askedTitle),
+            timeoutSeconds: 0); // own 12 s/title timeout above
         _logger.LogInformation("🧰 Vehicle {Title} requested {Key}",
-            v.Titles[v.TitleIndex], key);
+            v.Titles[v.TitleIndex], v.Key);
+    }
+
+    /// A create the sim never answers (dropped queue command,
+    /// title hanging) must not wedge the vehicle at its staging
+    /// point forever, nor leave GroundHandling waiting on a
+    /// Ready that never comes: after 12 s per title, move to
+    /// the next candidate; a state that never even got asked
+    /// (queue drop) is asked now. Runs on the pump thread.
+    private void CheckGroundVehicleTimeouts(SimConnect sc)
+    {
+        var now = DateTime.UtcNow;
+        if ((now - _lastGvTimeoutCheckUtc).TotalSeconds < 1)
+            return;
+        _lastGvTimeoutCheckUtc = now;
+        foreach (var v in _groundVehicles.Values.ToList())
+        {
+            if (v.ObjectId != 0 || v.Failed || v.Cancelled)
+                continue;
+            if ((now - v.AskedAtUtc).TotalSeconds < 12)
+                continue;
+            if (v.AwaitingCreate)
+            {
+                // The unanswered request stays mapped: if its
+                // object still arrives it is adopted (or, once
+                // a retry exists, removed as the duplicate).
+                v.AwaitingCreate = false;
+                _gvPending.Remove(v);
+                v.TitleIndex++;
+                _logger.LogWarning(
+                    "🧰 Vehicle create timeout {Key} title " +
+                    "{Index}; trying next candidate",
+                    v.Key, v.TitleIndex);
+            }
+            RegisterGroundVehicleDefinitions(sc);
+            CreateGroundVehicleLocked(sc, v);
+        }
     }
 
     /// Per-frame write from the pump thread (VisualFrame).
@@ -739,18 +846,26 @@ public class SimConnectClient : IDisposable
         double cateringOpen01, double baggageRamp01,
         double boardingRamp01, double fuelHose01,
         double? marshallerDistanceM = null,
-        double? marshallerHeadingErrorDeg = null)
+        double? marshallerHeadingErrorDeg = null,
+        double? altitudeFt = null)
     {
-        if (_simConnect == null ||
-            !_groundVehicles.TryGetValue(key, out var v) ||
-            v.ObjectId == 0)
+        if (!_groundVehicles.TryGetValue(key, out var v) ||
+            v.Cancelled)
             return;
+        // Desired pose is recorded even before the object
+        // exists; creation/retry and the first write on
+        // assignment use it, so the vehicle never pops in at
+        // a stale point and teleports to its logical pose.
         v.Lat = lat; v.Lon = lon; v.HeadingDeg = heading;
+        v.SpeedMps = speedMps;
+        if (altitudeFt.HasValue) v.AltFt = altitudeFt.Value;
+        if (_simConnect == null || v.ObjectId == 0) return;
         _simConnect.SetDataOnSimObject((DataDefinition)2190,
             v.ObjectId, SIMCONNECT_DATA_SET_FLAG.DEFAULT,
             new GroundVehicleData
             {
-                Latitude = lat, Longitude = lon, Pitch = 0,
+                Latitude = lat, Longitude = lon,
+                Altitude = v.AltFt, Pitch = 0,
                 Heading = heading,
                 VelocityBodyZ = speedMps * 3.28084
             });
@@ -817,12 +932,17 @@ public class SimConnectClient : IDisposable
 
     public void RemoveGroundVehicle(string key)
     {
-        Enqueue(sc =>
-        {
-            if (!_groundVehicles.TryRemove(key, out var v)) return;
-            if (v.ObjectId != 0)
-                sc.AIRemoveObject(v.ObjectId, (DataRequest)2195);
-        });
+        // Cancel synchronously: a respawn of the same key in
+        // the same frame gets a fresh state, and this state's
+        // late create answer is recognised as a tombstone and
+        // removed on arrival instead of orphaned in the sim.
+        if (!_groundVehicles.TryRemove(key, out var v)) return;
+        v.Cancelled = true;
+        var objectId = v.ObjectId;
+        v.ObjectId = 0;
+        if (objectId != 0)
+            Enqueue(sc => sc.AIRemoveObject(objectId,
+                (DataRequest)2195));
     }
 
     /// Jetway / aircraft exit toggles on an AI aircraft object.
@@ -1103,6 +1223,11 @@ public class SimConnectClient : IDisposable
         };
         sc.AICreateSimulatedObject(
             tug.Titles[tug.TitleIndex], pos, (DataDefinition)request);
+        var askedTitle = tug.TitleIndex;
+        TrackPendingCreate(sc, request,
+            $"tug {key} '{tug.Titles[askedTitle]}'",
+            () => FailTugCreate(sc, key, tug, askedTitle),
+            timeoutSeconds: 0); // own 8 s/title timeout in UpdateTugs
         _logger.LogInformation(
             "🚜 Tug {Title} requested for {Key}",
             tug.Titles[tug.TitleIndex], key);
@@ -1774,7 +1899,7 @@ public class SimConnectClient : IDisposable
             _logger.LogWarning("SimConnect command queue full; dropping command");
             return;
         }
-        _commandQueue.Enqueue(command);
+        _commandQueue.Enqueue((_connectionGeneration, command));
     }
 
     /// <summary>
@@ -1842,6 +1967,11 @@ public class SimConnectClient : IDisposable
                         _simConnect?.ReceiveMessage();
 
                     DrainCommandQueue();
+                    if (_connected && _simConnect != null)
+                    {
+                        CheckGroundVehicleTimeouts(_simConnect);
+                        CheckPendingCreateTimeouts();
+                    }
 
                     // Surveillance refresh at 1 Hz on this same pump
                     // thread (threading unchanged).
@@ -1878,11 +2008,13 @@ public class SimConnectClient : IDisposable
     {
         if (!_connected || _simConnect == null) return;
 
-        while (_commandQueue.TryDequeue(out var command))
+        while (_commandQueue.TryDequeue(out var queued))
         {
+            if (queued.Generation != _connectionGeneration)
+                continue; // queued for a dead session: drop it
             try
             {
-                command(_simConnect);
+                queued.Command(_simConnect);
             }
             catch (Exception ex)
             {
@@ -2108,6 +2240,10 @@ public class SimConnectClient : IDisposable
 
     private void OnRecvOpen(SimConnect sender, SIMCONNECT_RECV_OPEN data)
     {
+        // New session, new generation BEFORE Connected handlers
+        // enqueue re-registration/layout requests, so those run
+        // and anything queued while disconnected does not.
+        _connectionGeneration++;
         _connected = true;
         _connectionAttempts = 0;
         _logger.LogInformation("Connected to {SimName} v{Major}.{Minor}.{Build}",
@@ -2121,6 +2257,227 @@ public class SimConnectClient : IDisposable
     {
         _logger.LogInformation("Sim quit signal received");
         HandleDisconnection();
+    }
+
+    // ---- P0-2: CREATE_OBJECT_FAILED attribution by SendID ----
+    // SIMCONNECT_RECV_EXCEPTION.dwSendID is the id of the PACKET
+    // that failed, not the request id. The only way to map it to
+    // a create is SimConnect_GetLastSentPacketID read immediately
+    // after the create call, on the same (pump) thread: every
+    // create in TrafficBrain is issued there, so nothing can send
+    // in between. The managed wrapper exposes it since SDK
+    // 0.20.5; reflection (same pattern as the facilities list)
+    // keeps the build working on older wrappers, where the
+    // fallback below applies instead.
+    private sealed class PendingCreate
+    {
+        public required uint RequestId;
+        public required string Description;
+        public required Action OnFailed;
+        public DateTime AskedAtUtc = DateTime.UtcNow;
+        // 0 = the owner has its own per-title timeout (ground
+        // vehicles, tug); >0 = sweep fires OnFailed after this
+        // many seconds unanswered (aircraft, fire trucks).
+        public double TimeoutSeconds;
+    }
+    private readonly List<PendingCreate> _pendingCreates = new();
+    private readonly Dictionary<uint, PendingCreate>
+        _pendingCreatesBySendId = new();
+    private System.Reflection.MethodInfo? _getLastSentPacketId;
+    private bool _getLastSentPacketIdLookedUp;
+    private bool _sendIdUnavailableLogged;
+
+    private uint? LastSentPacketId(SimConnect sc)
+    {
+        try
+        {
+            if (!_getLastSentPacketIdLookedUp)
+            {
+                _getLastSentPacketIdLookedUp = true;
+                _getLastSentPacketId = typeof(SimConnect)
+                    .GetMethods()
+                    .FirstOrDefault(m =>
+                        m.Name == "GetLastSentPacketID" &&
+                        m.GetParameters().Length <= 1);
+                if (_getLastSentPacketId == null &&
+                    !_sendIdUnavailableLogged)
+                {
+                    _sendIdUnavailableLogged = true;
+                    _logger.LogWarning(
+                        "SimConnect wrapper has no " +
+                        "GetLastSentPacketID (SDK < 0.20.5): " +
+                        "CREATE_OBJECT_FAILED attribution falls " +
+                        "back to single-pending + timeouts");
+                }
+            }
+            if (_getLastSentPacketId == null) return null;
+            if (_getLastSentPacketId.GetParameters().Length == 1)
+            {
+                var args = new object[] { 0u };
+                _getLastSentPacketId.Invoke(sc, args);
+                return args[0] is uint id && id != 0 ? id : null;
+            }
+            var ret = _getLastSentPacketId.Invoke(sc, null);
+            return ret is uint rid && rid != 0 ? rid : null;
+        }
+        catch (Exception ex)
+        {
+            if (!_sendIdUnavailableLogged)
+            {
+                _sendIdUnavailableLogged = true;
+                _logger.LogWarning(ex,
+                    "GetLastSentPacketID failed; CREATE_OBJECT_" +
+                    "FAILED attribution falls back to " +
+                    "single-pending + timeouts");
+            }
+            return null;
+        }
+    }
+
+    /// Register a create just issued on the pump thread so its
+    /// CREATE_OBJECT_FAILED (or its timeout) reaches exactly the
+    /// owner that asked: this aircraft, this vehicle, this tug,
+    /// this truck slot -- never whoever happens to be oldest or
+    /// selected. Call immediately after the AICreate* call.
+    public void TrackPendingCreate(SimConnect sc, uint requestId,
+        string description, Action onFailed,
+        double timeoutSeconds = 15)
+    {
+        var pending = new PendingCreate
+        {
+            RequestId = requestId,
+            Description = description,
+            OnFailed = onFailed,
+            TimeoutSeconds = timeoutSeconds
+        };
+        _pendingCreates.Add(pending);
+        var sendId = LastSentPacketId(sc);
+        if (sendId.HasValue)
+            _pendingCreatesBySendId[sendId.Value] = pending;
+    }
+
+    private void ForgetPendingCreate(PendingCreate pending)
+    {
+        _pendingCreates.Remove(pending);
+        foreach (var sendId in _pendingCreatesBySendId
+                     .Where(kv => kv.Value == pending)
+                     .Select(kv => kv.Key).ToList())
+            _pendingCreatesBySendId.Remove(sendId);
+    }
+
+    private void AttributeCreateFailure(SimConnect sender,
+        uint sendId)
+    {
+        // Exact packet match: the owner that asked retries its
+        // next candidate; nobody else burns a title.
+        if (sendId != 0 &&
+            _pendingCreatesBySendId.TryGetValue(sendId,
+                out var exact))
+        {
+            ForgetPendingCreate(exact);
+            _logger.LogWarning(
+                "CREATE_OBJECT_FAILED: {What} (SendID={SendID})",
+                exact.Description, sendId);
+            exact.OnFailed();
+            return;
+        }
+        // No reliable correlation (UNKNOWN_SENDID=0, old wrapper,
+        // or a create already timed out and retried): only charge
+        // it when exactly ONE create is outstanding, where the
+        // attribution is unambiguous. With several outstanding,
+        // charging by order is how an aircraft title used to burn
+        // Cobus candidates; instead nobody is charged and each
+        // owner's own timeout advances it (vehicles 12 s/title,
+        // tug 8 s/title, aircraft/trucks swept below).
+        if (_pendingCreates.Count == 1)
+        {
+            var only = _pendingCreates[0];
+            ForgetPendingCreate(only);
+            _logger.LogWarning(
+                "CREATE_OBJECT_FAILED: {What} (SendID={SendID}, " +
+                "only pending create)", only.Description, sendId);
+            only.OnFailed();
+            return;
+        }
+        _logger.LogWarning(
+            "CREATE_OBJECT_FAILED unattributed (SendID={SendID}, " +
+            "{Count} creates pending: {Pending}); no candidate " +
+            "burned, per-owner timeouts will advance them",
+            sendId, _pendingCreates.Count,
+            string.Join(", ",
+                _pendingCreates.Select(p => p.Description)));
+    }
+
+    /// Aircraft and fire-truck creates have no other timeout: a
+    /// create the sim never answers (or whose failure could not
+    /// be attributed) must still retry/give up instead of leaving
+    /// the aircraft NotSpawned with its stand reserved forever.
+    /// Pump thread, 1 Hz gate inside.
+    private DateTime _lastPendingCreateCheckUtc = DateTime.MinValue;
+    private void CheckPendingCreateTimeouts()
+    {
+        var now = DateTime.UtcNow;
+        if ((now - _lastPendingCreateCheckUtc).TotalSeconds < 1)
+            return;
+        _lastPendingCreateCheckUtc = now;
+        foreach (var pending in _pendingCreates.ToList())
+        {
+            if (pending.TimeoutSeconds <= 0 ||
+                (now - pending.AskedAtUtc).TotalSeconds <
+                    pending.TimeoutSeconds)
+                continue;
+            ForgetPendingCreate(pending);
+            _logger.LogWarning(
+                "Create timeout: {What} unanswered for {Secs:F0} s; " +
+                "treating as failed", pending.Description,
+                pending.TimeoutSeconds);
+            pending.OnFailed();
+        }
+    }
+
+    private void FailGroundVehicleCreate(SimConnect sender,
+        GroundVehicleState v, int askedTitle)
+    {
+        // A failure for a title already superseded by the 12 s
+        // timeout retry is consumed here, never charged to the
+        // retry (which would skip its good first title).
+        if (v.TitleIndex != askedTitle || !v.AwaitingCreate)
+            return;
+        v.AwaitingCreate = false;
+        _gvPending.Remove(v);
+        if (!v.Cancelled &&
+            _groundVehicles.TryGetValue(v.Key, out var cur) &&
+            cur == v)
+        {
+            v.TitleIndex++;
+            CreateGroundVehicleLocked(sender, v);
+        }
+        // Tombstone: consumed, not retried, not orphaned.
+    }
+
+    private void FailTugCreate(SimConnect sender, string key,
+        TugState tug, int askedTitle)
+    {
+        if (tug.ObjectId != 0 || tug.Failed ||
+            tug.TitleIndex != askedTitle ||
+            !_tugs.TryGetValue(key, out var current) ||
+            current != tug)
+            return; // superseded by timeout retry or re-dispatch
+        if (tug.TitleIndex + 1 < tug.Titles.Length)
+        {
+            tug.TitleIndex++;
+            CreateTugLocked(sender, key, tug);
+        }
+        else
+        {
+            tug.Failed = true;
+            tug.Coupled = true;
+            tug.Clear = true;
+            _logger.LogWarning(
+                "🚜 No tug title in this sim " +
+                "(no GSX/native title); pushback continues " +
+                "with invisible tug for {Key}", key);
+        }
     }
 
     private DateTime _lastExceptionLog = DateTime.MinValue;
@@ -2145,51 +2502,7 @@ public class SimConnectClient : IDisposable
         }
         else _suppressedExceptions++;
         if (exceptionName.Contains("CREATE_OBJECT_FAILED"))
-        {
-            // A pending tug title that does not exist in this
-            // install: try the next candidate, then give up
-            // gracefully (invisible tug, pushback still moves).
-            // Failures answer in request order: retry the
-            // OLDEST still-awaiting vehicle, once. Test 154
-            // picked the newest pending every time, so one
-            // missing native title kept re-creating the Cobus
-            // passenger three times (Jon's log).
-            var gvPending = _groundVehicles
-                .Where(x => x.Value.ObjectId == 0 &&
-                            x.Value.AwaitingCreate &&
-                            !x.Value.Failed)
-                .OrderBy(x => x.Value.AskedAtUtc)
-                .FirstOrDefault();
-            if (gvPending.Value != null)
-            {
-                gvPending.Value.AwaitingCreate = false;
-                gvPending.Value.TitleIndex++;
-                CreateGroundVehicleLocked(sender, gvPending.Key,
-                    gvPending.Value);
-            }
-            else foreach (var (key, tug) in _tugs.ToList())
-            {
-                if (tug.ObjectId != 0 || tug.Failed) continue;
-                if ((DateTime.UtcNow - tug.AskedAtUtc)
-                        .TotalSeconds > 10) continue;
-                if (tug.TitleIndex + 1 < tug.Titles.Length)
-                {
-                    tug.TitleIndex++;
-                    CreateTugLocked(sender, key, tug);
-                }
-                else
-                {
-                    tug.Failed = true;
-                    tug.Coupled = true;
-                    tug.Clear = true;
-                    _logger.LogWarning(
-                        "🚜 No tug title in this sim " +
-                        "(no GSX/native title); pushback continues " +
-                        "with invisible tug for {Key}", key);
-                }
-                break;
-            }
-        }
+            AttributeCreateFailure(sender, data.dwSendID);
         ExceptionReceived?.Invoke(this, exceptionName);
     }
 
@@ -2197,6 +2510,10 @@ public class SimConnectClient : IDisposable
     {
         _logger.LogDebug("Object assigned: ID={ObjectId}, RequestID={RequestId}",
             data.dwObjectID, data.dwRequestID);
+        // The create was answered: it can no longer fail.
+        var answered = _pendingCreates.FirstOrDefault(
+            p => p.RequestId == data.dwRequestID);
+        if (answered != null) ForgetPendingCreate(answered);
         // Fire trucks are not aircraft: keep their ids for removal
         // on re-dispatch and never report them as aircraft spawns.
         if (data.dwRequestID is >= 1900 and <= 1903)
@@ -2219,27 +2536,32 @@ public class SimConnectClient : IDisposable
                     SIMCONNECT_EVENT_FLAG.GROUPID_IS_PRIORITY);
             return;
         }
-        if (_gvRequestKeys.TryGetValue(data.dwRequestID,
-                out var gvKey))
+        if (_gvRequestStates.TryGetValue(data.dwRequestID,
+                out var gv))
         {
-            if (_groundVehicles.TryGetValue(gvKey, out var gv))
+            _gvRequestStates.Remove(data.dwRequestID);
+            _gvPending.Remove(gv);
+            var current = !gv.Cancelled &&
+                _groundVehicles.TryGetValue(gv.Key, out var cur) &&
+                cur == gv;
+            if (!current ||
+                (gv.ObjectId != 0 &&
+                 gv.ObjectId != data.dwObjectID))
             {
-                gv.AwaitingCreate = false;
-                if (gv.ObjectId != 0 &&
-                    gv.ObjectId != data.dwObjectID)
-                {
-                    // Duplicate from a retry race: remove the
-                    // extra object, keep the first.
-                    sender.AIRemoveObject(data.dwObjectID,
-                        (DataRequest)2195);
-                    return;
-                }
-                gv.ObjectId = data.dwObjectID;
-                _logger.LogInformation(
-                    "🧰 Vehicle {Title} created {Key}",
-                    gv.Titles[Math.Min(gv.TitleIndex,
-                        gv.Titles.Length - 1)], gvKey);
+                // Tombstone (removed while creating), a
+                // superseded respawn, or the duplicate from a
+                // timeout retry: remove the extra object now,
+                // never leave it frozen on the apron.
+                sender.AIRemoveObject(data.dwObjectID,
+                    (DataRequest)2195);
+                return;
             }
+            gv.AwaitingCreate = false;
+            gv.ObjectId = data.dwObjectID;
+            _logger.LogInformation(
+                "🧰 Vehicle {Title} created {Key}",
+                gv.Titles[Math.Min(gv.TitleIndex,
+                    gv.Titles.Length - 1)], gv.Key);
             sender.AIReleaseControl(data.dwObjectID,
                 (DataRequest)2196);
             foreach (var ev in new[]
@@ -2250,8 +2572,18 @@ public class SimConnectClient : IDisposable
                 sender.TransmitClientEvent(data.dwObjectID, ev,
                     1, TruckGroup.Highest,
                     SIMCONNECT_EVENT_FLAG.GROUPID_IS_PRIORITY);
-            if (_groundVehicles.TryGetValue(gvKey, out var litGv))
-                ApplyGroundVehicleLightsLocked(sender, litGv);
+            // First write immediately, at the current desired
+            // pose (kept fresh while creating), not one frame
+            // later from wherever the sim placed it.
+            sender.SetDataOnSimObject((DataDefinition)2190,
+                gv.ObjectId, SIMCONNECT_DATA_SET_FLAG.DEFAULT,
+                new GroundVehicleData
+                {
+                    Latitude = gv.Lat, Longitude = gv.Lon,
+                    Altitude = gv.AltFt, Pitch = 0, Heading = gv.HeadingDeg,
+                    VelocityBodyZ = gv.SpeedMps * 3.28084
+                });
+            ApplyGroundVehicleLightsLocked(sender, gv);
             return;
         }
         if (_tugRequestKeys.TryGetValue(data.dwRequestID,
@@ -2655,15 +2987,22 @@ public class SimConnectClient : IDisposable
 
     private void HandleDisconnection()
     {
-        var wasConnected = _connected;
-        _connected = false;
         CleanupConnection();
-        if (wasConnected)
-            Disconnected?.Invoke(this, EventArgs.Empty);
     }
 
+    // P0-1: a session that ends takes EVERYTHING SimConnect-side
+    // with it: definitions/events registered on the old handle do
+    // not exist on the new one, and object ids from the dead
+    // session must never be written to or removed against the
+    // new one. Reset all of it here, in one place, whichever way
+    // the session died (quit, COM error, handshake timeout, pump
+    // exception); Connected handlers then re-register and
+    // re-request the layout on the fresh connection. What
+    // survives is only app-side intent (fleet managers, airport
+    // ident), reset by Program's Disconnected handler.
     private void CleanupConnection()
     {
+        var wasConnected = _connected;
         try
         {
             _simConnect?.Dispose();
@@ -2676,17 +3015,88 @@ public class SimConnectClient : IDisposable
         {
             _simConnect = null;
             _connected = false;
-            // A layout stream cut by a disconnect never sends its
-            // end marker; without this the retry timer would be
-            // blocked by the in-flight guard forever.
-            _facilityRequestInFlight = false;
+            _connectionGeneration++;
 
-            // Commands queued for a dead connection must not run against the
-            // next one (stale spawns, stale despawns).
+            // Registration flags: without this the new connection
+            // never re-registers truck/tug/vehicle definitions
+            // and every write goes to an undefined definition.
+            _truckDefsRegistered = false;
+            _tugDefsRegistered = false;
+            _gvDefsRegistered = false;
+
+            // Live objects of the dead session.
+            _fireTrucks.Clear();
+            _fireTruckObjectIds.Clear();
+            _lastTruckSimTime = -1;
+            foreach (var tug in _tugs.Values)
+            {
+                // Unwedge any aircraft waiting on this tug.
+                tug.Failed = true;
+                tug.Coupled = true;
+                tug.Clear = true;
+                tug.ObjectId = 0;
+            }
+            _tugs.Clear();
+            _tugRequestKeys.Clear();
+            _lastTugSimTime = -1;
+            // Ground vehicles die with the connection: mark
+            // them Failed so GroundHandling stops waiting for a
+            // Ready that can never come (it then runs the
+            // service invisibly instead of wedging), and drop
+            // the request bookkeeping.
+            foreach (var gv in _groundVehicles.Values)
+            {
+                gv.Failed = true;
+                gv.Cancelled = true;
+                gv.AwaitingCreate = false;
+                gv.ObjectId = 0;
+            }
+            _gvRequestStates.Clear();
+            _gvPending.Clear();
+            // Pending creates belong to the dead session; their
+            // owners are reset app-side, no callbacks fire here.
+            _pendingCreates.Clear();
+            _pendingCreatesBySendId.Clear();
+
+            // Layout/facility state: the app must not believe it
+            // still has an airport. A stream cut by a disconnect
+            // never sends its end marker either, so the in-flight
+            // guard would block the retry timer forever.
+            _facilityRequestInFlight = false;
+            _facilityLayoutReceived = false;
+            _facilityRunways.Clear();
+            _facilityPoints.Clear();
+            _facilityPaths.Clear();
+            _facilityParkings.Clear();
+            _facilityNames.Clear();
+            _facilityProcedures.Clear();
+            _currentProcedure = null;
+            _fpAirportQueue.Clear();
+            _fpAirportInFlight = null;
+            _fpRunways.Clear();
+            _fpProcedures.Clear();
+            _fpCurrentProcedure = null;
+            _airportList.Clear();
+            _airportListPackets = 0;
+            _lastTrafficRequest = DateTime.MinValue;
+
+            // Commands queued for a dead connection must not run
+            // against the next one (stale spawns, stale
+            // despawns). The generation guard in
+            // DrainCommandQueue also drops anything queued
+            // while disconnected.
             var dropped = 0;
             while (_commandQueue.TryDequeue(out _)) dropped++;
             if (dropped > 0)
                 _logger.LogWarning("Dropped {Count} queued SimConnect commands on disconnect", dropped);
+        }
+        if (wasConnected)
+        {
+            _logger.LogWarning(
+                "🔌 SimConnect session ended: definitions, live " +
+                "objects and layout forgotten; will re-register " +
+                "and re-request on reconnect");
+            Disconnected?.Invoke(this, EventArgs.Empty);
         }
     }
 

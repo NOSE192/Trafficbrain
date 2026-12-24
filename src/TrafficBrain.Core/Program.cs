@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 156;
+    private const int TestNumber = 158;
 
     private static SimConnectClient? _simConnect;
     private static GroundHandlingManager? _groundHandling;
@@ -250,7 +250,7 @@ public partial class ProgramH4
                         AppDomain.CurrentDomain.BaseDirectory,
                         // v153: new roles (ACU/ASU/cobus/ULD/
                         // chocks) force a fresh GSX scan.
-                        "ground-vehicles-cache-v156.json")));
+                        "ground-vehicles-cache-v158.json")));
             var firstManager = new AircraftManager(
                 loggerFactory.CreateLogger<AircraftManager>(), _simConnect, _nextRequestOffset);
             _nextRequestOffset += 10;
@@ -414,14 +414,13 @@ public partial class ProgramH4
                 }
             };
 
-            _simConnect.ExceptionReceived += (s, msg) =>
-            {
-                // SimConnectClient already logs throttled with
-                // SendID/Index; logging here too flooded Jon's
-                // log with 70k duplicate INVALID_DATA_SIZE lines.
-                if (msg.Contains("CREATE_OBJECT_FAILED"))
-                    _aircraftManager?.OnSpawnFailed();
-            };
+            // CREATE_OBJECT_FAILED is attributed by SendID to the
+            // exact create that failed inside SimConnectClient
+            // (P0-2): the old handler retried the SELECTED
+            // aircraft for any failure, so a truck/vehicle title
+            // could burn an aircraft candidate and a non-selected
+            // spawn that failed never retried. Nothing to do here;
+            // the client logs throttled with SendID/Index.
 
             _simConnect.Start();
 
@@ -1134,6 +1133,7 @@ public partial class ProgramH4
                 _aircraftManager?.RegisterDataDefinitions();
             }
 
+            var everConnected = false;
             void OnConnected()
             {
                 EnsureDefinitionsRegistered();
@@ -1145,6 +1145,14 @@ public partial class ProgramH4
                     _simConnect?.RequestNearbyAirports();
                 else
                     _simConnect?.RequestAirportFacilityData(_airportIdent);
+                // P0-1 reconnect: Jon may have restarted MSFS at a
+                // different airport. Re-ask the nearby list so
+                // auto-detect can move us; the layout request
+                // above covers the same-airport case, and the
+                // retry timer keeps asking until a graph exists.
+                if (everConnected)
+                    _simConnect?.RequestNearbyAirports();
+                everConnected = true;
                 window.Dispatcher.Invoke(() =>
                 {
                     SetPhaseButtonsEnabled(true);
@@ -1178,6 +1186,74 @@ public partial class ProgramH4
             {
                 try { OnConnected(); }
                 catch (Exception ex) { Log.Error(ex, "Failed to handle Connected event"); }
+            };
+
+            // P0-1: MSFS closed/crashed without closing
+            // TrafficBrain. Everything tied to the dead session
+            // is forgotten here (SimConnectClient already reset
+            // its own definitions/objects/layout); what survives
+            // is app-side intent: fleet managers (NotSpawned,
+            // re-spawn manually), airport ident and settings.
+            // Runs on the pump thread: state only, WPF via
+            // Dispatcher.
+            _simConnect.Disconnected += (s, e) =>
+            {
+                try
+                {
+                    _definitionsRegistered = false;
+                    AircraftManager.ResetDefinitionsRegistered();
+                    foreach (var m in _fleet.ToArray())
+                        m.OnConnectionLost();
+                    _groundHandling?.ClearAll();
+                    _pendingStarts.Clear();
+                    _completionAt = null;
+                    _phaseRunning = false;
+                    _phase = Phase.None;
+                    _paused = false;
+                    _occupiedParkingIds.Clear();
+                    _standReservations.Clear();
+                    lock (_simTraffic) _simTraffic.Clear();
+                    // Layout invalidated: graph/runways/parkings
+                    // are re-requested from the new session, so
+                    // ApplyFacilityLayout's duplicate guard and
+                    // the layout retry timer both work again.
+                    _taxiGraph = null;
+                    _runwayGraph = null;
+                    _taxiNodes = null;
+                    _taxiEdges = null;
+                    _parkings = null;
+                    _procedures = new();
+                    _runwayEnds.Clear();
+                    _runwayWidthM.Clear();
+                    _activeRunway = null;
+                    _activeRunwayAirport = "";
+                    _runwayCandidate = "";
+                    _nearbyAirports = null;
+                    _simEnvReceived = false;
+                    _userPosition = null;
+                    Log.Warning(
+                        "🔌 MSFS desconectado: flota a NotSpawned, " +
+                        "layout invalidado; al reconectar se " +
+                        "re-registra todo y se re-pide el aeropuerto");
+                    window.Dispatcher.BeginInvoke(() =>
+                    {
+                        StopSiren();
+                        SetPhaseButtonsEnabled(false);
+                        ClearRoute();
+                        foreach (var dot in _fleetMarkers.Values)
+                            _worldLayer?.Children.Remove(dot);
+                        _fleetMarkers.Clear();
+                        foreach (var dot in _trafficMarkers.Values)
+                            _worldLayer?.Children.Remove(dot);
+                        _trafficMarkers.Clear();
+                        statusText.Text =
+                            "MSFS desconectado. Esperando reconexión…";
+                    });
+                }
+                catch (Exception ex)
+                {
+                    Log.Error(ex, "Failed to handle Disconnected event");
+                }
             };
 
             var connectionPollTimer = new System.Windows.Threading.DispatcherTimer
@@ -2701,13 +2777,17 @@ public partial class ProgramH4
     {
         _lastLineUpPath = nodes;
         if (_lineupLine == null) return;
-        _lineupLine.Points = new PointCollection(nodes.Select(n =>
+        RunOnUi(() =>
         {
-            var (x, y) = ToWorldMeters(n.Latitude, n.Longitude);
-            return new Point(x, y);
-        }));
-        if (_lineupCasing != null)
-            _lineupCasing.Points = _lineupLine.Points;
+            if (_lineupLine == null) return;
+            _lineupLine.Points = new PointCollection(nodes.Select(n =>
+            {
+                var (x, y) = ToWorldMeters(n.Latitude, n.Longitude);
+                return new Point(x, y);
+            }));
+            if (_lineupCasing != null)
+                _lineupCasing.Points = _lineupLine.Points;
+        });
     }
 
     private static List<TaxiNode> AppendRunwayEntry(
@@ -4378,34 +4458,54 @@ public partial class ProgramH4
                 pixelsPerMeter: _pixelsPerMeter);
     }
 
+    // P0-3: route drawing is called from the SimConnect pump
+    // thread (runway-change re-route, arrival providers) and
+    // from the UI thread (spawn buttons). Writing Polyline.Points
+    // off the UI thread throws InvalidOperationException inside
+    // the pump, whose catch-all tears the connection down. All
+    // route draws go through here: state (_last*Path) mutates
+    // immediately, WPF mutation is marshalled like
+    // DrawArrivalRoute already did.
+    private static void RunOnUi(Action draw)
+    {
+        var dispatcher = System.Windows.Application.Current?.Dispatcher;
+        if (dispatcher != null && !dispatcher.CheckAccess())
+            dispatcher.BeginInvoke(draw);
+        else draw();
+    }
+
     private static void DrawRoute(List<TaxiNode> path)
     {
         _lastRoutePath = path;
         if (_routeLine == null) return;
-        _routeLine.Points = new PointCollection(
-            path.Select(n =>
-            {
-                var (x, y) = ToWorldMeters(n.Latitude, n.Longitude);
-                return new Point(x, y);
-            }));
-        if (_routeCasing != null)
-            _routeCasing.Points = _routeLine.Points;
+        RunOnUi(() =>
+        {
+            if (_routeLine == null) return;
+            _routeLine.Points = new PointCollection(
+                path.Select(n =>
+                {
+                    var (x, y) = ToWorldMeters(n.Latitude, n.Longitude);
+                    return new Point(x, y);
+                }));
+            if (_routeCasing != null)
+                _routeCasing.Points = _routeLine.Points;
+        });
     }
 
     private static void DrawArrivalRoute(List<TaxiNode> path)
     {
         _lastArrivalPath = path;
         if (_arrivalLine == null) return;
-        void Draw() => _arrivalLine.Points = new PointCollection(
-            path.Select(n =>
-            {
-                var (x, y) = ToWorldMeters(n.Latitude, n.Longitude);
-                return new Point(x, y);
-            }));
-        var dispatcher = System.Windows.Application.Current?.Dispatcher;
-        if (dispatcher != null && !dispatcher.CheckAccess())
-            dispatcher.BeginInvoke(Draw);
-        else Draw();
+        RunOnUi(() =>
+        {
+            if (_arrivalLine == null) return;
+            _arrivalLine.Points = new PointCollection(
+                path.Select(n =>
+                {
+                    var (x, y) = ToWorldMeters(n.Latitude, n.Longitude);
+                    return new Point(x, y);
+                }));
+        });
     }
 
     private static void DrawFlightPlan(FlightPlan plan)
@@ -4428,21 +4528,24 @@ public partial class ProgramH4
     private static void ClearRoute()
     {
         _lastLineUpPath = null;
-        if (_lineupLine != null)
-            _lineupLine.Points = new PointCollection();
-        if (_lineupCasing != null)
-            _lineupCasing.Points = new PointCollection();
-        if (_routeCasing != null)
-            _routeCasing.Points = new PointCollection();
         _lastRoutePath = null;
         _lastFlightPlan = null;
         _lastArrivalPath = null;
-        if (_arrivalLine != null)
-            _arrivalLine.Points = new PointCollection();
-        if (_routeLine != null)
-            _routeLine.Points = new PointCollection();
-        if (_flightPlanLine != null)
-            _flightPlanLine.Points = new PointCollection();
+        RunOnUi(() =>
+        {
+            if (_lineupLine != null)
+                _lineupLine.Points = new PointCollection();
+            if (_lineupCasing != null)
+                _lineupCasing.Points = new PointCollection();
+            if (_routeCasing != null)
+                _routeCasing.Points = new PointCollection();
+            if (_arrivalLine != null)
+                _arrivalLine.Points = new PointCollection();
+            if (_routeLine != null)
+                _routeLine.Points = new PointCollection();
+            if (_flightPlanLine != null)
+                _flightPlanLine.Points = new PointCollection();
+        });
     }
 
     private static bool UserOnRunway(

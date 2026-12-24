@@ -14,7 +14,10 @@ public enum GroundVehicleRole
     // Test 153 stand equipment / conditional services. Appended
     // at the end so cached catalogs keep their enum numbers.
     AirConditioningUnit, AirStartUnit, Cobus, UldLoader,
-    ChocksCones
+    ChocksCones,
+    // Test 158 people + extra stand vehicles. Appended so
+    // cached catalogs keep their enum numbers.
+    Passenger, RampAgent, Ambulift, CrewVan
 }
 
 public sealed record GroundVehicleModel(
@@ -106,6 +109,19 @@ public sealed class GroundVehicleCatalog
         [GroundVehicleRole.Wingwalker] =
             new[] { "ASO_GroundCrew", "GroundCrew",
                     "ASO_Wingwalker", "Wingwalker" },
+        [GroundVehicleRole.Passenger] =
+            new[] { "FSDT_Passenger", "Asobo_Human_Passenger",
+                    "Passenger", "ASO_Passenger" },
+        [GroundVehicleRole.RampAgent] =
+            new[] { "FSDT_GroundCrew", "FSDT_Operator",
+                    "ASO_GroundCrew", "GroundCrew",
+                    "ASO_RampAgent", "RampAgent" },
+        [GroundVehicleRole.Ambulift] =
+            new[] { "ASO_Ambulift", "Ambulift",
+                    "FSDT_Ambulift", "PRM Lift" },
+        [GroundVehicleRole.CrewVan] =
+            new[] { "ASO_CrewVan", "Crew Van", "FSDT_CrewVan",
+                    "ASO_Shuttle_01" },
         [GroundVehicleRole.PushbackTug] =
             new[] { "ASO_Pushback_Blue", "ASO_Pushback_White",
                     "ASO_Pushback", "ASO_Pushback_Tug",
@@ -120,7 +136,7 @@ public sealed class GroundVehicleCatalog
         List<GroundVehicleModel> gsx;
         lock (_sync)
             gsx = _models.Where(m => m.Role == role &&
-                !IsEditorObject(m.Title)).ToList();
+                !IsExcludedTitle(m.Title)).ToList();
         var ordered = gsx
             .OrderByDescending(m => airlineIcao != null &&
                 string.Equals(m.IcaoAirline, airlineIcao,
@@ -152,8 +168,11 @@ public sealed class GroundVehicleCatalog
                     lock (_sync)
                     {
                         _models.Clear();
+                        // A pre-157 cache can hold people/editor
+                        // titles misclassified via their folder;
+                        // never resurrect them from cache either.
                         _models.AddRange(cached.Where(m =>
-                            !IsEditorObject(m.Title)));
+                            !IsExcludedTitle(m.Title)));
                         GsxFound = true;
                     }
                     _logger.LogInformation(
@@ -227,7 +246,18 @@ public sealed class GroundVehicleCatalog
         void Flush()
         {
             if (string.IsNullOrWhiteSpace(title)) return;
-            var role = Classify(title) ?? Classify(folder);
+            // ROOT CAUSE (people as buses): Classify(title)
+            // returns null for a passenger/editor title, and the
+            // folder fallback then reclassified that same title
+            // as the folder's vehicle (seated pax in the Cobus
+            // folder -> Cobus). An excluded title is excluded,
+            // full stop; the folder is only a hint for a title
+            // that is merely generic, never for a person/editor.
+            if (IsExcludedTitle(title))
+            { title = null; airline = null; return; }
+            var role = Classify(title) ??
+                (IsExcludedTitle(folder)
+                    ? null : Classify(folder));
             if (role != null &&
                 !into.Any(m => m.Title.Equals(title,
                     StringComparison.OrdinalIgnoreCase)))
@@ -271,27 +301,82 @@ public sealed class GroundVehicleCatalog
             t.Contains("_test");
     }
 
+    /// Titles that must never spawn as a vehicle, whatever
+    /// folder they sit in: editor/marker objects and people
+    /// figures (GSX keeps seated passengers, drivers and crew
+    /// inside the vehicle folders). The only people TrafficBrain
+    /// dispatches are marshaller/wingwalker/ground-crew, whose
+    /// titles say so explicitly.
+    public static bool IsExcludedTitle(string text)
+    {
+        if (IsEditorObject(text)) return true;
+        var t = text.ToLowerInvariant();
+        if (t.Contains("marshaller") ||
+            t.Contains("wingwalker") ||
+            t.Contains("wing_walker") ||
+            t.Contains("wing-walker") ||
+            t.Contains("wing walker") ||
+            t.Contains("groundcrew") ||
+            t.Contains("ground_crew") ||
+            t.Contains("ground crew") ||
+            // A passenger BUS is a vehicle, not a passenger:
+            // without this the "passenger" rule below would
+            // exclude the very Cobus Classify looks for.
+            t.Contains("passengerbus") ||
+            t.Contains("passenger_bus") ||
+            t.Contains("passenger bus") ||
+            // Test 158: walking passengers and ramp agents are
+            // dispatched as people now (pool on the stairs,
+            // operarios at the gear). Seated figures stay
+            // excluded below: they are bus/cabin furniture.
+            (t.Contains("passenger") &&
+                !t.Contains("seated")) ||
+            t.Contains("rampagent") ||
+            t.Contains("ramp_agent") ||
+            t.Contains("ramp agent") ||
+            t.Contains("operator"))
+            return false;
+        return t.Contains("passenger") || t.Contains("seated") ||
+            t.Contains("people") || t.Contains("person") ||
+            t.Contains("_pax") || t.Contains("pax_") ||
+            t.Contains("crew") || t.Contains("driver") ||
+            t.Contains("handler") || t.Contains("human") ||
+            t.Contains("character") || t.Contains("avatar") ||
+            t.Contains("figure") || t.Contains("staff") ||
+            t.Contains("rampagent") || t.Contains("ramp_agent") ||
+            t.Contains("gateagent") || t.Contains("gate_agent") ||
+            t.Contains("_agent") || t.Contains("woman") ||
+            t.Contains("female") || t.Contains("_male") ||
+            t.Contains("male_") || t.Contains("_man") ||
+            t.Contains(" man ");
+    }
+
     private static GroundVehicleRole? Classify(string text)
     {
-        if (IsEditorObject(text)) return null;
+        if (IsExcludedTitle(text)) return null;
         var t = text.ToLowerInvariant();
-        // People are not vehicles: GSX passenger/crew figures
-        // live inside vehicle folders and must never spawn as
-        // a bus/truck. Marshaller/wingwalker handled below.
-        if ((t.Contains("passenger") || t.Contains("seated") ||
-             t.Contains("people") || t.Contains("person")) &&
-            !t.Contains("marshaller") &&
-            !t.Contains("wingwalker"))
-            return null;
         // Guidance first: GSX names can also contain generic
         // crew/vehicle words that would misclassify below.
+        if (t.Contains("ambulift") || t.Contains("prm_lift") ||
+            t.Contains("prm lift"))
+            return GroundVehicleRole.Ambulift;
+        if (t.Contains("crewvan") || t.Contains("crew_van") ||
+            t.Contains("crew van"))
+            return GroundVehicleRole.CrewVan;
+        if (t.Contains("rampagent") || t.Contains("ramp_agent") ||
+            t.Contains("ramp agent") || t.Contains("operator"))
+            return GroundVehicleRole.RampAgent;
+        if (t.Contains("passenger") && !t.Contains("seated") &&
+            !t.Contains("bus"))
+            return GroundVehicleRole.Passenger;
         if (t.Contains("marshaller")) return GroundVehicleRole.Marshaller;
         if (t.Contains("followme") || t.Contains("follow_me") ||
             t.Contains("follow-me") || t.Contains("follow me"))
             return GroundVehicleRole.FollowMe;
         if (t.Contains("wingwalker") || t.Contains("wing_walker") ||
-            t.Contains("wing-walker") || t.Contains("groundcrew") ||
-            t.Contains("ground_crew"))
+            t.Contains("wing-walker") || t.Contains("wing walker") ||
+            t.Contains("groundcrew") || t.Contains("ground_crew") ||
+            t.Contains("ground crew"))
             return GroundVehicleRole.Wingwalker;
         // Test 153 equipment first: several names also contain
         // generic words (bus/loader/unit) classified below.
@@ -301,7 +386,8 @@ public sealed class GroundVehicleCatalog
         if (t.Contains("cobus") || t.Contains("airportbus") ||
             t.Contains("airport_bus") ||
             t.Contains("passengerbus") ||
-            t.Contains("passenger_bus"))
+            t.Contains("passenger_bus") ||
+            t.Contains("passenger bus"))
             return GroundVehicleRole.Cobus;
         if (t.Contains("uld") || t.Contains("cargo_loader") ||
             t.Contains("cargoloader") ||

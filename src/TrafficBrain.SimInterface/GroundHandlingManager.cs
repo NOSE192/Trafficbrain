@@ -5,12 +5,15 @@ namespace TrafficBrain.SimInterface;
 
 public enum GroundServiceState { Pending, InProgress, Done }
 
+// Test 158 (Jon): no percentages anywhere. A service takes
+// as long as it takes in the sim; the app marks it done
+// only when its vehicle (or its people) have physically
+// left, never from a simulated percentage/clock.
 public sealed record GroundServiceStatus(
-    string Name, string Detail, GroundServiceState State,
-    double Progress01);
+    string Name, string Detail, GroundServiceState State);
 
 public sealed record TurnaroundStatus(
-    string Callsign, double Progress01,
+    string Callsign,
     IReadOnlyList<GroundServiceStatus> Services, bool Active);
 
 /// <summary>
@@ -44,6 +47,14 @@ public sealed class GroundHandlingManager
         public VehiclePhase Phase = VehiclePhase.DrivingIn;
         public double Anim01;
         public bool Spawned;
+        // DriveTowards state (per target): 0/3/4 = merge
+        // waypoints aligning onto the dock lane, 1 = final/
+        // direct leg, 2 = reversing straight out first.
+        public int DriveStage = 1;
+        public double DriveSide = 1;
+        public double DriveTargetLat, DriveTargetLon;
+        public double DriveTravelledM, DrivePrevDistM = -1;
+        public int DriveRetries;
     }
 
     private sealed class Service
@@ -69,19 +80,23 @@ public sealed class GroundHandlingManager
         // (Completed, set on VehiclePhase.Gone) — never when
         // a simulated clock runs out while it is still docked
         // or withdrawing. WorkDone is only "work finished,
-        // vehicle may withdraw". Progress caps at 99% until
-        // the vehicle is gone.
+        // vehicle may withdraw"; Done waits for Gone.
         public bool Completed;
-        public bool WorkDone => ElapsedSec >= DurationSec;
+        // Test 158 people flow: passenger services finish
+        // when the last person has actually walked the route
+        // (pool of 8-12 on the stairs), not on a timer. The
+        // timer only paces the invisible flow (jetway, or
+        // outside the 600 m people bubble).
+        public int PeopleTarget;
+        public int PeopleDone;
+        public bool WorkDone => PeopleTarget > 0
+            ? PeopleDone >= PeopleTarget
+            : ElapsedSec >= DurationSec;
         public GroundServiceState State =>
             Completed ? GroundServiceState.Done
             : ElapsedSec > 0 || Vehicle != null
                 ? GroundServiceState.InProgress
                 : GroundServiceState.Pending;
-        public double Progress => Completed ? 1
-            : DurationSec <= 0 ? 0.99
-            : Math.Min(0.99,
-                Math.Clamp(ElapsedSec / DurationSec, 0, 1));
     }
 
     private sealed class Turnaround
@@ -116,7 +131,25 @@ public sealed class GroundHandlingManager
         // comparison): only toggle when the aircraft is actually
         // parked aligned on its stand; otherwise rear stairs.
         public bool JetwayFallbackStairs;
+        // Staggered dispatch: first vehicle after a short
+        // settle, then one vehicle every few seconds, instead
+        // of the whole phase-0 fleet popping in the same frame
+        // (and stampeding async creation with retries).
+        public double DispatchCooldownSec = 6;
+        // Seconds since the jetway toggle was sent; passenger
+        // access only counts once the bridge has had time to
+        // actually swing/dock, not the frame it was asked.
+        public double JetwayConnectElapsedSec = -1;
         public DateTime StartedUtc = DateTime.UtcNow;
+        // Test 158: distance to the user (people bubble
+        // 600 m), access release (step 13, before deicing),
+        // passenger pool pacing and ramp-agent flags.
+        public double UserDistanceM = double.MaxValue;
+        public bool AccessReleased;
+        public double PeopleSpawnCooldownSec;
+        public int PeopleSerial;
+        public bool AgentsSpawned;
+        public bool WalkaroundSpawned;
     }
 
     private readonly Dictionary<string, Turnaround> _active = new();
@@ -153,6 +186,32 @@ public sealed class GroundHandlingManager
     }
     private readonly Dictionary<string, Guidance> _guidance = new();
 
+    // ---- Test 158 walking people ----
+    // GSX/native human SimObjects frozen like the vehicles,
+    // moved waypoint to waypoint (lat/lon/alt interpolated,
+    // so passengers climb the stairs) with VELOCITY BODY Z
+    // written at walking speed: the animation graph plays
+    // walk/run from that speed and idle at 0. Pool of at
+    // most 10 passengers per aircraft, one spawned every
+    // ~1.2 s, only inside 600 m of the user: a full A320
+    // reads as an endless queue, memory holds 10 objects.
+    private sealed class Person
+    {
+        public required string Key;
+        public required GroundVehicleRole Role;
+        public double Lat, Lon, AltFt, HeadingDeg, SpeedMps;
+        public List<(double Lat, double Lon, double AltFt)>
+            Waypoints = new();
+        public int Index;
+        public bool Spawned;
+        // Tag: "pax-out"/"pax-in" counts into that service,
+        // "agent"/"walkaround" just despawn at the end.
+        public string Tag = "";
+        public Service? Service;
+    }
+    private readonly Dictionary<string, List<Person>> _people =
+        new();
+
     public GroundHandlingManager(ILogger logger,
         SimConnectClient sim)
     {
@@ -168,8 +227,12 @@ public sealed class GroundHandlingManager
     {
         if (!_active.TryGetValue(KeyOf(m), out var t)) return null;
         var services = t.Services.Select(s =>
-            new GroundServiceStatus(s.Name, s.Detail, s.State,
-                s.Progress)).ToList();
+            new GroundServiceStatus(s.Name,
+                s.PeopleTarget > 0 && !s.Completed
+                    ? $"{s.Detail} · {s.PeopleDone}/" +
+                      $"{s.PeopleTarget} personas"
+                    : s.Detail,
+                s.State)).ToList();
         // Departure power + pushback readiness (Test 153):
         // APU/ASU first, GPU disconnected last, then pushback.
         var state = m.GetState();
@@ -186,9 +249,7 @@ public sealed class GroundHandlingManager
                 ? GroundServiceState.Done
                 : t.DeparturePrepStarted
                     ? GroundServiceState.InProgress
-                    : GroundServiceState.Pending,
-            t.EnginesStarted || t.ApuReady ? 1
-                : t.DeparturePrepStarted ? 0.5 : 0));
+                    : GroundServiceState.Pending));
         services.Add(new GroundServiceStatus("Retirada GPU",
             t.PushbackStarted ? "desconectada"
                 : t.GpuReleaseStarted
@@ -199,9 +260,7 @@ public sealed class GroundHandlingManager
             t.PushbackStarted ? GroundServiceState.Done
                 : t.GpuReleaseStarted
                     ? GroundServiceState.InProgress
-                    : GroundServiceState.Pending,
-            t.PushbackStarted ? 1
-                : t.GpuReleaseStarted ? 0.5 : 0));
+                    : GroundServiceState.Pending));
         services.Add(new GroundServiceStatus("Tractor de pushback",
             state == AircraftManager.AircraftState.Pushback
                 ? "empujando"
@@ -215,9 +274,7 @@ public sealed class GroundHandlingManager
                 ? GroundServiceState.InProgress
                 : t.PushbackStarted
                     ? GroundServiceState.Done
-                    : GroundServiceState.Pending,
-            state == AircraftManager.AircraftState.Pushback
-                ? 0.5 : t.PushbackStarted ? 1 : 0));
+                    : GroundServiceState.Pending));
         if (_guidance.TryGetValue(KeyOf(m), out var g))
         {
             if (g.Marshaller != null)
@@ -227,19 +284,18 @@ public sealed class GroundHandlingManager
                             .MarshallerGuidance
                         ? "guía exclusiva últimos 45 m"
                         : "esperando en el stand",
-                    GroundServiceState.InProgress, 0.5));
+                    GroundServiceState.InProgress));
             if (g.FollowMe != null)
                 services.Add(new GroundServiceStatus("Follow-me",
                     "guía 50 m por delante",
-                    GroundServiceState.InProgress, 0.5));
+                    GroundServiceState.InProgress));
             if (g.WingLeft != null || g.WingRight != null)
                 services.Add(new GroundServiceStatus("Wingwalkers",
                     g.WingHold ? "STOP obstáculo punta de ala"
                         : "vigilando puntas de ala",
-                    GroundServiceState.InProgress, 0.5));
+                    GroundServiceState.InProgress));
         }
-        return new TurnaroundStatus(m.Callsign,
-            services.Average(s => s.Progress01), services,
+        return new TurnaroundStatus(m.Callsign, services,
             t.VehiclesSpawned);
     }
 
@@ -281,6 +337,7 @@ public sealed class GroundHandlingManager
         var acu = outsideTempC is >= 28;
         var t = BuildTurnaround(key, m, jetway, full: true,
             deicing: deice, acu: acu);
+        t.DispatchCooldownSec = 2;
         _active[key] = t;
         _logger.LogInformation(
             "🧰 FULL TURNAROUND {Callsign}: {Count} services in " +
@@ -351,6 +408,17 @@ public sealed class GroundHandlingManager
             }
             if (!_active.TryGetValue(key, out var t))
             {
+                // Auto turnaround is for an ARRIVAL (Complete
+                // after marshaller release) only. A Parked
+                // aircraft is a departure/static spawn: it used
+                // to get the whole fleet dispatched the frame it
+                // appeared, doors/GPU included, then everything
+                // despawned when it taxied out. Parked gets
+                // services only via the explicit FULL
+                // TURNAROUND button (StartFullTurnaround).
+                if (state !=
+                        AircraftManager.AircraftState.Complete)
+                    continue;
                 var snow = (precipState & 4) != 0;
                 t = BuildTurnaround(key, m, hasJetway(m),
                     deicing: outsideTempC.HasValue &&
@@ -372,9 +440,13 @@ public sealed class GroundHandlingManager
                     t.UldRequired ? "YES" : "belt",
                     t.ApuInop ? "INOP -> ASU" : "ok");
             }
+            t.UserDistanceM = user != null && pos.Lat != 0
+                ? DistanceM(pos.Lat, pos.Lon,
+                    user.Value.Lat, user.Value.Lon)
+                : double.MaxValue;
             EnsureWeatherServices(t, outsideTempC, precipState);
             if (inBubble)
-                SpawnVehicles(t); // active + persistent phases
+                SpawnVehicles(t, dt); // staggered, active phase
             if (!inBubble && t.VehiclesSpawned)
             {
                 // Cull visuals only: jetway/GPU stay logically
@@ -422,6 +494,7 @@ public sealed class GroundHandlingManager
         foreach (var t in _active.Values)
             WithdrawAll(t, immediate: true);
         _active.Clear();
+        _people.Clear();
         foreach (var g in _guidance.Values)
             RemoveGuidance(g);
         _guidance.Clear();
@@ -707,13 +780,19 @@ public sealed class GroundHandlingManager
             // when it is in position. Other taxi: on station.
             var station = PointAheadOnPath(path,
                 m.GetTaxiWaypointIndex(), pos, 50);
+            // Spawn at the merge align point behind/right of
+            // the station (10 m ahead of the holding aircraft,
+            // clear to its right): DriveTowards then merges
+            // onto the station heading instead of crossing in
+            // front of the aircraft from a lateral staging.
             var staging = Offset(station.Lat, station.Lon,
-                station.Heading, 25, 40);
+                station.Heading, -40, 26);
+            var merge = Offset(station.Lat, station.Lon,
+                station.Heading, -26, 10);
             (double Lat, double Lon, double Heading,
                 int Index) start = holding
                 ? (staging.Lat, staging.Lon,
-                    Bearing(staging,
-                        (station.Lat, station.Lon)),
+                    Bearing(staging, merge),
                     station.Index)
                 : station;
             g.FollowPath = path;
@@ -737,6 +816,23 @@ public sealed class GroundHandlingManager
                 m.Callsign);
         }
         if (g.FollowMe is not { } fv) return;
+        if (!VisualSettled(fv))
+        {
+            // Car not in the sim yet: it does not drive and
+            // the arrival is not released behind a ghost. On
+            // escort the aircraft holds; taxiing, it is capped
+            // to a stop behind the (still creating) guide.
+            fv.SpeedMps = 0;
+            _sim.UpdateGroundVehicle(fv.Key, fv.Lat, fv.Lon,
+                fv.HeadingDeg, 0, 0, 0, 0, 0);
+            if (g.FollowArriving)
+                m.SetFollowMeGuide(false,
+                    DistanceM(pos.Lat, pos.Lon, fv.Lat, fv.Lon),
+                    0);
+            else if (!g.FollowRetiring)
+                m.SetFollowMeGuide(true, 36, 0);
+            return;
+        }
         if (g.FollowArriving)
         {
             var arrived = DriveTowards(fv,
@@ -971,12 +1067,18 @@ public sealed class GroundHandlingManager
     {
         var bearing = Bearing((v.Lat, v.Lon), (tLat, tLon));
         var err = Wrap(bearing - v.HeadingDeg);
-        v.HeadingDeg = (v.HeadingDeg +
-            Math.Clamp(err, -35 * dt, 35 * dt) + 360) % 360;
         if (Math.Abs(err) > 60)
             wantMps = Math.Min(wantMps, 1.0);
         v.SpeedMps += Math.Clamp(wantMps - v.SpeedMps,
             -1.2 * dt, 0.9 * dt);
+        // Bicycle model like DriveTowards: heading rate from
+        // speed and turning radius, never a turn on the spot
+        // while waiting for the aircraft to close the gap.
+        var (_, minRadius) = DriveLimits(v.Role);
+        var maxRate = Math.Abs(v.SpeedMps) / minRadius *
+            180 / Math.PI;
+        v.HeadingDeg = (v.HeadingDeg + Math.Clamp(err,
+            -maxRate * dt, maxRate * dt) + 360) % 360;
         var h = v.HeadingDeg * Math.PI / 180;
         v.Lat += v.SpeedMps * dt * Math.Cos(h) / 111320.0;
         v.Lon += v.SpeedMps * dt * Math.Sin(h) /
@@ -1038,19 +1140,63 @@ public sealed class GroundHandlingManager
         return total;
     }
 
+    private static bool IsAccess(Service s) =>
+        s.Jetway || s.Role is
+            GroundVehicleRole.BoardingStairs or
+            GroundVehicleRole.Cobus or
+            GroundVehicleRole.Ambulift;
+
     // Next phase starts when previous vehicles have LEFT.
     // Persistent stand equipment (GPU/chocks/stairs/cobus/ACU)
     // is the exception: it stays docked all scale, so the
     // next phase only needs it docked/working, while its
     // checklist entry stays InProgress until departure
     // withdrawal makes it Completed.
-    private static bool PhaseActive(Turnaround t, Service s) =>
+    // Docked AND deployed: the vehicle exists in the sim (or
+    // its titles all failed and it runs invisible), has
+    // arrived, and its ramp/boom/cable animation has run.
+    // Working alone was premature: the next phase (and
+    // passenger access) started the frame a vehicle reached
+    // its point, before chocks were placed, the GPU cable
+    // connected or the stairs deployed.
+    private bool Deployed(Service s) =>
+        s.Vehicle is { Phase: VehiclePhase.Working } v &&
+        v.Anim01 >= 0.99 && VisualSettled(v) &&
+        (s.Role is not (GroundVehicleRole.ChocksCones or
+                GroundVehicleRole.GroundPowerUnit) ||
+         s.ElapsedSec >= 10 || s.WorkDone);
+
+    /// The sim object exists, or creation definitively failed
+    /// and the service continues invisible. Until then the
+    /// vehicle must not drive, dock or count service time:
+    /// creation is async and candidate retries can take
+    /// seconds, during which the logical vehicle used to
+    /// drive/dock/complete and then pop in at the dock.
+    private bool VisualSettled(Vehicle v) =>
+        !v.Spawned || _sim.GroundVehicleReady(v.Key) ||
+        _sim.GroundVehicleFailed(v.Key);
+
+    // Test 158 (17-step sequence): the next phase starts
+    // when the previous WORK is done and its vehicle is on
+    // its way out (step 12 withdrawal overlaps boarding);
+    // the service itself is only Done when the vehicle is
+    // physically Gone. Persistent equipment must be docked
+    // and deployed; released access (step 13) counts too.
+    private bool PhaseActive(Turnaround t, Service s) =>
         t.Services.Where(x => x.Phase < s.Phase).All(x =>
             x.Completed ||
             (x.PersistentUntilDeparture &&
-             (x.Vehicle is { Phase: VehiclePhase.Working or
-                 VehiclePhase.Withdrawing or VehiclePhase.Gone } ||
-              x.Jetway && t.JetwayConnected)));
+             (Deployed(x) ||
+              x.Jetway && JetwayDocked(t) ||
+              t.AccessReleased && IsAccess(x))) ||
+            (x.WorkDone && x.Vehicle is
+                { Phase: VehiclePhase.Withdrawing or
+                         VehiclePhase.Gone }));
+
+    private static bool JetwayDocked(Turnaround t) =>
+        t.JetwayConnected && t.JetwayToggled &&
+        !t.JetwayFallbackStairs &&
+        t.JetwayConnectElapsedSec >= 25;
 
     private Turnaround BuildTurnaround(string key,
         AircraftManager m, bool jetway, bool full = false,
@@ -1102,14 +1248,17 @@ public sealed class GroundHandlingManager
                 Jetway = isJetway,
                 PersistentUntilDeparture = persistent
             });
-        // Always, every scale: chocks/cones, GPU, jetway or
-        // stairs+cobus, baggage/ULD, fuel. GPU/chocks/access/
-        // ACU stay docked until departure preparation.
-        Add(0, "Calzos y conos", "calzos en tren, conos puntas",
-            35, GroundVehicleRole.ChocksCones,
-            persistent: true);
+        // Test 158, Jon's 17-step turnaround. Phase 0
+        // (steps 1-3): GPU FIRST and alone until it is
+        // docked (SpawnVehicles gates everything else on
+        // it) — on spawn the whole fleet must not rush the
+        // aircraft. Then chocks/cones, PCA, jetway or
+        // stairs+cobus+ambulift, staggered one by one.
         Add(0, "GPU", "ground power, cable al receptáculo",
             40, GroundVehicleRole.GroundPowerUnit,
+            persistent: true);
+        Add(0, "Calzos y conos", "calzos en tren, conos puntas",
+            35, GroundVehicleRole.ChocksCones,
             persistent: true);
         if (jetway)
             Add(0, "Pasarela", "finger a puerta delantera izq.",
@@ -1121,6 +1270,9 @@ public sealed class GroundHandlingManager
                 persistent: true);
             Add(0, "Cobus", "autobús pasajeros stand remoto",
                 60, GroundVehicleRole.Cobus, persistent: true);
+            Add(0, "Ambulift", "PRM, puerta trasera",
+                60, GroundVehicleRole.Ambulift,
+                persistent: true);
         }
         if (acu)
             Add(0, "ACU / PCA",
@@ -1131,8 +1283,10 @@ public sealed class GroundHandlingManager
             ? GroundVehicleRole.UldLoader
             : GroundVehicleRole.BaggageLoader;
         var loaderName = uld ? "ULD" : "equipaje";
+        // Phase 1 (steps 4-5, parallel): disembark + unload.
         Add(1, "Desembarque", $"{load.Passengers} pax",
             90 + load.Passengers * 0.55);
+        t.Services[^1].PeopleTarget = load.Passengers;
         Add(1, $"Descarga {loaderName}",
             $"{load.BaggageKg:F0} kg equipaje · " +
             $"{load.CargoKg:F0} kg carga",
@@ -1140,9 +1294,11 @@ public sealed class GroundHandlingManager
         // All services, each at its own testing duration.
         if (longServices)
         {
-            Add(1, "Lavatory", "vaciado aguas residuales", 150,
+            // Phase 2 (steps 6-9, needs disembark done):
+            // cleaning, catering, water/lavatory, fuel.
+            Add(2, "Lavatory", "vaciado aguas residuales", 150,
                 GroundVehicleRole.LavatoryTruck);
-            Add(1, "Agua potable", "relleno tanque agua", 120,
+            Add(2, "Agua potable", "relleno tanque agua", 120,
                 GroundVehicleRole.PotableWaterTruck);
             Add(2, "Limpieza cabina",
                 "cleaning tras desembarque",
@@ -1159,8 +1315,17 @@ public sealed class GroundHandlingManager
             $"{load.BaggageKg:F0} kg equipaje · " +
             $"{load.CargoKg:F0} kg carga",
             120 + load.BaggageKg / 16.0, loaderRole);
+        // Phase 3 (steps 10-11, needs cleaning+catering
+        // work done): load + boarding (+ crew van).
         Add(3, "Embarque", $"{load.Passengers} pax",
             120 + load.Passengers * 0.8);
+        t.Services[^1].PeopleTarget = load.Passengers;
+        Add(3, "Crew van", "cambio de tripulación", 75,
+            GroundVehicleRole.CrewVan);
+        // Phase 4 (steps 12-13): services withdraw (Done
+        // only when gone), access released, doors closed,
+        // walkaround. Phase 5 (step 14): deicing in stand
+        // right before the tug (15), APU (16), pushback (17).
         Add(4, "Cierre y checks",
             "puertas, loadsheet, walkaround", 90);
         if (deicing)
@@ -1256,9 +1421,15 @@ public sealed class GroundHandlingManager
             var s = t.Services.FirstOrDefault(x =>
                 x.Role == role);
             if (s == null) return true;
-            // Docked visual, or elapsed connection time when
-            // culled outside the bubble / title invisible.
-            return s.Vehicle is { Phase: VehiclePhase.Working } ||
+            // Docked, deployed and settled for a few seconds
+            // (chocks placed / cable on), or elapsed connection
+            // time when culled outside the bubble. Working
+            // alone shut the engines down and swung the jetway
+            // the frame the GPU reached its point.
+            return (s.Vehicle is
+                        { Phase: VehiclePhase.Working } v &&
+                    v.Anim01 >= 0.99 && VisualSettled(v) &&
+                    s.ElapsedSec >= 8) ||
                 s.ElapsedSec >= Math.Min(12, s.DurationSec);
         }
         if (!Ready(GroundVehicleRole.ChocksCones) ||
@@ -1304,6 +1475,7 @@ public sealed class GroundHandlingManager
             if (aligned && !t.JetwayToggled)
             {
                 t.JetwayToggled = true;
+                t.JetwayConnectElapsedSec = 0;
                 _sim.ToggleJetway(oid);
                 _logger.LogInformation(
                     "🧰 Jetway connected {Callsign} stand " +
@@ -1558,6 +1730,12 @@ public sealed class GroundHandlingManager
             // Beside the wing, spraying across it
             GroundVehicleRole.DeicingTruck =>
                 (-0.02 * len, span * 0.5 + 12, 0),
+            // PRM lift at the rear-left door.
+            GroundVehicleRole.Ambulift =>
+                (-0.34 * len, -(span * 0.16 + 5), 90),
+            // Crew van waits behind the nose, left side.
+            GroundVehicleRole.CrewVan =>
+                (0.30 * len, -(span * 0.22 + 9), 0),
             // Right wing root
             GroundVehicleRole.FuelTruck =>
                 (-0.05 * len, span * 0.25 + 5, 0),
@@ -1565,8 +1743,13 @@ public sealed class GroundHandlingManager
         };
     }
 
-    private void SpawnVehicles(Turnaround t)
+    private void SpawnVehicles(Turnaround t, double dt)
     {
+        // One dispatch per interval (cart/second deice rig ride
+        // with their main vehicle). Order is the service list:
+        // chocks, GPU, access, then the working phases.
+        t.DispatchCooldownSec -= dt;
+        if (t.DispatchCooldownSec > 0) return;
         var m = t.Aircraft;
         var pos = m.GetPosition();
         var hdg = m.GetHeading();
@@ -1600,8 +1783,28 @@ public sealed class GroundHandlingManager
         // Ordered: only the active phase gets vehicles. Later
         // phases spawn when their turn comes (SpawnVehicles is
         // called every frame while in the bubble).
+        // Test 158 (Jon): on spawn NOT everybody goes. The
+        // GPU goes first and alone; nothing else is even
+        // dispatched until it is docked and deployed (or
+        // definitively failed and runs invisible). Then the
+        // rest follow staggered, one every few seconds.
+        var gpuSvc = t.Services.FirstOrDefault(x =>
+            x.Role == GroundVehicleRole.GroundPowerUnit);
+        var gpuReady = gpuSvc == null || Deployed(gpuSvc) ||
+            gpuSvc.Vehicle is { Phase: VehiclePhase.Gone };
         foreach (var s in t.Services)
         {
+            if (!gpuReady &&
+                s.Role != GroundVehicleRole.GroundPowerUnit)
+                continue;
+            // One vehicle per coupling point: the load loader
+            // waits until the unload loader has physically
+            // left the hold, etc.
+            if (s.Role is { } r0 && t.Services.Any(x =>
+                    x != s && x.Role == r0 &&
+                    x.Vehicle is { Phase: not
+                        VehiclePhase.Gone }))
+                continue;
             // Persistent equipment respawns after bubble
             // culling even though its connect service is Done;
             // it stays docked until departure preparation.
@@ -1643,6 +1846,8 @@ public sealed class GroundHandlingManager
             _logger.LogInformation(
                 "🧰 Phase {Phase} {Service}: {Role} dispatched " +
                 "{Callsign}", s.Phase, s.Name, role, m.Callsign);
+            t.DispatchCooldownSec = 3;
+            break; // next vehicle after the stagger interval
         }
         // Jetway connects in TickArrivalShutdown, after chocks
         // + GPU + engine shutdown — not on vehicle spawn.
@@ -1654,28 +1859,50 @@ public sealed class GroundHandlingManager
     private readonly Dictionary<string, Vehicle> _extraVehicles =
         new();
 
-    private static bool AccessDocked(Turnaround t) =>
-        t.JetwayConnected ||
-        t.Services.Any(s => s.Role is
-            GroundVehicleRole.BoardingStairs or
-            GroundVehicleRole.Cobus &&
-            s.Vehicle is { Phase: VehiclePhase.Working });
+    // Passenger access is real only when the bridge has
+    // finished docking, or BOTH the stairs are deployed at
+    // the door AND the cobus is present (either one alone
+    // used to start disembarkation: pax down the stairs to
+    // no bus, or a bus waiting at a closed door). The remote
+    // branch also covers the jetway-fallback rear stairs,
+    // where JetwayConnected is set long before they arrive.
+    private bool AccessDocked(Turnaround t)
+    {
+        if (JetwayDocked(t)) return true;
+        var stairs = t.Services.FirstOrDefault(s =>
+            s.Role == GroundVehicleRole.BoardingStairs);
+        if (stairs == null || !Deployed(stairs)) return false;
+        var cobus = t.Services.FirstOrDefault(s =>
+            s.Role == GroundVehicleRole.Cobus);
+        return cobus == null || Deployed(cobus);
+    }
 
     private void Tick(Turnaround t, double dt)
     {
         var m = t.Aircraft;
+        if (t.JetwayConnectElapsedSec >= 0 &&
+            t.JetwayConnected && t.JetwayToggled)
+            t.JetwayConnectElapsedSec += dt;
         foreach (var s in t.Services)
         {
             if (s.Vehicle is { } v)
                 TickVehicle(t, s, v, dt);
             else if (!s.Completed && PhaseActive(t, s) &&
-                     AccessDocked(t))
+                     (s.Jetway ? t.JetwayConnected
+                      : s.PeopleTarget > 0 ? AccessDocked(t)
+                      : true))
             {
-                // Passenger/checks work only runs while access
-                // (jetway or stairs+cobus) is physically docked.
+                // Passenger flow only runs while access is
+                // physically docked (bridge finished, or
+                // stairs deployed + cobus present). Checks run
+                // in their phase. No percentage: elapsed only
+                // paces the invisible flow; visible passengers
+                // finish by walking (TickPeople).
                 s.ElapsedSec = Math.Min(s.DurationSec,
                     s.ElapsedSec + dt);
-                if (s.WorkDone && !s.Jetway) s.Completed = true;
+                if (s.WorkDone && !s.Jetway &&
+                    s.PeopleTarget == 0)
+                    s.Completed = true;
             }
         }
         // Vehicle services complete only once main vehicle
@@ -1713,10 +1940,19 @@ public sealed class GroundHandlingManager
                 s.Role == GroundVehicleRole.DeicingTruck);
             TickVehicle(t, svc, deice2, dt, countElapsed: false);
         }
+        TickPeople(t, dt);
+        TickAccessRelease(t);
         // Doors open while passengers/catering work, close after.
+        // Doors open when passengers can actually move (access
+        // docked and their clock running) or the catering
+        // truck is deployed at the door — not merely when the
+        // phase becomes active, which opened them onto a
+        // still-swinging jetway / absent stairs.
         var working = t.Services.Any(s =>
-            PhaseActive(t, s) && !s.Completed &&
-            s.Name is "Desembarque" or "Embarque" or "Catering");
+            !s.Completed &&
+            ((s.Name is "Desembarque" or "Embarque" &&
+              s.ElapsedSec > 0 && AccessDocked(t)) ||
+             (s.Name == "Catering" && Deployed(s))));
         if (working && !t.DoorsToggled && m.ObjectId is { } oid)
         {
             t.DoorsToggled = true;
@@ -1739,9 +1975,268 @@ public sealed class GroundHandlingManager
         }
     }
 
+    /// Step 13: once load+boarding work is done, access is
+    /// released (jetway/stairs/cobus/ambulift withdraw, doors
+    /// close) BEFORE deicing/tug/APU/pushback. Their services
+    /// are Done only when the vehicles are physically gone.
+    private void TickAccessRelease(Turnaround t)
+    {
+        if (t.AccessReleased || t.DeparturePrepStarted) return;
+        var ready = t.Services
+            .Where(x => x.Phase <= 3 &&
+                !x.PersistentUntilDeparture)
+            .All(x => x.Completed || x.WorkDone);
+        if (!ready) return;
+        t.AccessReleased = true;
+        var m = t.Aircraft;
+        if (t.DoorsToggled && m.ObjectId is { } oid)
+        {
+            t.DoorsToggled = false;
+            _sim.ToggleAircraftExit(oid, 0);
+            _sim.ToggleAircraftExit(oid, 2);
+        }
+        if (t.JetwayConnected && t.JetwayToggled &&
+            m.ObjectId is { } joid)
+        {
+            t.JetwayConnected = false;
+            t.JetwayToggled = false;
+            foreach (var js in t.Services.Where(x => x.Jetway))
+                js.Completed = true;
+            _sim.ToggleJetway(joid);
+        }
+        foreach (var s in t.Services.Where(IsAccess))
+            if (s.Vehicle is { Phase: VehiclePhase.Working } v)
+                v.Phase = VehiclePhase.Withdrawing;
+        _logger.LogInformation(
+            "🧰 Access released {Callsign}: jetway/stairs/" +
+            "cobus out, doors closed (step 13)", m.Callsign);
+    }
+
+    /// Walking people (Test 158). Visible only inside 600 m;
+    /// with a jetway the flow is inside the bridge, so the
+    /// count paces invisibly and still finishes by people,
+    /// not by a percentage.
+    private void TickPeople(Turnaround t, double dt)
+    {
+        var m = t.Aircraft;
+        var pos = m.GetPosition();
+        var hdg = m.GetHeading();
+        var type = m.Profile.Type;
+        var groundFt = m.GroundAltitudeFt;
+        var doorFt = groundFt +
+            Math.Clamp(8 + type.LengthMeters * 0.12, 11, 14);
+        if (!_people.TryGetValue(t.Key, out var folks))
+            _people[t.Key] = folks = new List<Person>();
+        var visible = t.UserDistanceM <= 600;
+        var stairs = t.Services.FirstOrDefault(x =>
+            x.Role == GroundVehicleRole.BoardingStairs);
+        var cobus = t.Services.FirstOrDefault(x =>
+            x.Role == GroundVehicleRole.Cobus);
+        var visibleFlow = visible && !JetwayDocked(t) &&
+            stairs != null && Deployed(stairs);
+
+        Person SpawnPerson(GroundVehicleRole role, string tag,
+            Service? svc,
+            List<(double, double, double)> route)
+        {
+            var person = new Person
+            {
+                Key = t.Key + "-" + tag + "-" +
+                    (++t.PeopleSerial),
+                Role = role, Tag = tag, Service = svc,
+                Lat = route[0].Item1, Lon = route[0].Item2,
+                AltFt = route[0].Item3,
+                Waypoints = route.Skip(1).ToList(),
+                Spawned = true
+            };
+            var airline = m.Callsign.Length >= 3
+                ? m.Callsign[..3] : null;
+            _sim.SpawnGroundVehicle(person.Key,
+                GroundVehicleCatalog.Shared.Candidates(role,
+                    airline),
+                person.Lat, person.Lon, person.AltFt, hdg);
+            folks.Add(person);
+            return person;
+        }
+        (double, double, double) Pt(double fwd, double right,
+            double alt) =>
+            (Offset(pos.Lat, pos.Lon, hdg, fwd, right).Lat,
+             Offset(pos.Lat, pos.Lon, hdg, fwd, right).Lon, alt);
+
+        // Passenger pool on the stairs (remote stand).
+        foreach (var svc in t.Services.Where(x =>
+                     x.PeopleTarget > 0 && !x.Completed &&
+                     x.Name is "Desembarque" or "Embarque"))
+        {
+            if (!PhaseActive(t, svc) || !AccessDocked(t))
+                continue;
+            if (!visibleFlow)
+            {
+                // Jetway / far away: count paces at one person
+                // per 1.2 s of docked access, no objects.
+                svc.PeopleDone = Math.Max(svc.PeopleDone,
+                    Math.Min(svc.PeopleTarget,
+                        (int)(svc.ElapsedSec / 1.2)));
+            }
+            else
+            {
+                t.PeopleSpawnCooldownSec -= dt;
+                var inPool = folks.Count(x =>
+                    x.Service == svc);
+                var accounted = svc.PeopleDone + inPool;
+                if (t.PeopleSpawnCooldownSec <= 0 &&
+                    inPool < 10 &&
+                    accounted < svc.PeopleTarget)
+                {
+                    t.PeopleSpawnCooldownSec = 1.2;
+                    var doorFwd = 0.36 * type.LengthMeters;
+                    var doorRight =
+                        -(type.WingspanMeters * 0.16 + 4);
+                    var busFwd = 0.16 * type.LengthMeters;
+                    var busRight =
+                        -(type.WingspanMeters * 0.22 + 11);
+                    var route = svc.Name == "Embarque"
+                        ? new List<(double, double, double)>
+                          {
+                            Pt(busFwd, busRight, groundFt),
+                            Pt(doorFwd, doorRight - 6, groundFt),
+                            Pt(doorFwd, doorRight, doorFt),
+                            Pt(doorFwd, doorRight + 2, doorFt)
+                          }
+                        : new List<(double, double, double)>
+                          {
+                            Pt(doorFwd, doorRight + 2, doorFt),
+                            Pt(doorFwd, doorRight, doorFt),
+                            Pt(doorFwd, doorRight - 6, groundFt),
+                            Pt(busFwd, busRight, groundFt)
+                          };
+                    SpawnPerson(GroundVehicleRole.Passenger,
+                        svc.Name == "Embarque"
+                            ? "pax-in" : "pax-out", svc, route);
+                }
+            }
+            if (svc.WorkDone &&
+                !folks.Any(x => x.Service == svc))
+            {
+                svc.Completed = true;
+                _logger.LogInformation(
+                    "🧰 {Service} DONE {Callsign} " +
+                    "({Count} personas)", svc.Name, m.Callsign,
+                    svc.PeopleTarget);
+            }
+        }
+
+        // Ramp agents: once the GPU is docked, two operarios
+        // walk gear -> wingtips -> back (chocks/cones crew).
+        var gpu = t.Services.FirstOrDefault(x =>
+            x.Role == GroundVehicleRole.GroundPowerUnit);
+        if (visible && !t.AgentsSpawned && gpu != null &&
+            Deployed(gpu))
+        {
+            t.AgentsSpawned = true;
+            for (var i = 0; i < 2; i++)
+            {
+                var side = i == 0 ? -1 : 1;
+                SpawnPerson(GroundVehicleRole.RampAgent,
+                    "agent", null,
+                    new List<(double, double, double)>
+                    {
+                        Pt(0.40 * type.LengthMeters, 4, groundFt),
+                        Pt(0.40 * type.LengthMeters,
+                            side * 2, groundFt),
+                        Pt(-0.05 * type.LengthMeters,
+                            side * (type.WingspanMeters / 2 + 2),
+                            groundFt),
+                        Pt(0.40 * type.LengthMeters, 4, groundFt)
+                    });
+            }
+            _logger.LogInformation(
+                "🧍 Ramp agents walking {Callsign}", m.Callsign);
+        }
+
+        // Walkaround: cierre finishes when the agent has
+        // walked around the aircraft and is back at the nose.
+        var cierre = t.Services.FirstOrDefault(x =>
+            x.Name == "Cierre y checks");
+        if (visible && cierre is { Completed: false } &&
+            PhaseActive(t, cierre) && !t.WalkaroundSpawned)
+        {
+            t.WalkaroundSpawned = true;
+            cierre.PeopleTarget = 1;
+            cierre.PeopleDone = 0;
+            var len = type.LengthMeters;
+            var span = type.WingspanMeters;
+            SpawnPerson(GroundVehicleRole.RampAgent,
+                "walkaround", cierre,
+                new List<(double, double, double)>
+                {
+                    Pt(0.48 * len, 3, groundFt),
+                    Pt(0.48 * len, -3, groundFt),
+                    Pt(0, -(span / 2 + 3), groundFt),
+                    Pt(-0.48 * len, -3, groundFt),
+                    Pt(-0.48 * len, 3, groundFt),
+                    Pt(0, span / 2 + 3, groundFt),
+                    Pt(0.48 * len, 3, groundFt)
+                });
+        }
+
+        // Move everybody waypoint to waypoint.
+        foreach (var person in folks.ToList())
+        {
+            if (person.Index >= person.Waypoints.Count)
+            {
+                if (person.Service != null)
+                    person.Service.PeopleDone++;
+                if (person.Spawned)
+                    _sim.RemoveGroundVehicle(person.Key);
+                folks.Remove(person);
+                continue;
+            }
+            var wp = person.Waypoints[person.Index];
+            var dist = DistanceM(person.Lat, person.Lon,
+                wp.Lat, wp.Lon);
+            var climbing = Math.Abs(wp.AltFt - person.AltFt) > 1;
+            var want = climbing ? 0.8 : 1.4;
+            person.SpeedMps = dist < 0.4 ? 0 : want;
+            if (dist < 0.4 &&
+                Math.Abs(wp.AltFt - person.AltFt) < 1.5)
+            {
+                person.Index++;
+                continue;
+            }
+            var bearing = Bearing((person.Lat, person.Lon),
+                (wp.Lat, wp.Lon));
+            person.HeadingDeg = bearing;
+            var step = Math.Min(dist, want * dt);
+            var h = bearing * Math.PI / 180;
+            person.Lat += step * Math.Cos(h) / 111320.0;
+            person.Lon += step * Math.Sin(h) /
+                (111320.0 *
+                 Math.Cos(person.Lat * Math.PI / 180));
+            person.AltFt += Math.Clamp(wp.AltFt - person.AltFt,
+                -1.4 * dt, 1.4 * dt);
+            if (person.Spawned)
+                _sim.UpdateGroundVehicle(person.Key,
+                    person.Lat, person.Lon, person.HeadingDeg,
+                    person.SpeedMps, 0, 0, 0, 0,
+                    altitudeFt: person.AltFt);
+        }
+    }
+
     private void TickVehicle(Turnaround t, Service? s, Vehicle v,
         double dt, bool countElapsed = true)
     {
+        if (!VisualSettled(v))
+        {
+            // Creation still in flight (async + candidate
+            // retries): hold at the staging point, count no
+            // service time, deploy nothing. The desired pose
+            // is still reported so the object lands here.
+            v.SpeedMps = 0;
+            _sim.UpdateGroundVehicle(v.Key, v.Lat, v.Lon,
+                v.HeadingDeg, 0, 0, 0, 0, 0);
+            return;
+        }
         var done = s == null || s.WorkDone;
         // Persistent stand equipment stays docked for the
         // whole scale. In departure prep everything except
@@ -1751,7 +2246,8 @@ public sealed class GroundHandlingManager
         var holdDocked =
             v.Role == GroundVehicleRole.AirStartUnit ||
             (s is { PersistentUntilDeparture: true } &&
-                (!t.DeparturePrepStarted ||
+                ((!t.DeparturePrepStarted &&
+                    !(t.AccessReleased && IsAccess(s))) ||
                     (v.Role ==
                         GroundVehicleRole.GroundPowerUnit &&
                         !t.GpuReleaseStarted)));
@@ -1807,39 +2303,295 @@ public sealed class GroundHandlingManager
                     ? v.Anim01 : 0);
     }
 
-    /// Drive with accel/brake limits; true when arrived (<0.5 m)
-    /// and, if given, aligned to the final heading.
+    /// Drive to a point with vehicle kinematics; true when
+    /// arrived and, if given, aligned to the final heading.
+    ///
+    /// ROOT CAUSES fixed (Jon: vehicles orbiting the dock,
+    /// spinning on the spot, never reversing):
+    ///  - Heading used to turn at a fixed rate regardless of
+    ///    speed, so a stopped vehicle rotated in place to the
+    ///    final heading, and at close range the bearing swung
+    ///    faster than the turn rate: the vehicle circled the
+    ///    0.5 m capture point forever. Now heading rate comes
+    ///    from speed and a minimum turning radius (bicycle
+    ///    model): no speed, no turn; close in, it creeps.
+    ///  - Docking merges onto the dock lane through
+    ///    waypoints 40/26/14 m behind the dock, offset to the
+    ///    side the vehicle starts on, so it arrives at the
+    ///    staging point already aligned with the final
+    ///    heading, then runs straight in (reversing straight
+    ///    back out on an overshoot instead of looping round).
+    ///    A single staging point was not enough: approaching
+    ///    it from the side left the vehicle perpendicular to
+    ///    the lane, and a real turning radius then orbits the
+    ///    dock (verified in an offline kinematics simulation
+    ///    of every coupling point, in and out).
+    ///  - Leaving a dock whose exit lies behind the vehicle
+    ///    reverses straight out first, like the real truck,
+    ///    instead of a U-turn through the aircraft.
     private static bool DriveTowards(Vehicle v, double tLat,
         double tLon, double dt, double? finalHeading = null)
     {
+        if (dt <= 0) return false;
         var dist = DistanceM(v.Lat, v.Lon, tLat, tLon);
-        if (dist < 0.5)
+        if (DistanceM(v.DriveTargetLat, v.DriveTargetLon,
+                tLat, tLon) > 1.0)
         {
-            v.SpeedMps = 0;
-            if (finalHeading == null) return true;
-            var turn = Wrap(finalHeading.Value - v.HeadingDeg);
-            v.HeadingDeg = (v.HeadingDeg +
-                Math.Clamp(turn, -20 * dt, 20 * dt) + 360) % 360;
-            return Math.Abs(turn) < 3;
+            v.DriveTargetLat = tLat;
+            v.DriveTargetLon = tLon;
+            v.DriveTravelledM = 0;
+            v.DrivePrevDistM = -1;
+            v.DriveRetries = 0;
+            var err0 = Math.Abs(Wrap(
+                Bearing((v.Lat, v.Lon), (tLat, tLon)) -
+                v.HeadingDeg));
+            v.DriveStage = finalHeading.HasValue ? 0
+                : err0 > 100 && dist > 18 && !IsPerson(v.Role)
+                    ? 2 : 1;
+            if (finalHeading is { } fh0)
+            {
+                // Which side of the dock lane we start on:
+                // merge in from that side, never across it.
+                var rightDir = Offset(0, 0, fh0, 0, 1);
+                var relLat = v.Lat - tLat;
+                var relLon = (v.Lon - tLon) *
+                    Math.Cos(tLat * Math.PI / 180);
+                v.DriveSide = relLat * rightDir.Lat +
+                    relLon * rightDir.Lon >= 0 ? 1 : -1;
+            }
         }
-        var bearing = Bearing((v.Lat, v.Lon), (tLat, tLon));
-        var err = Wrap(bearing - v.HeadingDeg);
-        v.HeadingDeg = (v.HeadingDeg +
-            Math.Clamp(err, -25 * dt, 25 * dt) + 360) % 360;
-        var want = Math.Min(6.0, Math.Sqrt(2 * 0.8 * dist));
-        if (Math.Abs(err) > 60) want = Math.Min(want, 1.0);
-        v.SpeedMps += Math.Clamp(want - v.SpeedMps,
-            -1.0 * dt, 0.8 * dt);
+        if (v.DriveStage is 0 or 3 or 4 &&
+            finalHeading is { } fh)
+        {
+            var (backM, sideM, captureM) = v.DriveStage switch
+            {
+                0 => (40.0, 26.0, 2.5),
+                3 => (26.0, 10.0, 2.5),
+                _ => (14.0, 0.0, 1.5)
+            };
+            var waypoint = Offset(tLat, tLon, fh, -backM,
+                v.DriveSide * sideM);
+            if (!DriveForward(v, waypoint.Lat, waypoint.Lon,
+                    dt, captureM))
+                return false;
+            v.DriveStage = v.DriveStage switch
+            { 0 => 3, 3 => 4, _ => 1 };
+            v.DrivePrevDistM = -1;
+            if (v.DriveStage != 1) return false;
+        }
+        if (v.DriveStage == 2)
+        {
+            // Reverse straight out of the dock.
+            var err = Math.Abs(Wrap(
+                Bearing((v.Lat, v.Lon), (tLat, tLon)) -
+                v.HeadingDeg));
+            var backOutM = Math.Clamp(dist * 0.2, 6, 12);
+            if (v.DriveTravelledM >= backOutM || err < 70)
+            {
+                v.DriveStage = 1;
+            }
+            else
+            {
+                v.SpeedMps += Math.Clamp(-1.3 - v.SpeedMps,
+                    -1.0 * dt, 0.8 * dt);
+                MoveVehicle(v, dt);
+                return false;
+            }
+        }
+        if (finalHeading is { } final)
+            return DriveFinalLeg(v, tLat, tLon, dt, final);
+        // Direct leg: a target close behind is reversed to,
+        // not orbited.
+        var bearingErr = Wrap(
+            Bearing((v.Lat, v.Lon), (tLat, tLon)) -
+            v.HeadingDeg);
+        if (Math.Abs(bearingErr) > 115 && dist < 12 &&
+            !IsPerson(v.Role))
+            return DriveReverseTo(v, tLat, tLon, dt);
+        return DriveForward(v, tLat, tLon, dt, captureM: 0.8);
+    }
+
+    private static bool IsPerson(GroundVehicleRole role) =>
+        role is GroundVehicleRole.Marshaller or
+            GroundVehicleRole.Wingwalker or
+            GroundVehicleRole.Passenger or
+            GroundVehicleRole.RampAgent or
+            GroundVehicleRole.ChocksCones;
+
+    private static (double MaxMps, double MinRadiusM) DriveLimits(
+        GroundVehicleRole role) => role switch
+    {
+        GroundVehicleRole.Marshaller or
+        GroundVehicleRole.Wingwalker => (1.7, 0.8),
+        GroundVehicleRole.ChocksCones => (2.2, 1.5),
+        GroundVehicleRole.FollowMe => (7.0, 4.5),
+        GroundVehicleRole.GroundPowerUnit or
+        GroundVehicleRole.AirStartUnit or
+        GroundVehicleRole.AirConditioningUnit => (3.5, 3.5),
+        GroundVehicleRole.BaggageCart => (3.5, 5.0),
+        GroundVehicleRole.Cobus => (5.0, 6.5),
+        GroundVehicleRole.Passenger or
+        GroundVehicleRole.RampAgent => (1.6, 0.7),
+        GroundVehicleRole.CrewVan => (5.0, 5.5),
+        GroundVehicleRole.Ambulift => (3.5, 4.5),
+        _ => (5.0, 6.0)
+    };
+
+    private static void MoveVehicle(Vehicle v, double dt)
+    {
         var h = v.HeadingDeg * Math.PI / 180;
         v.Lat += v.SpeedMps * dt * Math.Cos(h) / 111320.0;
         v.Lon += v.SpeedMps * dt * Math.Sin(h) /
             (111320.0 * Math.Cos(v.Lat * Math.PI / 180));
+        v.DriveTravelledM += Math.Abs(v.SpeedMps) * dt;
+    }
+
+    /// Forward arc to a point: pure-pursuit curvature clamped
+    /// by the minimum turning radius, speed by braking
+    /// distance and alignment, creeping close in so the
+    /// capture point is reached instead of circled.
+    private static bool DriveForward(Vehicle v, double tLat,
+        double tLon, double dt, double captureM)
+    {
+        var dist = DistanceM(v.Lat, v.Lon, tLat, tLon);
+        if (dist <= captureM ||
+            (v.DrivePrevDistM >= 0 &&
+             v.DrivePrevDistM <= captureM * 1.6 &&
+             dist > v.DrivePrevDistM + 0.03 &&
+             v.SpeedMps > 0))
+        {
+            // Captured, or just passed through the capture
+            // disc: settle exactly on the point.
+            v.Lat = tLat; v.Lon = tLon; v.SpeedMps = 0;
+            v.DrivePrevDistM = -1;
+            return true;
+        }
+        v.DrivePrevDistM = dist;
+        var (maxMps, minRadius) = DriveLimits(v.Role);
+        var err = Wrap(Bearing((v.Lat, v.Lon), (tLat, tLon)) -
+            v.HeadingDeg);
+        var want = Math.Min(maxMps,
+            Math.Sqrt(2 * 0.7 * Math.Max(0, dist - captureM)));
+        want = Math.Min(want, 0.25 + dist * 0.45);
+        if (Math.Abs(err) > 50) want = Math.Min(want, 1.2);
+        if (Math.Abs(err) > 100) want = Math.Min(want, 0.8);
+        v.SpeedMps += Math.Clamp(want - v.SpeedMps,
+            -1.2 * dt, 0.8 * dt);
+        // Target abeam/behind: full-lock arc (pure pursuit
+        // curvature vanishes at 180 deg and would drive away).
+        var curvature = Math.Abs(err) > 70
+            ? Math.Sign(err) / minRadius
+            : Math.Clamp(
+                2 * Math.Sin(err * Math.PI / 180) /
+                    Math.Clamp(dist, minRadius * 1.5, 14),
+                -1 / minRadius, 1 / minRadius);
+        var rateDeg = v.SpeedMps * curvature * 180 / Math.PI;
+        v.HeadingDeg = (v.HeadingDeg + Math.Clamp(rateDeg,
+            -35 * dt, 35 * dt) + 360) % 360;
+        MoveVehicle(v, dt);
+        return false;
+    }
+
+    /// Straight final leg from the staging point onto the
+    /// dock, heading converging to the final heading; an
+    /// overshoot is corrected by reversing straight back.
+    private static bool DriveFinalLeg(Vehicle v, double tLat,
+        double tLon, double dt, double finalHeading)
+    {
+        var dist = DistanceM(v.Lat, v.Lon, tLat, tLon);
+        var headingErr = Wrap(finalHeading - v.HeadingDeg);
+        if (dist <= 0.7)
+        {
+            if (Math.Abs(headingErr) <= 12 ||
+                v.DriveRetries >= 2)
+            {
+                v.Lat = tLat; v.Lon = tLon;
+                v.HeadingDeg = (finalHeading + 360) % 360;
+                v.SpeedMps = 0;
+                return true;
+            }
+            // On the point but badly aligned: back out to
+            // staging and re-approach instead of spinning.
+            v.DriveRetries++;
+            v.DriveStage = 4;
+            v.DrivePrevDistM = -1;
+            return false;
+        }
+        // Target in the final-heading frame.
+        var north = (tLat - v.Lat) * 111320.0;
+        var east = (tLon - v.Lon) * 111320.0 *
+            Math.Cos(v.Lat * Math.PI / 180);
+        var fh = finalHeading * Math.PI / 180;
+        var fwd = east * Math.Sin(fh) + north * Math.Cos(fh);
+        var right = east * Math.Cos(fh) - north * Math.Sin(fh);
+        double want, desiredHeading;
+        if (fwd < -0.6)
+        {
+            // Overshot the dock: reverse straight back onto
+            // it, steering the rear towards the point.
+            want = -Math.Min(1.0, 0.3 + Math.Abs(fwd) * 0.3);
+            desiredHeading = finalHeading - Math.Clamp(
+                Math.Atan2(right, Math.Max(-fwd, 4)) *
+                    180 / Math.PI, -20, 20);
+        }
+        else
+        {
+            want = Math.Min(2.2, 0.25 + dist * 0.35);
+            desiredHeading = finalHeading + Math.Clamp(
+                Math.Atan2(right, Math.Max(fwd, 4)) *
+                    180 / Math.PI, -20, 20);
+        }
+        v.SpeedMps += Math.Clamp(want - v.SpeedMps,
+            -1.2 * dt, 0.8 * dt);
+        var (_, minRadius) = DriveLimits(v.Role);
+        var maxRate = Math.Abs(v.SpeedMps) / minRadius *
+            180 / Math.PI;
+        var turn = Wrap(desiredHeading - v.HeadingDeg);
+        v.HeadingDeg = (v.HeadingDeg + Math.Clamp(turn,
+            -Math.Max(maxRate, 2) * dt,
+            Math.Max(maxRate, 2) * dt) + 360) % 360;
+        MoveVehicle(v, dt);
+        return false;
+    }
+
+    /// Reverse to a point close behind, steering the rear
+    /// towards it (heading turns opposite to forward).
+    private static bool DriveReverseTo(Vehicle v, double tLat,
+        double tLon, double dt)
+    {
+        var dist = DistanceM(v.Lat, v.Lon, tLat, tLon);
+        if (dist <= 0.8)
+        {
+            v.Lat = tLat; v.Lon = tLon; v.SpeedMps = 0;
+            return true;
+        }
+        var rearErr = Wrap(
+            Bearing((v.Lat, v.Lon), (tLat, tLon)) -
+            (v.HeadingDeg + 180));
+        var want = -Math.Min(1.4, 0.3 + dist * 0.35);
+        v.SpeedMps += Math.Clamp(want - v.SpeedMps,
+            -1.0 * dt, 0.8 * dt);
+        var (_, minRadius) = DriveLimits(v.Role);
+        var maxRate = Math.Abs(v.SpeedMps) / minRadius *
+            180 / Math.PI;
+        v.HeadingDeg = (v.HeadingDeg - Math.Clamp(rearErr,
+            -maxRate * dt, maxRate * dt) + 360) % 360;
+        MoveVehicle(v, dt);
         return false;
     }
 
     private void WithdrawAll(Turnaround t, bool immediate,
         bool cullOnly = false)
     {
+        // People despawn with the vehicles (bubble cull keeps
+        // the passenger counts; the pool resumes on return).
+        if (_people.TryGetValue(t.Key, out var folks))
+        {
+            foreach (var person in folks)
+                if (person.Spawned)
+                    _sim.RemoveGroundVehicle(person.Key);
+            _people.Remove(t.Key);
+        }
         foreach (var s in t.Services)
             if (s.Vehicle is { Spawned: true } v)
             {
@@ -1896,6 +2648,9 @@ public sealed class GroundHandlingManager
             s.VehicleSpawned = false;
         }
         t.VehiclesSpawned = false;
+        if (cullOnly)
+            t.DispatchCooldownSec =
+                Math.Max(t.DispatchCooldownSec, 1);
     }
 
     private static (double Lat, double Lon) Offset(

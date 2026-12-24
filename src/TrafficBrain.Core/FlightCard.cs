@@ -174,20 +174,14 @@ internal sealed class ShellFlightCardView
                 12, ShellTheme.Ink2));
             return;
         }
-        var pct = ShellTheme.Label(
-            $"Escala {c.Turnaround.Progress01 * 100:F0}%", 12,
-            ShellTheme.Ink2);
-        _body.Children.Add(pct);
-        var overall = new ProgressBar
-        {
-            Minimum = 0, Maximum = 1,
-            Value = c.Turnaround.Progress01,
-            Height = 6, Margin = new Thickness(0, 4, 0, 10),
-            Foreground = ShellTheme.Ok,
-            Background = ShellTheme.Line, BorderThickness =
-                new Thickness(0)
-        };
-        _body.Children.Add(overall);
+        // Test 158 (Jon): no percentages. A service takes as
+        // long as it takes in the sim and is only marked done
+        // when its vehicle/people have physically left.
+        var note = ShellTheme.Label(
+            "Cada servicio dura lo que dure en el sim; " +
+            "hecho = vehículo fuera.", 11.5, ShellTheme.Ink2);
+        note.Margin = new Thickness(0, 0, 0, 8);
+        _body.Children.Add(note);
         foreach (var s in c.Turnaround.Services)
         {
             var mark = s.State switch
@@ -211,7 +205,7 @@ internal sealed class ShellFlightCardView
             row.Children.Add(icon);
             var pctText = ShellTheme.Label(
                 s.State == GroundServiceState.InProgress
-                    ? $"{s.Progress01 * 100:F0}%"
+                    ? "En curso"
                     : s.State == GroundServiceState.Done
                         ? "Completado" : "Pendiente",
                 11.5, ShellTheme.Ink2);

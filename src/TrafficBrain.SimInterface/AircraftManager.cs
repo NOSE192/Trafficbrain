@@ -491,6 +491,10 @@ public class AircraftManager
     
     // Spawn parameters
     private int _spawnAttemptIndex = 0;
+    // Incremented per Spawn: a late failure from a previous
+    // spawn (despawn + respawn, same attempt index) must not
+    // burn the new spawn's title.
+    private int _spawnGeneration;
     private readonly string[] AIRCRAFT_TITLES = new[]
     {
         "FSLTL_A20N_ZZZZ",
@@ -820,6 +824,39 @@ public class AircraftManager
         });
     }
     
+    /// P0-1: definitions/events registered on a dead SimConnect
+    /// session do not exist on the next one. Program calls this
+    /// on Disconnected so the next RegisterDataDefinitions (from
+    /// the Connected handler) actually re-registers instead of
+    /// returning early on a stale static flag.
+    public static void ResetDefinitionsRegistered() =>
+        _definitionsRegistered = false;
+
+    /// P0-1: the sim object died with the session. Forget its
+    /// id and every per-object latch (takeover, light mask,
+    /// spawn attempt) so nothing writes to a dead-session id
+    /// after reconnect and a fresh spawn starts clean. The
+    /// manager itself (callsign, profile, stand intent) is
+    /// app-side and survives; Jon re-spawns it.
+    public void OnConnectionLost()
+    {
+        lock (_sync)
+        {
+            _aircraftObjectId = null;
+            _spawnPending = false;
+            _lastSpawn = null;
+            _state = AircraftState.NotSpawned;
+            _takenOver = false;
+            _lastLightMask = -1;
+            _spawnAttemptIndex = 0;
+            _currentSpeedKts = 0;
+            _verticalSpeedFpm = 0;
+            _arrivalParkingId = -1;
+            _precomputedStand = null;
+        }
+        _simConnect.RemoveTug(TugKey);
+    }
+
     public void RegisterDataDefinitions()
     {
         lock (_sync)
@@ -932,6 +969,8 @@ public class AircraftManager
     {
         SubscribeObjectInfo();
         string title;
+        int attempt;
+        int generation;
         lock (_sync)
         {
             if (_aircraftObjectId.HasValue ||
@@ -941,7 +980,9 @@ public class AircraftManager
                 return;
             }
 
-            title = AIRCRAFT_TITLES[Math.Min(_spawnAttemptIndex, AIRCRAFT_TITLES.Length - 1)];
+            attempt = _spawnAttemptIndex;
+            generation = ++_spawnGeneration;
+            title = AIRCRAFT_TITLES[Math.Min(attempt, AIRCRAFT_TITLES.Length - 1)];
             _lastSpawn = (lat, lon, heading, altitudeFt, onGround, speedKts);
             _spawnPending = !UseLiveTrafficBridge;
             _spawnOnGround = onGround;
@@ -1004,6 +1045,15 @@ public class AircraftManager
                 };
 
                 sc.AICreateNonATCAircraft(title, Callsign, initPos, CreateRequest);
+                // P0-2: attribute this create's failure to THIS
+                // aircraft and THIS title attempt, by SendID --
+                // not to whichever aircraft is selected when the
+                // exception arrives.
+                _simConnect.TrackPendingCreate(sc,
+                    (uint)CreateRequest,
+                    $"aircraft {Callsign} '{title}'",
+                    () => OnSpawnFailed(attempt, generation),
+                    timeoutSeconds: 15);
                 _logger.LogInformation("Spawning {Title}: {Lat:F6}, {Lon:F6}, {Alt:F0} ft, hdg {Hdg:F0}, {Ground}, {Speed} kt",
                     title, lat, lon, altitudeFt, heading, onGround ? "on ground" : "airborne", speedKts);
             }
@@ -1018,6 +1068,25 @@ public class AircraftManager
     {
         if (requestId == (uint)CreateRequest)
         {
+            // A create that timed out, retried, and then answered
+            // late must not resurrect as a second aircraft: if
+            // this manager already owns an object, the late one
+            // is removed, never orphaned frozen in the sim.
+            lock (_sync)
+            {
+                if (_aircraftObjectId.HasValue &&
+                    _aircraftObjectId.Value != objectId)
+                {
+                    _logger.LogWarning(
+                        "Duplicate spawn answer for {Callsign} " +
+                        "(ObjectID={ObjectId}); removing the extra",
+                        Callsign, objectId);
+                    _simConnect.Enqueue(sc =>
+                        sc.AIRemoveObject(objectId, RemoveRequest));
+                    return;
+                }
+                if (_aircraftObjectId.HasValue) return;
+            }
             lock (_sync)
             {
                 _spawnPending = false;
@@ -1047,14 +1116,21 @@ public class AircraftManager
         }
     }
     
-    public void OnSpawnFailed()
+    public void OnSpawnFailed(int attempt = -1,
+        int generation = -1)
     {
         (double Lat, double Lon, double Heading, double AltFt, bool OnGround, int SpeedKts)? retry;
         lock (_sync)
         {
-            // CREATE_OBJECT_FAILED is not attributed to a request:
-            // a failed fire truck must not retry an aircraft spawn
-            // (or burn a title) when no aircraft spawn is pending.
+            // Attributed by SendID in SimConnectClient (P0-2):
+            // only this aircraft's own failed create lands here.
+            // A late failure for an attempt already superseded
+            // by the timeout retry is consumed, never charged
+            // to the retry's title.
+            if (attempt >= 0 && attempt != _spawnAttemptIndex)
+                return;
+            if (generation >= 0 && generation != _spawnGeneration)
+                return;
             if (!_spawnPending || _aircraftObjectId.HasValue) return;
             if (_spawnAttemptIndex + 1 >= AIRCRAFT_TITLES.Length)
             {
