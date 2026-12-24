@@ -603,7 +603,6 @@ public class SimConnectClient : IDisposable
         public bool DesiredLights;
         public bool LightsSent;
         public bool AwaitingCreate;
-        public double[] LastAnim = { -1, -1, -1, -1 };
         // Test 161: FSDT/GSX animation LVars of the title
         // actually created (from its model.xml).
         public string[] AnimVars = Array.Empty<string>();
@@ -627,7 +626,6 @@ public class SimConnectClient : IDisposable
         public List<(string Key, bool Trailer,
             double[]? Xyz, double Lat, double Lon,
             double Heading)> Companions = new();
-        public DateTime LastAnimUtc = DateTime.MinValue;
     }
     private readonly ConcurrentDictionary<string, GroundVehicleState>
         _groundVehicles = new();
@@ -706,18 +704,47 @@ public class SimConnectClient : IDisposable
         _groundVehicles.TryGetValue(key, out var v) &&
         v.ObjectId != 0;
 
+    // A GSX service is an assembly, not just its root title:
+    // trailers, attached operators and the native belt-loader
+    // companion must all exist before the parent may dock/work.
+    public bool GroundVehicleAssemblyReady(string key)
+    {
+        if (!_groundVehicles.TryGetValue(key, out var root) ||
+            root.ObjectId == 0) return false;
+        return root.Companions.All(c =>
+            _groundVehicles.TryGetValue(c.Key, out var child) &&
+            child.ObjectId != 0);
+    }
+
+    public bool GroundVehicleAssemblyFailed(string key)
+    {
+        if (!_groundVehicles.TryGetValue(key, out var root))
+            return false;
+        return root.Failed || root.Companions.Any(c =>
+            _groundVehicles.TryGetValue(c.Key, out var child) &&
+            child.Failed);
+    }
+
     /// Movement gate (165 lupa): every GSX channel is back
     /// at its stowed/drive pose. No object / failed / no
     /// channels counts as stowed (invisible service); a
     /// create still in flight does not.
     public bool GroundVehicleChannelsStowed(string key)
     {
-        if (!_groundVehicles.TryGetValue(key, out var v) ||
-            v.Failed || v.Channels.Length == 0)
-            return true;
-        if (v.ObjectId == 0) return false;
-        return v.ChannelStowed.Length == v.Channels.Length &&
-            v.ChannelStowed.All(x => x);
+        if (!_groundVehicles.TryGetValue(key, out var v))
+            return false;
+        if (v.Failed || v.ObjectId == 0) return false;
+        bool OwnStowed(GroundVehicleState state) =>
+            state.Channels.Length == 0 ||
+            state.ChannelStowed.Length == state.Channels.Length &&
+            state.Channels.Select((channel, i) =>
+                _channelRejected.Contains(
+                    ChannelKey(state, channel.SimVar)) ||
+                state.ChannelStowed[i]).All(x => x);
+        return OwnStowed(v) && v.Companions.All(c =>
+            _groundVehicles.TryGetValue(c.Key, out var child) &&
+            child.ObjectId != 0 && !child.Failed &&
+            OwnStowed(child));
     }
 
     /// Deploy gate: every channel reached its deployed/work
@@ -725,13 +752,20 @@ public class SimConnectClient : IDisposable
     /// running; lift/open segments at their end frame).
     public bool GroundVehicleChannelsDeployed(string key)
     {
-        if (!_groundVehicles.TryGetValue(key, out var v) ||
-            v.Failed || v.Channels.Length == 0)
-            return true;
-        if (v.ObjectId == 0) return false;
-        return v.ChannelDeployed.Length ==
-                v.Channels.Length &&
-            v.ChannelDeployed.All(x => x);
+        if (!_groundVehicles.TryGetValue(key, out var v))
+            return false;
+        if (v.Failed || v.ObjectId == 0) return false;
+        bool OwnDeployed(GroundVehicleState state) =>
+            state.Channels.Length == 0 ||
+            state.ChannelDeployed.Length == state.Channels.Length &&
+            state.Channels.Select((channel, i) =>
+                _channelRejected.Contains(
+                    ChannelKey(state, channel.SimVar)) ||
+                state.ChannelDeployed[i]).All(x => x);
+        return OwnDeployed(v) && v.Companions.All(c =>
+            _groundVehicles.TryGetValue(c.Key, out var child) &&
+            child.ObjectId != 0 && !child.Failed &&
+            OwnDeployed(child));
     }
 
     // Test 162 service-test diagnostics: exact title created,
@@ -739,20 +773,39 @@ public class SimConnectClient : IDisposable
     // Jon's log shows what actually appeared (or failed).
     public string GroundVehicleDiagnostic(string key)
     {
-        if (!_groundVehicles.TryGetValue(key, out var v))
+        if (!_groundVehicles.TryGetValue(key, out var root))
             return "sin estado (no pedido o retirado)";
-        var title = v.Titles.Length == 0 ? "(sin candidatos)"
-            : v.Titles[Math.Min(v.TitleIndex,
-                v.Titles.Length - 1)];
-        return $"titulo='{title}' candidato " +
-            $"{Math.Min(v.TitleIndex + 1, v.Titles.Length)}/" +
-            $"{v.Titles.Length} objectId={v.ObjectId} " +
-            $"ready={v.ObjectId != 0} failed={v.Failed} " +
-            $"velocidad={v.SpeedMps:F1} m/s " +
-            $"(VELOCITY BODY Z={v.SpeedMps * 3.28084:F1} ft/s) " +
-            $"hdg={v.HeadingDeg:F0} canales=[" +
-            string.Join(",", v.Channels.Select(c =>
-                c.Name + ":" + c.SimVar)) + "]";
+
+        string Describe(GroundVehicleState state, int depth)
+        {
+            var title = state.Titles.Length == 0
+                ? "(sin candidatos)"
+                : state.Titles[Math.Min(state.TitleIndex,
+                    state.Titles.Length - 1)];
+            var channels = string.Join(",", state.Channels
+                .Select((channel, i) =>
+                    channel.Name + ":" + channel.SimVar + "=" +
+                    (i < state.ChannelFrame.Length
+                        ? state.ChannelFrame[i].ToString("F0") : "?") +
+                    "/" + (i < state.ChannelSegment.Length
+                        ? state.ChannelSegment[i] : "init") +
+                    (_channelRejected.Contains(
+                        ChannelKey(state, channel.SimVar))
+                        ? "(fallback-estatico)" : "")));
+            var children = depth >= 3 ? "…" : string.Join(";",
+                state.Companions.Select(c =>
+                    _groundVehicles.TryGetValue(c.Key, out var child)
+                        ? Describe(child, depth + 1)
+                        : $"key={c.Key} estado=missing"));
+            return $"key={state.Key} titulo='{title}' candidato=" +
+                $"{Math.Min(state.TitleIndex + 1, state.Titles.Length)}/" +
+                $"{state.Titles.Length} objectId={state.ObjectId} " +
+                $"ready={state.ObjectId != 0} failed={state.Failed} " +
+                $"vel={state.SpeedMps:F1}m/s " +
+                $"hdg={state.HeadingDeg:F0} canales=[{channels}] " +
+                $"companions=[{children}]";
+        }
+        return Describe(root, 0);
     }
 
     public void SpawnGroundVehicle(string key, string[] titles,
@@ -815,23 +868,6 @@ public class SimConnectClient : IDisposable
         AddAlt("VELOCITY BODY Z", "feet per second");
         sc.RegisterDataDefineStruct<GroundVehicleAltData>(
             (DataDefinition)2192);
-        // Animation vars isolated, one definition each.
-        var animVars = new[]
-        {
-            ("CATERINGTRUCK OPEN", "percent"),
-            ("BAGGAGELOADER END RAMP Y", "feet"),
-            ("BOARDINGRAMP END POSITION", "percent"),
-            ("FUELTRUCK HOSE DEPLOYED", "bool")
-        };
-        for (var i = 0; i < animVars.Length; i++)
-        {
-            sc.AddToDataDefinition((DataDefinition)(2201 + i),
-                animVars[i].Item1, animVars[i].Item2,
-                SIMCONNECT_DATATYPE.FLOAT64, 0.0f,
-                SimConnect.SIMCONNECT_UNUSED);
-            sc.RegisterDataDefineStruct<GroundAnimData>(
-                (DataDefinition)(2201 + i));
-        }
         sc.AddToDataDefinition((DataDefinition)2191,
             "MARSHALLER AIRCRAFT DISTANCE", "meters",
             SIMCONNECT_DATATYPE.FLOAT64, 0.0f,
@@ -886,13 +922,34 @@ public class SimConnectClient : IDisposable
     // the session and stops writing it (capability gate),
     // instead of thousands of DATA_ERROR. No exception =
     // accepted OR silently ignored: visual still rules.
-    private readonly Dictionary<uint, string> _probeWrites =
+    private readonly Dictionary<uint,
+        (string Title, string SimVar, string Details)> _probeWrites =
         new();
     private readonly Queue<uint> _probeOrder = new();
+    // Position packets are a separate definition from animation.
+    // Keep their send ids too: the old generic exception logger
+    // could not tell whether the frame-rate DATA_ERROR came from
+    // a pose field or a GSX animation A-var.
+    private readonly Dictionary<uint, string> _poseWrites = new();
+    private readonly Queue<uint> _poseOrder = new();
+    private readonly HashSet<string> _reportedPoseErrors =
+        new(StringComparer.OrdinalIgnoreCase);
+    // A SimVar can be writable on one SimObject title and rejected
+    // on another. Quarantine/probe per exact title + A-var, never
+    // globally by variable name.
     private readonly HashSet<string> _channelRejected =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _channelProbed =
         new(StringComparer.OrdinalIgnoreCase);
+
+    private static string ChannelKey(GroundVehicleState state,
+        string simVar)
+    {
+        var title = state.Titles.Length > state.TitleIndex &&
+            state.TitleIndex >= 0
+                ? state.Titles[state.TitleIndex] : "(unknown-title)";
+        return title + "|" + simVar;
+    }
 
     private int AVarDef(SimConnect sc, string name)
     {
@@ -918,9 +975,10 @@ public class SimConnectClient : IDisposable
         {
             v.Failed = true;
             v.AwaitingCreate = false;
-            _logger.LogWarning(
+            _logger.LogError(
                 "🧰 No ground vehicle title for {Key} " +
-                "(GSX/native absent); service continues invisible",
+                "(GSX/native absent); turnaround stays blocked, " +
+                "no invisible service completion",
                 v.Key);
             return;
         }
@@ -1034,11 +1092,12 @@ public class SimConnectClient : IDisposable
                     Math.Abs(frame - StowTarget(d)) > 1 &&
                     frame > Math.Min(d.From, d.To) + 1)
                     return (d, StowTarget(d));
+            // Motion loops are for movement only. At a stand,
+            // play an authored idle loop; if none exists, hold the
+            // cfg initial pose instead of animating wheels/legs in place.
             var loop = speed > 0.1
-                ? Loop("walk", "drive", "ahead") ??
-                    Loop("idle")
-                : Loop("idle") ??
-                    Loop("walk", "drive", "ahead");
+                ? Loop("walk", "drive", "ahead") ?? Loop("idle")
+                : Loop("idle");
             return (loop, loop?.To ?? ch.Initial);
         }
 
@@ -1208,7 +1267,8 @@ public class SimConnectClient : IDisposable
         double boardingRamp01, double fuelHose01,
         double? marshallerDistanceM = null,
         double? marshallerHeadingErrorDeg = null,
-        double? altitudeFt = null, double deploy = 0)
+        double? altitudeFt = null, double deploy = 0,
+        bool stow = false, int? luggageCount = null)
     {
         if (!_groundVehicles.TryGetValue(key, out var v) ||
             v.Cancelled)
@@ -1242,34 +1302,26 @@ public class SimConnectClient : IDisposable
                     Heading = heading,
                     VelocityBodyZ = speedMps * 3.28084
                 });
-        // Animations: only the relevant one, only when it
-        // changes, at most 4 Hz. A rejected anim var then
-        // costs a few exceptions, never the vehicle's motion.
-        var anim = new[]
+        var poseSendId = LastSentPacketId(_simConnect);
+        if (poseSendId.HasValue)
         {
-            cateringOpen01 * 100, baggageRamp01 * 12,
-            boardingRamp01 * 100, fuelHose01
-        };
-        if ((DateTime.UtcNow - v.LastAnimUtc)
-                .TotalMilliseconds >= 250)
-            for (var i = 0; i < anim.Length; i++)
-            {
-                if (Math.Abs(anim[i] - v.LastAnim[i]) < 0.01)
-                    continue;
-                v.LastAnim[i] = anim[i];
-                v.LastAnimUtc = DateTime.UtcNow;
-                _simConnect.SetDataOnSimObject(
-                    (DataDefinition)(2201 + i), v.ObjectId,
-                    SIMCONNECT_DATA_SET_FLAG.DEFAULT,
-                    new GroundAnimData { Value = anim[i] });
-            }
-        // Test 163: GSX frame channels. Couatl writes the
-        // frame number into a reused A-var per object;
-        // deploy01 interpolates initial->deploy segment,
-        // loop segments (idle/walk/drive) cycle with time,
-        // people walk only while moving, marshaller frames
-        // follow distance/heading error.
-        var deploy01 = Math.Max(deploy,
+            _poseWrites[poseSendId.Value] = altitudeFt.HasValue
+                ? $"def=2192 object={v.ObjectId} key={v.Key} " +
+                  "fields=LAT,LON,ALT,PITCH,HEADING,VELOCITY_BODY_Z"
+                : $"def=2190 object={v.ObjectId} key={v.Key} " +
+                  "fields=LAT,LON,PITCH,HEADING,VELOCITY_BODY_Z";
+            _poseOrder.Enqueue(poseSendId.Value);
+            while (_poseOrder.Count > 4000)
+                _poseWrites.Remove(_poseOrder.Dequeue());
+        }
+        // Test 168: do not write legacy generic SimVars such as
+        // CATERINGTRUCK OPEN / FUELTRUCK HOSE DEPLOYED. They are
+        // not the A-vars/frames declared by each GSX sim.cfg and
+        // produced repetitive DATA_ERRORs on unrelated models.
+        // All animation writes below are isolated per cfg channel.
+        // Explicit stow overrides every deploy scalar so the player
+        // reverses through the authored segments before driving out.
+        var deploy01 = stow ? 0 : Math.Max(deploy,
             Math.Max(Math.Max(cateringOpen01, baggageRamp01),
             Math.Max(boardingRamp01, fuelHose01)));
         var nowUtc = DateTime.UtcNow;
@@ -1310,34 +1362,40 @@ public class SimConnectClient : IDisposable
                     channelDt);
                 // Baggage wagon luggage visibility (synthetic
                 // channel, Test 165): always full in service.
-                if (ch.Name == "luggage") frame = 11;
+                if (ch.Name == "luggage")
+                    frame = Math.Clamp(luggageCount ?? 11, 0, 11);
             }
             if (i < v.LastFrame.Length &&
                 Math.Abs(frame - v.LastFrame[i]) < 0.25)
                 continue;
-            if (_channelRejected.Contains(ch.SimVar))
+            var channelKey = ChannelKey(v, ch.SimVar);
+            if (_channelRejected.Contains(channelKey))
                 continue;
             if (i < v.LastFrame.Length) v.LastFrame[i] = frame;
             _simConnect.SetDataOnSimObject(
                 (DataDefinition)AVarDef(_simConnect, ch.SimVar),
                 v.ObjectId, SIMCONNECT_DATA_SET_FLAG.DEFAULT,
                 new GroundAnimData { Value = frame });
+            var title = v.Titles.Length > v.TitleIndex &&
+                v.TitleIndex >= 0
+                    ? v.Titles[v.TitleIndex] : "(unknown-title)";
             var sendId = LastSentPacketId(_simConnect);
             if (sendId.HasValue)
             {
                 _probeWrites[sendId.Value] =
-                    $"{ch.SimVar}={frame:F0} obj={v.ObjectId} {v.Key}";
+                    (title, ch.SimVar,
+                     $"{ch.SimVar}={frame:F0} obj={v.ObjectId} {v.Key}");
                 _probeOrder.Enqueue(sendId.Value);
                 while (_probeOrder.Count > 4000)
                     _probeWrites.Remove(_probeOrder.Dequeue());
             }
-            if (_channelProbed.Add(ch.SimVar))
+            if (_channelProbed.Add(channelKey))
                 _logger.LogInformation(
-                    "🧪 probe canal {Var}: primera escritura " +
-                    "frame {Frame:F0} en {Key}; si el sim la " +
-                    "rechaza saldrá 🧪 RECHAZADO, si no, " +
-                    "aceptada o ignorada en silencio (manda " +
-                    "lo visual)", ch.SimVar, frame, v.Key);
+                    "🧪 probe canal {Var} title={Title}: primera " +
+                    "escritura frame {Frame:F0} en {Key}; si el sim " +
+                    "la rechaza saldrá 🧪 RECHAZADO, si no, " +
+                    "aceptada o ignorada en silencio (manda lo visual)",
+                    ch.SimVar, title, frame, v.Key);
         }
         // Companions: trailer articulated behind, driver
         // glued at attach_xyz (x right, z back in GSX cfg).
@@ -1375,7 +1433,8 @@ public class SimConnectClient : IDisposable
                 cLat, cLon, cHdg);
             UpdateGroundVehicle(c.Key, cLat, cLon, cHdg,
                 v.SpeedMps, deploy01, deploy01, deploy01,
-                deploy01, deploy: deploy01);
+                deploy01, deploy: deploy01, stow: stow,
+                luggageCount: luggageCount);
         }
         if (marshallerDistanceM.HasValue)
             _simConnect.SetDataOnSimObject((DataDefinition)2191,
@@ -2980,11 +3039,24 @@ public class SimConnectClient : IDisposable
     private void OnRecvException(SimConnect sender, SIMCONNECT_RECV_EXCEPTION data)
     {
         var exceptionName = ((SIMCONNECT_EXCEPTION)data.dwException).ToString();
+        var poseMapped = _poseWrites.Remove(data.dwSendID,
+            out var poseWhat);
+        if (poseMapped && exceptionName == "DATA_ERROR")
+        {
+            var key = poseWhat + " index=" + data.dwIndex;
+            if (_reportedPoseErrors.Add(key))
+                _logger.LogError(
+                    "🧭 RECHAZADO pose DATA_ERROR: {Pose}. " +
+                    "Index se conserva literal del SDK para aislar " +
+                    "la definición de posición del probe de animación.",
+                    key);
+        }
         // Audit 137: surveillance re-asks every second, so one bad
         // field would otherwise flood the log per object per
         // second (the DATA_ERROR lesson). Log at most 1 per 10 s
         // and count what was suppressed.
-        if (DateTime.UtcNow - _lastExceptionLog >= TimeSpan.FromSeconds(10))
+        if (!(poseMapped && exceptionName == "DATA_ERROR") &&
+            DateTime.UtcNow - _lastExceptionLog >= TimeSpan.FromSeconds(10))
         {
             _logger.LogWarning(
                 "SimConnect exception: {Exception} (SendID={SendID}, Index={Index})" +
@@ -2995,18 +3067,36 @@ public class SimConnectClient : IDisposable
             _lastExceptionLog = DateTime.UtcNow;
             _suppressedExceptions = 0;
         }
-        else _suppressedExceptions++;
+        else if (!(poseMapped && exceptionName == "DATA_ERROR"))
+            _suppressedExceptions++;
         if (_probeWrites.TryGetValue(data.dwSendID,
                 out var probeWhat))
         {
             _probeWrites.Remove(data.dwSendID);
-            var varName = probeWhat.Split('=')[0];
-            if (_channelRejected.Add(varName))
+            var rejectedKey = probeWhat.Title + "|" +
+                probeWhat.SimVar;
+            if (_channelRejected.Add(rejectedKey))
+            {
+                foreach (var state in _groundVehicles.Values)
+                    for (var i = 0; i < state.Channels.Length; i++)
+                        if (string.Equals(
+                                ChannelKey(state,
+                                    state.Channels[i].SimVar),
+                                rejectedKey,
+                                StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (i < state.ChannelStowed.Length)
+                                state.ChannelStowed[i] = true;
+                            if (i < state.ChannelDeployed.Length)
+                                state.ChannelDeployed[i] = true;
+                        }
                 _logger.LogWarning(
-                    "🧪 RECHAZADO canal {Var} ({Exception}): " +
-                    "{What}; no se escribe más esta sesión, " +
-                    "ese rol cae a pose/fallback",
-                    varName, exceptionName, probeWhat);
+                    "🧪 RECHAZADO canal {Var} title={Title} " +
+                    "({Exception}): {What}; solo este título/variable " +
+                    "queda en pose estática durante esta sesión",
+                    probeWhat.SimVar, probeWhat.Title,
+                    exceptionName, probeWhat.Details);
+            }
         }
         if (exceptionName.Contains("CREATE_OBJECT_FAILED"))
             AttributeCreateFailure(sender, data.dwSendID);
@@ -3598,6 +3688,8 @@ public class SimConnectClient : IDisposable
             _gvDefsRegistered = false;
             _avarDefs.Clear();
             _probeWrites.Clear(); _probeOrder.Clear();
+            _poseWrites.Clear(); _poseOrder.Clear();
+            _reportedPoseErrors.Clear();
             _channelRejected.Clear(); _channelProbed.Clear();
             _nextAVarDef = 2300;
 

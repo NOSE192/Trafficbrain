@@ -44,12 +44,13 @@ public sealed record GroundVehicleModel(
 public sealed record GroundVehicleContext(
     bool Cargo = false, double? AircraftWeightLb = null,
     double? FuelCapacityKg = null, double? ExitAltMeters = null,
-    int? Passengers = null, double? CargoAltMeters = null);
+    int? Passengers = null, double? CargoAltMeters = null,
+    double? CargoDoorWidthMeters = null, string? UldCode = null);
 
 /// <summary>
 /// Catalog of ground vehicles actually installed on Jon's machine.
-/// Scans every fsdreamteam-gsx-pro* package in Community (any GSX
-/// version, present or future: folder pattern, not a version pin),
+/// Scans every fsdreamteam-gsx* package in Community and the Addon
+/// Manager root (including world-of-jetways, not only gsx-pro),
 /// reads title/icao_airline from each SimObjects\GroundVehicles
 /// sim.cfg and classifies by role keywords. Native MSFS titles are
 /// always appended as fallback, so without GSX the same code path
@@ -172,6 +173,22 @@ public sealed class GroundVehicleCatalog
                 (role != GroundVehicleRole.Passenger ||
                     !m.Title.Contains("SEATED",
                         StringComparison.OrdinalIgnoreCase)) &&
+                (role != GroundVehicleRole.Catering ||
+                    ctx.ExitAltMeters.HasValue) &&
+                (role != GroundVehicleRole.BoardingStairs ||
+                    ctx.ExitAltMeters.HasValue) &&
+                (role != GroundVehicleRole.UldLoader ||
+                    (ctx.ExitAltMeters.HasValue &&
+                     !string.IsNullOrWhiteSpace(ctx.UldCode) &&
+                     ctx.CargoDoorWidthMeters.HasValue)) &&
+                // fuelCapacity is a tank-capacity condition, not
+                // the current fuel load or MTOW-MZFW. Unknown means
+                // do not choose a potentially wrong short/long tanker.
+                (role != GroundVehicleRole.FuelTruck ||
+                    ctx.FuelCapacityKg.HasValue ||
+                    !(m.Conditions ?? Array.Empty<string>()).Any(c =>
+                        c.Contains("fuelCapacity",
+                            StringComparison.OrdinalIgnoreCase))) &&
                 ConditionsPass(m, ctx))
                 .ToList();
         // Pin roles to their verified GSX folder when present.
@@ -197,7 +214,7 @@ public sealed class GroundVehicleCatalog
                 ? "FSDT_Baggage_Loader_Man_CARGO"
                 : "FSDT_Baggage_Loader_Man",
             [GroundVehicleRole.BaggageCart] = cargo
-                ? "FSDT_CargoWagon" : "FSDT_BaggageWagon",
+                ? "FSDT_Cargo_Wagon" : "FSDT_BaggageWagon",
             [GroundVehicleRole.FuelTruck] =
                 "FSDT_FuelTruck_Mercedes",
             [GroundVehicleRole.LavatoryTruck] =
@@ -240,6 +257,13 @@ public sealed class GroundVehicleCatalog
                 string.Equals(m.IcaoAirline, airlineIcao,
                     StringComparison.OrdinalIgnoreCase))
             .ThenByDescending(m => cargo && m.CargoOnly)
+            // Prefer a model whose own sim.cfg declares real animation
+            // segments over a generic static shell with a shorter title.
+            // This directly fixes cases such as a static GPU candidate
+            // outranking FSDT_GPU even though the latter has cfg frames.
+            .ThenByDescending(m => m.Channels.Any(c =>
+                c.Segments.Length > 0))
+            .ThenByDescending(m => m.Channels.Length > 0)
             .ThenBy(m => UnknownConditions(m, ctx))
             .ThenBy(m => (m.ModelName ?? "").Length)
             .ThenBy(m => m.Title.Length)
@@ -258,6 +282,19 @@ public sealed class GroundVehicleCatalog
         GroundVehicleContext? context = null)
     {
         var ctx = context ?? new GroundVehicleContext();
+        // Never select a GSX variant using invented door geometry.
+        // Native MSFS candidates remain available through Candidates().
+        if ((role == GroundVehicleRole.Catering ||
+             role == GroundVehicleRole.BoardingStairs) &&
+            !ctx.ExitAltMeters.HasValue)
+            return (false,
+                "altura real de puerta no disponible en AircraftProfile; nativo");
+        if (role == GroundVehicleRole.UldLoader &&
+            (!ctx.ExitAltMeters.HasValue ||
+             !ctx.CargoDoorWidthMeters.HasValue ||
+             string.IsNullOrWhiteSpace(ctx.UldCode)))
+            return (false,
+                "faltan altura/ancho/ULDCode de bodega; nativo");
         lock (_sync)
         {
             var any = _models.Any(m => m.Role == role &&
@@ -359,6 +396,22 @@ public sealed class GroundVehicleCatalog
     {
         try
         {
+            var uld = Regex.Match(condition,
+                @"(?:%\(\s*ULDCode\s*\)s|\bULDCode\b)\s*(==|!=|=)\s*['""]?([A-Za-z0-9_-]+)['""]?",
+                RegexOptions.IgnoreCase);
+            if (Regex.IsMatch(condition, @"\bULDCode\b",
+                    RegexOptions.IgnoreCase))
+            {
+                if (string.IsNullOrWhiteSpace(ctx.UldCode))
+                    return null;
+                if (!uld.Success) return true; // Couatl condition means a ULD is present.
+                var equal = string.Equals(ctx.UldCode,
+                    uld.Groups[2].Value,
+                    StringComparison.OrdinalIgnoreCase);
+                return uld.Groups[1].Value is "==" or "="
+                    ? equal : !equal;
+            }
+
             var expr = Regex.Replace(condition,
                 @"%\((\w+)\)[a-zA-Z]",
                 match =>
@@ -482,6 +535,8 @@ public sealed class GroundVehicleCatalog
                 "holdalt" => (ctx.CargoAltMeters ??
                     ctx.ExitAltMeters) is { } c
                     ? Num(Height(c)) : null,
+            "width" or "doorwidth" or "cargodoorwidth" =>
+                ctx.CargoDoorWidthMeters is { } dw ? Num(dw) : null,
             "passengers" or "numpassengers" or
                 "passengercount" or "pax" =>
                 ctx.Passengers is { } p ? Num(p) : null,
@@ -558,7 +613,7 @@ public sealed class GroundVehicleCatalog
             }
 
             var found = new List<GroundVehicleModel>();
-            // Test 167 (ChatGPT right, verified on Jon's PC):
+            // Test 167/168: full GSX package scan, including world-of-jetways:
             // high catering (CT8000/EU/01) and main stairs
             // (CDS/TLD/Aviramp) live in
             // fsdreamteam-gsx-world-of-jetways, NOT gsx-pro:
@@ -736,7 +791,7 @@ public sealed class GroundVehicleCatalog
         // wagon its synthetic channel at full luggage.
         if (folder.Equals("FSDT_BaggageWagon",
                 StringComparison.OrdinalIgnoreCase) &&
-            channels.Count == 0)
+            !channels.ContainsKey("luggage"))
             channels["luggage"] =
                 ("WAGON BACK LINK ORIENTATION", 11,
                  new List<GroundAnimSegment>());

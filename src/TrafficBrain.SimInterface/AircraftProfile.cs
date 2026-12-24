@@ -39,7 +39,15 @@ public sealed record AircraftTypeProfile(
     // Real wing area when known (FSLTL profiles will supply it);
     // 0 = estimate from span. Wing loading drives gust response,
     // so this must not cancel out the way span^2 did before.
-    double WingAreaSquareMeters = 0)
+    double WingAreaSquareMeters = 0,
+    // Ground-service selection requires actual aircraft geometry.
+    // Null means unknown: never guess a high/low door or ULD variant.
+    double? ServiceDoorSillHeightMeters = null,
+    double? CargoDoorSillHeightMeters = null,
+    double? CargoDoorWidthMeters = null,
+    string? UldCode = null,
+    // Actual usable aircraft tank capacity (not MTOW-MZFW).
+    double? MaxFuelCapacityKg = null)
 {
     /// ICAO aerodrome code letter from wingspan: A <15 m, B <24,
     /// C <36, D <52, E <65, F <80. A320 is C, A380 is F.

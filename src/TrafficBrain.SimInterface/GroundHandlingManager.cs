@@ -47,6 +47,8 @@ public sealed partial class GroundHandlingManager
         public VehiclePhase Phase = VehiclePhase.DrivingIn;
         public double Anim01;
         public bool Spawned;
+        public bool SpawnDiagnosticLogged;
+        public bool SpawnFailureLogged;
         // DriveTowards state (per target): 0/3/4 = merge
         // waypoints aligning onto the dock lane, 1 = final/
         // direct leg, 2 = reversing straight out first.
@@ -58,9 +60,9 @@ public sealed partial class GroundHandlingManager
         // Test 160: planned arrival and departure (VehicleNav.cs).
         public VehicleNav.Drive? In, Out;
         public double AgeSec;
-        // 165 lupa movement gate: seconds spent waiting for
-        // GSX channels to stow before driving (timeout is a
-        // failsafe, logged, never the normal path).
+        // 165/168 movement gate: seconds spent waiting for
+        // every accepted GSX channel/companion to stow before
+        // driving. A warning never authorizes forced movement.
         public double GateWaitSec;
         public bool GateTimeoutLogged;
     }
@@ -73,9 +75,9 @@ public sealed partial class GroundHandlingManager
         public double ElapsedSec;
         public Vehicle? Vehicle;
         public bool Jetway;
-        // Test 150 ordered sequence: a service only runs when every
-        // lower phase is Done. Same phase = parallel, as in a real
-        // turnaround (lavatory/water/unload together, etc.).
+        // Test 168 strict service sequence: a service only runs
+        // when all earlier phases and earlier same-phase stations
+        // are physically complete (or persistent equipment is ready).
         public int Phase;
         public GroundVehicleRole? Role;
         // Test 166 multi-unit (Rampflow reference, own
@@ -122,6 +124,7 @@ public sealed partial class GroundHandlingManager
         public bool Jetway;
         public bool DeicingRequired;
         public bool AcuRequired;
+        public bool AcuUnavailableLogged;
         public bool LongServices;
         public bool International;
         public double EstimatedGroundMinutes;
@@ -246,26 +249,46 @@ public sealed partial class GroundHandlingManager
     {
         var type = m.Profile.Type;
         var load = m.Profile.Load;
-        var exitAlt = Math.Clamp(
-            1.1 + type.LengthMeters * 0.058, 1.6, 5.4);
+        // Door sill geometry is aircraft-profile data, not a
+        // fuselage-length heuristic. If absent, the catalog refuses
+        // to guess a high/low GSX variant and uses native fallback.
+        var exitAlt = type.ServiceDoorSillHeightMeters;
         return new GroundVehicleContext(
             Cargo: type.Role == AircraftRole.CargoAirliner,
             AircraftWeightLb: (type.OperatingEmptyWeightKg +
                 load.PayloadKg + load.FuelKg) * 2.20462,
-            FuelCapacityKg: Math.Max(1000,
-                type.MaxTakeoffWeightKg -
-                type.MaxZeroFuelWeightKg),
+            // GSX fueler length is selected by the aircraft's actual
+            // tank capacity. MTOW-MZFW is not fuel capacity; if the
+            // profile lacks it, keep the condition unknown and let the
+            // native generic fuel truck be the deterministic fallback.
+            FuelCapacityKg: type.MaxFuelCapacityKg,
             ExitAltMeters: exitAlt,
             Passengers: load.Passengers,
-            CargoAltMeters: Math.Clamp(exitAlt - 1.1, 1.2, 4.2));
+            CargoAltMeters: type.CargoDoorSillHeightMeters,
+            CargoDoorWidthMeters: type.CargoDoorWidthMeters,
+            UldCode: type.UldCode);
     }
 
     private static string[] CandidatesFor(
         AircraftManager m, GroundVehicleRole role)
     {
-        var airline = m.Callsign.Length >= 3
-            ? m.Callsign[..3] : null;
+        // Callsign prefixes are flight numbers/operators, not a
+        // trustworthy livery ICAO. Use the actual profile field only
+        // when it is already a three-character ICAO code.
+        var airlineValue = m.Profile.Type.Airline?.Trim();
+        var airline = airlineValue is { Length: 3 } &&
+            airlineValue.All(char.IsLetterOrDigit)
+                ? airlineValue.ToUpperInvariant() : null;
         var ctx = ContextFor(m);
+        // Cargo loaders use the hold-door sill, not the passenger
+        // service-door height. Re-map only this role so GSX's
+        // exitAlt/width/ULDCode filters resolve against the cargo door.
+        if (role == GroundVehicleRole.UldLoader)
+            ctx = ctx with
+            {
+                ExitAltMeters = ctx.CargoAltMeters,
+                CargoAltMeters = ctx.CargoAltMeters
+            };
         return GroundVehicleCatalog.Shared.Candidates(role,
             airline, cargo: ctx.Cargo, context: ctx);
     }
@@ -1387,9 +1410,9 @@ public sealed partial class GroundHandlingManager
     // next phase only needs it docked/working, while its
     // checklist entry stays InProgress until departure
     // withdrawal makes it Completed.
-    // Docked AND deployed: the vehicle exists in the sim (or
-    // its titles all failed and it runs invisible), has
-    // arrived, and its ramp/boom/cable animation has run.
+    // Docked AND deployed: the root and every companion exist,
+    // the assembly has arrived, and each accepted cfg channel
+    // has reached its deployed segment.
     // Working alone was premature: the next phase (and
     // passenger access) started the frame a vehicle reached
     // its point, before chocks were placed, the GPU cable
@@ -1397,25 +1420,20 @@ public sealed partial class GroundHandlingManager
     private bool Deployed(Service s) =>
         s.Vehicle is { Phase: VehiclePhase.Working } v &&
         v.Anim01 >= 0.99 && VisualSettled(v) &&
+        _sim.GroundVehicleAssemblyReady(v.Key) &&
         _sim.GroundVehicleChannelsDeployed(v.Key) &&
         (s.Role is not (GroundVehicleRole.ChocksCones or
                 GroundVehicleRole.GroundPowerUnit) ||
-         s.ElapsedSec >= 10 || s.WorkDone) ||
-        // Test 159 failsafe: a vehicle still driving after
-        // 240 s (blocked route) must not wedge the
-        // whole turnaround forever (Jon: services never
-        // started because nothing counted as connected).
-        s.Vehicle is { AgeSec: > 240 };
+         s.ElapsedSec >= 10 || s.WorkDone);
 
-    /// The sim object exists, or creation definitively failed
-    /// and the service continues invisible. Until then the
-    /// vehicle must not drive, dock or count service time:
+    /// The root object and all declared companions exist. Until
+    /// then the vehicle must not drive, dock or count service time:
     /// creation is async and candidate retries can take
     /// seconds, during which the logical vehicle used to
     /// drive/dock/complete and then pop in at the dock.
     private bool VisualSettled(Vehicle v) =>
-        !v.Spawned || _sim.GroundVehicleReady(v.Key) ||
-        _sim.GroundVehicleFailed(v.Key);
+        !v.Spawned || (_sim.GroundVehicleReady(v.Key) &&
+            _sim.GroundVehicleAssemblyReady(v.Key));
 
     // Test 158 (17-step sequence): the next phase starts
     // when the previous WORK is done and its vehicle is on
@@ -1423,16 +1441,25 @@ public sealed partial class GroundHandlingManager
     // the service itself is only Done when the vehicle is
     // physically Gone. Persistent equipment must be docked
     // and deployed; released access (step 13) counts too.
-    private bool PhaseActive(Turnaround t, Service s) =>
-        t.Services.Where(x => x.Phase < s.Phase).All(x =>
-            x.Completed ||
-            (x.PersistentUntilDeparture &&
-             (Deployed(x) ||
-              x.Jetway && JetwayDocked(t) ||
-              t.AccessReleased && IsAccess(x))) ||
-            (x.WorkDone && x.Vehicle is
-                { Phase: VehiclePhase.Withdrawing or
-                         VehiclePhase.Gone }));
+    private bool PhaseActive(Turnaround t, Service s)
+    {
+        // Phases are authoritative; within one phase preserve the
+        // authored order too (GPU -> chocks -> access equipment).
+        // A persistent stand unit unlocks the next item only after
+        // its complete assembly is docked and deployed. A mobile
+        // service unlocks it only after physical withdrawal.
+        var current = t.Services.IndexOf(s);
+        if (current < 0) return false;
+        return t.Services.Select((service, index) =>
+                (service, index))
+            .Where(x => x.service.Phase < s.Phase ||
+                (x.service.Phase == s.Phase &&
+                 x.index < current))
+            .All(x => x.service.Completed ||
+                (x.service.PersistentUntilDeparture &&
+                 (Deployed(x.service) ||
+                  x.service.Jetway && JetwayDocked(t))));
+    }
 
     private static bool JetwayDocked(Turnaround t) =>
         t.JetwayConnected && t.JetwayToggled &&
@@ -1465,8 +1492,10 @@ public sealed partial class GroundHandlingManager
         // its own duration in seconds. Nothing is stretched
         // to a 45-minute scale; estMinutes is only reported.
         var longServices = true;
-        var uld = type.WingspanMeters >= 45 ||
-            type.Role == AircraftRole.CargoAirliner;
+        var uld = type.Role == AircraftRole.CargoAirliner &&
+            !string.IsNullOrWhiteSpace(type.UldCode) &&
+            type.CargoDoorSillHeightMeters.HasValue &&
+            type.CargoDoorWidthMeters.HasValue;
         var t = new Turnaround
         {
             Key = key, Aircraft = m, Full = full, Jetway = jetway,
@@ -1477,7 +1506,12 @@ public sealed partial class GroundHandlingManager
             UldRequired = uld,
             // 5% realistic APU-inop event: ASU truck at
             // departure instead of APU bleed.
-            ApuInop = Random.Shared.NextDouble() < 0.05
+            // Never schedule an air-start phase if neither GSX nor a
+            // documented native ASU title is installed. The APU path
+            // remains the truthful fallback; do not wedge departure.
+            ApuInop = CandidatesFor(m,
+                GroundVehicleRole.AirStartUnit).Length > 0 &&
+                Random.Shared.NextDouble() < 0.05
         };
         // Test 166 (Rampflow Team reference, authorized;
         // implementation and data are TrafficBrain's own):
@@ -1526,9 +1560,20 @@ public sealed partial class GroundHandlingManager
                 persistent: true);
             Add(0, "Cobus", "autobús pasajeros stand remoto",
                 60, GroundVehicleRole.Cobus, persistent: true);
-            Add(0, "Ambulift", "PRM, puerta trasera",
-                60, GroundVehicleRole.Ambulift,
-                persistent: true);
+            // Ambulift is optional and is absent from the inspected
+            // GSX GroundVehicles catalog and native MSFS title list.
+            // Add it only when the installed catalog actually provides
+            // a complete candidate; otherwise never block every remote
+            // stand on an object that cannot exist.
+            if (CandidatesFor(m, GroundVehicleRole.Ambulift).Length > 0)
+                Add(0, "Ambulift", "PRM, puerta trasera",
+                    60, GroundVehicleRole.Ambulift,
+                    persistent: true);
+            else
+                _logger.LogWarning(
+                    "🧰 OPTIONAL SKIP Ambulift {Callsign}: " +
+                    "no GSX/native candidate in installed catalog",
+                    m.Callsign);
             // Test 166 multi-unit by pax/size (own rule):
             // a widebody remote stand boards through two
             // doors with two buses, not one of each.
@@ -1544,36 +1589,38 @@ public sealed partial class GroundHandlingManager
                     persistent: true, unitVariant: 1);
             }
         }
-        if (acu)
+        if (acu && CandidatesFor(m,
+                GroundVehicleRole.AirConditioningUnit).Length > 0)
             Add(0, "ACU / PCA",
                 "aire acondicionado en tierra (>=28 C)", 60,
                 GroundVehicleRole.AirConditioningUnit,
                 persistent: true);
+        else if (acu)
+        {
+            t.AcuUnavailableLogged = true;
+            _logger.LogWarning(
+                "🧰 OPTIONAL SKIP ACU {Callsign}: no GSX/native " +
+                "candidate; aircraft packs remain unavailable",
+                m.Callsign);
+        }
         var loaderRole = uld
             ? GroundVehicleRole.UldLoader
             : GroundVehicleRole.BaggageLoader;
         var loaderName = uld ? "ULD" : "equipaje";
-        // Phase 1 (steps 4-5, parallel): disembark + unload.
+        // Phase 1: passengers disembark before service trucks enter.
         Add(1, "Desembarque", $"{load.Passengers} pax",
             90 + load.Passengers * 0.55);
         t.Services[^1].PeopleTarget = load.Passengers;
-        Add(1, $"Descarga {loaderName}",
+        Add(3, $"Descarga {loaderName}",
             $"{load.BaggageKg:F0} kg equipaje · " +
             $"{load.CargoKg:F0} kg carga",
             120 + load.BaggageKg / 16.0, loaderRole);
         // All services, each at its own testing duration.
         if (longServices)
         {
-            // Phase 2 (steps 6-9, needs disembark done):
-            // cleaning, catering, water/lavatory, fuel.
-            Add(2, "Lavatory", "vaciado aguas residuales", 150,
-                GroundVehicleRole.LavatoryTruck);
-            Add(2, "Agua potable", "relleno tanque agua", 120,
-                GroundVehicleRole.PotableWaterTruck);
-            Add(2, "Limpieza cabina",
-                "cleaning tras desembarque",
-                150 + load.Passengers * 0.5,
-                GroundVehicleRole.CleaningTruck);
+            // Serial service lanes: catering -> baggage -> fuel ->
+            // lavatory -> potable water -> cabin cleaning. Each phase
+            // waits for the previous vehicle to be physically gone.
             Add(2, "Catering", $"{load.CateringKg:F0} kg",
                 120 + load.CateringKg / 4.0,
                 GroundVehicleRole.Catering);
@@ -1585,28 +1632,37 @@ public sealed partial class GroundHandlingManager
                     GroundVehicleRole.Catering,
                     unitVariant: 1);
         }
-        Add(2, "Repostaje", $"{load.FuelKg:F0} kg block fuel",
+        Add(4, "Repostaje", $"{load.FuelKg:F0} kg block fuel",
             150 + load.FuelKg / 45.0,
             GroundVehicleRole.FuelTruck);
-        Add(3, $"Carga {loaderName}",
+        if (longServices)
+        {
+            Add(5, "Lavatory", "vaciado aguas residuales", 150,
+                GroundVehicleRole.LavatoryTruck);
+            Add(6, "Agua potable", "relleno tanque agua", 120,
+                GroundVehicleRole.PotableWaterTruck);
+            Add(7, "Limpieza cabina",
+                "cleaning tras desembarque",
+                150 + load.Passengers * 0.5,
+                GroundVehicleRole.CleaningTruck);
+        }
+        Add(8, $"Carga {loaderName}",
             $"{load.BaggageKg:F0} kg equipaje · " +
             $"{load.CargoKg:F0} kg carga",
             120 + load.BaggageKg / 16.0, loaderRole);
-        // Phase 3 (steps 10-11, needs cleaning+catering
-        // work done): load + boarding (+ crew van).
-        Add(3, "Embarque", $"{load.Passengers} pax",
+        // Phases 8-10: load after cleaning; then boarding and crew.
+        Add(9, "Embarque", $"{load.Passengers} pax",
             120 + load.Passengers * 0.8);
         t.Services[^1].PeopleTarget = load.Passengers;
-        Add(3, "Crew van", "cambio de tripulación", 75,
+        Add(10, "Crew van", "cambio de tripulación", 75,
             GroundVehicleRole.CrewVan);
-        // Phase 4 (steps 12-13): services withdraw (Done
-        // only when gone), access released, doors closed,
-        // walkaround. Phase 5 (step 14): deicing in stand
-        // right before the tug (15), APU (16), pushback (17).
-        Add(4, "Cierre y checks",
+        // Phase 11: walkaround/checks after access equipment is
+        // physically clear. Phase 12: deicing only when requested,
+        // immediately before departure preparation/pushback.
+        Add(11, "Cierre y checks",
             "puertas, loadsheet, walkaround", 90);
         if (deicing)
-            Add(5, "Deicing",
+            Add(12, "Deicing",
                 "fluido antihielo, holdover desde aplicación",
                 240, GroundVehicleRole.DeicingTruck);
         _logger.LogInformation(
@@ -1639,7 +1695,7 @@ public sealed partial class GroundHandlingManager
             t.DeicingRequired = true;
             t.Services.Add(new Service
             {
-                Phase = 5, Name = "Deicing",
+                Phase = 12, Name = "Deicing",
                 Detail = "fluido antihielo, holdover",
                 DurationSec = 240 * size,
                 Role = GroundVehicleRole.DeicingTruck
@@ -1655,21 +1711,32 @@ public sealed partial class GroundHandlingManager
                 s.State == GroundServiceState.Pending &&
                 s.Vehicle == null);
         if (acu && !t.Services.Any(s =>
-                s.Role ==
-                    GroundVehicleRole.AirConditioningUnit))
+                s.Role == GroundVehicleRole.AirConditioningUnit))
         {
             t.AcuRequired = true;
-            t.Services.Add(new Service
+            if (CandidatesFor(t.Aircraft,
+                    GroundVehicleRole.AirConditioningUnit).Length > 0)
             {
-                Phase = 0, Name = "ACU / PCA",
-                Detail = "aire acondicionado en tierra",
-                DurationSec = 60 * size,
-                Role = GroundVehicleRole.AirConditioningUnit,
-                PersistentUntilDeparture = true
-            });
-            _logger.LogInformation(
-                "🧰 ACU called {Callsign} ({Temp:F0} C)",
-                t.Aircraft.Callsign, outsideTempC.Value);
+                t.Services.Add(new Service
+                {
+                    Phase = 0, Name = "ACU / PCA",
+                    Detail = "aire acondicionado en tierra",
+                    DurationSec = 60 * size,
+                    Role = GroundVehicleRole.AirConditioningUnit,
+                    PersistentUntilDeparture = true
+                });
+                _logger.LogInformation(
+                    "🧰 ACU called {Callsign} ({Temp:F0} C)",
+                    t.Aircraft.Callsign, outsideTempC.Value);
+            }
+            else if (!t.AcuUnavailableLogged)
+            {
+                t.AcuUnavailableLogged = true;
+                _logger.LogWarning(
+                    "🧰 OPTIONAL SKIP ACU {Callsign}: no GSX/native " +
+                    "candidate; packs unavailable",
+                    t.Aircraft.Callsign);
+            }
         }
         if (!acu)
             t.Services.RemoveAll(s =>
@@ -1713,8 +1780,7 @@ public sealed partial class GroundHandlingManager
                         { Phase: VehiclePhase.Working } v &&
                     v.Anim01 >= 0.99 && VisualSettled(v) &&
                     s.ElapsedSec >= 8) ||
-                s.ElapsedSec >= Math.Min(12, s.DurationSec) ||
-                s.Vehicle is { AgeSec: > 240 };
+                s.ElapsedSec >= Math.Min(12, s.DurationSec);
         }
         if (!Ready(GroundVehicleRole.ChocksCones) ||
             !Ready(GroundVehicleRole.GroundPowerUnit))
@@ -1925,9 +1991,16 @@ public sealed partial class GroundHandlingManager
             gv.Phase != VehiclePhase.Gone)
             return; // Tick() withdraws it
         t.PushbackStarted = true;
-        _logger.LogInformation(
-            "🧰 FULL TURNAROUND {Callsign} complete: GPU " +
-            "clear, pushback now", m.Callsign);
+        // The uploaded snapshot has a fully implemented SimConnect
+        // tug engine (DispatchTug/ReleaseTug), but its AircraftManager
+        // coupling/movement implementation is not part of this ZIP.
+        // Do not call StartTaxiOut a pushback: it is only the taxi-out
+        // hand-off available in the supplied source set.
+        _logger.LogWarning(
+            "🧰 GPU clear {Callsign}: taxi-out handoff only; " +
+            "physical tug pushback requires AircraftManager " +
+            "coupling source not present in Test167 ZIP",
+            m.Callsign);
         m.StartTaxiOut();
     }
 
@@ -2122,18 +2195,14 @@ public sealed partial class GroundHandlingManager
         // Ordered: only the active phase gets vehicles. Later
         // phases spawn when their turn comes (SpawnVehicles is
         // called every frame while in the bubble).
-        // Test 158 (Jon): on spawn NOT everybody goes. The
-        // GPU goes first and alone; nothing else is even
-        // dispatched until it is docked and deployed (or
-        // definitively failed and runs invisible). Then the
-        // rest follow staggered, one every few seconds.
+        // Test 168: GPU goes first and alone; nothing else is
+        // dispatched until its real assembly is docked/deployed.
+        // If no candidate creates, the turnaround remains blocked
+        // with a diagnostic instead of inventing an invisible GPU.
         var gpuSvc = t.Services.FirstOrDefault(x =>
             x.Role == GroundVehicleRole.GroundPowerUnit);
         var gpuReady = gpuSvc == null || Deployed(gpuSvc) ||
-            gpuSvc.Vehicle is { Phase: VehiclePhase.Gone } ||
-            // Failsafe: GPU still en route after 240 s must not
-            // hold every other service hostage.
-            gpuSvc.Vehicle is { AgeSec: > 240 };
+            gpuSvc.Vehicle is { Phase: VehiclePhase.Gone };
         foreach (var s in t.Services)
         {
             if (!gpuReady &&
@@ -2214,17 +2283,10 @@ public sealed partial class GroundHandlingManager
         if (JetwayDocked(t)) return true;
         var stairs = t.Services.FirstOrDefault(s =>
             s.Role == GroundVehicleRole.BoardingStairs);
-        if (stairs == null ||
-            !(Deployed(stairs) ||
-              stairs.Vehicle is
-                  { Phase: VehiclePhase.Working } ||
-              stairs.Vehicle is { AgeSec: > 240 }))
-            return false;
+        if (stairs == null || !Deployed(stairs)) return false;
         var cobus = t.Services.FirstOrDefault(s =>
             s.Role == GroundVehicleRole.Cobus);
-        return cobus == null || Deployed(cobus) ||
-            cobus.Vehicle is { Phase: VehiclePhase.Working } ||
-            cobus.Vehicle is { AgeSec: > 240 };
+        return cobus == null || Deployed(cobus);
     }
 
     private void Tick(Turnaround t, double dt)
@@ -2333,9 +2395,9 @@ public sealed partial class GroundHandlingManager
     {
         if (t.AccessReleased || t.DeparturePrepStarted) return;
         var ready = t.Services
-            .Where(x => x.Phase <= 3 &&
+            .Where(x => x.Phase <= 10 &&
                 !x.PersistentUntilDeparture)
-            .All(x => x.Completed || x.WorkDone);
+            .All(x => x.Completed);
         if (!ready) return;
         t.AccessReleased = true;
         var m = t.Aircraft;
@@ -2573,16 +2635,37 @@ public sealed partial class GroundHandlingManager
         double dt, bool countElapsed = true)
     {
         v.AgeSec += dt;
+        if (v.Spawned && _sim.GroundVehicleAssemblyFailed(v.Key))
+        {
+            if (!v.SpawnFailureLogged)
+            {
+                v.SpawnFailureLogged = true;
+                _logger.LogError(
+                    "🧰 SERVICE BLOCKED {Service} role={Role}: " +
+                    "assembly create failed; candidates/title/objectId: {Diagnostic}. " +
+                    "No invisible completion or forced drive-off.",
+                    s?.Name ?? v.Role.ToString(), v.Role,
+                    _sim.GroundVehicleDiagnostic(v.Key));
+            }
+            v.SpeedMps = 0;
+            return;
+        }
         if (!VisualSettled(v))
         {
-            // Creation still in flight (async + candidate
-            // retries): hold at the staging point, count no
-            // service time, deploy nothing. The desired pose
-            // is still reported so the object lands here.
+            // Root and every companion (trailer, driver, belt-loader)
+            // must exist before the assembly may enter the stand.
             v.SpeedMps = 0;
             _sim.UpdateGroundVehicle(v.Key, v.Lat, v.Lon,
                 v.HeadingDeg, 0, 0, 0, 0, 0);
             return;
+        }
+        if (!v.SpawnDiagnosticLogged)
+        {
+            v.SpawnDiagnosticLogged = true;
+            _logger.LogInformation(
+                "🧰 SERVICE OBJECT {Service} role={Role}: {Diagnostic}",
+                s?.Name ?? v.Role.ToString(), v.Role,
+                _sim.GroundVehicleDiagnostic(v.Key));
         }
         var done = s == null || s.WorkDone;
         // Persistent stand equipment stays docked for the
@@ -2602,13 +2685,20 @@ public sealed partial class GroundHandlingManager
         {
             // Movement gate (165 lupa): deploy must be 0
             // and every GSX channel stowed before driving.
-            if ((v.Anim01 > 0.001 ||
-                    !_sim.GroundVehicleChannelsStowed(v.Key)) &&
-                v.GateWaitSec < 20)
+            if (v.Anim01 > 0.001 ||
+                !_sim.GroundVehicleChannelsStowed(v.Key))
             {
                 v.GateWaitSec += dt;
-                v.Anim01 = Math.Max(0, v.Anim01 - dt / 4);
+                v.Anim01 = 0;
                 v.SpeedMps = 0;
+                if (v.GateWaitSec >= 60 && !v.GateTimeoutLogged)
+                {
+                    v.GateTimeoutLogged = true;
+                    _logger.LogWarning(
+                        "🧰 {Role} waiting for initial/stowed pose " +
+                        "{Callsign}; held at staging, no forced movement",
+                        v.Role, t.Aircraft.Callsign);
+                }
             }
             else if (FollowDrive(v, v.In!, dt))
             {
@@ -2627,10 +2717,13 @@ public sealed partial class GroundHandlingManager
             v.Anim01 = Math.Min(1, v.Anim01 + dt /
                 (v.Role == GroundVehicleRole.BaggageLoader
                     ? 12 : 6));
-            if (s != null && countElapsed)
+            var animationDeployed = v.Anim01 >= 0.999 &&
+                _sim.GroundVehicleChannelsDeployed(v.Key);
+            if (s != null && countElapsed && animationDeployed)
                 s.ElapsedSec = Math.Min(s.DurationSec,
                     s.ElapsedSec + dt);
-            if (done && v.Anim01 >= 1 && !holdDocked)
+            done = s == null || s.WorkDone;
+            if (done && animationDeployed && !holdDocked)
             {
                 v.Phase = VehiclePhase.Withdrawing;
                 v.GateWaitSec = 0;
@@ -2642,32 +2735,25 @@ public sealed partial class GroundHandlingManager
         }
         else if (v.Phase == VehiclePhase.Withdrawing)
         {
-            v.Anim01 = Math.Max(0, v.Anim01 - dt /
-                (v.Role == GroundVehicleRole.BaggageLoader
-                    ? 12 : 4));
-            // No driving until deploy 0 AND channels stowed
-            // (belt man back out through 645), 30 s timeout
-            // failsafe so a long unload reverse cannot wedge
-            // the turnaround (165 lupa).
-            var stowed = v.Anim01 <= 0 &&
-                _sim.GroundVehicleChannelsStowed(v.Key);
-            if (!stowed && v.Anim01 <= 0)
-                v.GateWaitSec += dt;
-            if (!stowed && v.GateWaitSec >= 30 &&
-                !v.GateTimeoutLogged)
+            // Explicit withdraw mode drives every GSX channel back
+            // through its cfg stow sequence at cfg fps. Never fade a
+            // normalized scalar and never drive out on a timer.
+            v.Anim01 = 0;
+            var stowed = _sim.GroundVehicleChannelsStowed(v.Key);
+            if (!stowed)
             {
-                v.GateTimeoutLogged = true;
-                _logger.LogWarning(
-                    "🧰 {Role} stow timeout {Callsign}: " +
-                    "driving out with channels not settled",
-                    v.Role, t.Aircraft.Callsign);
-            }
-            if (v.Anim01 > 0 || (!stowed &&
-                    v.GateWaitSec < 30))
+                v.GateWaitSec += dt;
+                if (v.GateWaitSec >= 60 && !v.GateTimeoutLogged)
+                {
+                    v.GateTimeoutLogged = true;
+                    _logger.LogWarning(
+                        "🧰 {Role} still stowing {Callsign}: " +
+                        "vehicle held at stand; no forced drive-off",
+                        v.Role, t.Aircraft.Callsign);
+                }
                 v.SpeedMps = 0;
-            if (v.Anim01 <= 0 &&
-                (stowed || v.GateWaitSec >= 30) &&
-                FollowDrive(v, v.Out!, dt))
+            }
+            if (stowed && FollowDrive(v, v.Out!, dt))
             {
                 v.Phase = VehiclePhase.Gone;
                 _sim.RemoveGroundVehicle(v.Key);
@@ -2687,9 +2773,17 @@ public sealed partial class GroundHandlingManager
                     ? v.Anim01 : 0,
                 v.Role == GroundVehicleRole.FuelTruck
                     ? v.Anim01 : 0,
-                // Test 164: every role deploys (deicing,
-                // water, lavatory, pushback, cobus too).
-                deploy: v.Anim01);
+                // Test 164: every role deploys; withdrawing selects
+                // the reverse cfg segment path, not a scalar fade.
+                deploy: v.Anim01,
+                stow: v.Phase == VehiclePhase.Withdrawing,
+                // The load model exposes aggregate bag weight, not a
+                // bag manifest. Approximate the wagon's 0..11 slots
+                // at 20 kg per bag; never report more than its cfg allows.
+                luggageCount: v.Role == GroundVehicleRole.BaggageCart
+                    ? Math.Clamp((int)Math.Round(
+                        t.Aircraft.Profile.Load.BaggageKg / 20.0), 0, 11)
+                    : null);
     }
 
     /// Drive to a point with vehicle kinematics; true when
