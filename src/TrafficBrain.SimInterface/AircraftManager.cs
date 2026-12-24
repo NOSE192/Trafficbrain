@@ -1463,7 +1463,7 @@ public class AircraftManager
         }
         var stop = _marshallerStopDistanceM;
         if (_marshallerCommand == MarshallerCommand.Stop ||
-            stop <= 0.4)
+            stop <= 0.25)
         {
             _currentSpeedKts = Approach(_currentSpeedKts, 0,
                 2.0 * dt);
@@ -1486,8 +1486,10 @@ public class AircraftManager
         // Correction towards the stand axis: lateral error right
         // of axis -> turn left, and vice versa. The command
         // gates how much correction is allowed.
+        // Test 159: centre on the stand axis, not just roughly
+        // parallel to it (Jon: un poco mas centrado).
         var correction = Math.Clamp(
-            -_marshallerLateralErrorM * 2.0, -18, 18);
+            -_marshallerLateralErrorM * 2.5, -25, 25);
         var desired = _marshallerCommand switch
         {
             MarshallerCommand.TurnLeft =>

@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 158;
+    private const int TestNumber = 159;
 
     private static SimConnectClient? _simConnect;
     private static GroundHandlingManager? _groundHandling;
@@ -250,7 +250,7 @@ public partial class ProgramH4
                         AppDomain.CurrentDomain.BaseDirectory,
                         // v153: new roles (ACU/ASU/cobus/ULD/
                         // chocks) force a fresh GSX scan.
-                        "ground-vehicles-cache-v158.json")));
+                        "ground-vehicles-cache-v159.json")));
             var firstManager = new AircraftManager(
                 loggerFactory.CreateLogger<AircraftManager>(), _simConnect, _nextRequestOffset);
             _nextRequestOffset += 10;
@@ -321,7 +321,9 @@ public partial class ProgramH4
                         // Test 153 weather rules (deice/ACU).
                         _simEnvReceived
                             ? _simTemperatureC : null,
-                        _simPrecipState);
+                        _simPrecipState,
+                        // Test 159 service roads (PATH edges).
+                        _taxiNodes, _taxiEdges);
                 }
                 else
                     // Bridge mode: keep the JSON snapshot fresh while
@@ -3664,12 +3666,29 @@ public partial class ProgramH4
 
     /// Jetway stand for this aircraft: HasJetway / GATE_* type,
     /// matched by arrival ParkingId first, stand name second.
-    private static bool StandHasJetway(AircraftManager m) =>
-        _parkings?.Any(pk =>
-            (pk.HasJetway ||
-                (pk.Type?.StartsWith("GATE") ?? false)) &&
-            (pk.ParkingId == m.ArrivalParkingId ||
-                StandNameOf(pk) == m.OriginStand)) ?? false;
+    private static bool StandHasJetway(AircraftManager m)
+    {
+        if (_parkings == null) return false;
+        bool Gate(Parking pk) => pk.HasJetway ||
+            (pk.Type?.StartsWith("GATE") ?? false);
+        if (_parkings.Any(pk => Gate(pk) &&
+                (pk.ParkingId == m.ArrivalParkingId ||
+                 StandNameOf(pk) == m.OriginStand)))
+            return true;
+        // Test 159: cobus only at remote stands. If the stand
+        // id/name did not match (spawned/static aircraft), the
+        // nearest parking to the aircraft decides: a GATE_*
+        // within 70 m means jetway, never a bus at a finger.
+        var pos = m.GetPosition();
+        if (pos.Lat == 0) return false;
+        var nearest = _parkings
+            .OrderBy(pk => PreparedTaxiGraph.DistanceMeters(
+                pos.Lat, pos.Lon, pk.Latitude, pk.Longitude))
+            .FirstOrDefault();
+        return nearest != null && Gate(nearest) &&
+            PreparedTaxiGraph.DistanceMeters(pos.Lat, pos.Lon,
+                nearest.Latitude, nearest.Longitude) <= 70;
+    }
 
     private static (double X, double Y) ToWorldMeters(double lat, double lon)
     {
