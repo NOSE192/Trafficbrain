@@ -381,6 +381,7 @@ public sealed partial class GroundHandlingManager
             : Math.Clamp(simTime - _lastSimTime, 0, 0.25);
         _lastSimTime = simTime;
         TrackTraffic(fleet, user, simTime);
+        TickServiceTests(dt);
 
         var seen = new HashSet<string>();
         foreach (var m in fleet)
@@ -501,6 +502,7 @@ public sealed partial class GroundHandlingManager
 
     public void ClearAll()
     {
+        ClearServiceTests();
         foreach (var t in _active.Values)
             WithdrawAll(t, immediate: true);
         _active.Clear();
@@ -509,6 +511,117 @@ public sealed partial class GroundHandlingManager
             RemoveGuidance(g);
         _guidance.Clear();
     }
+
+
+    // ================= Test 162 service buttons =================
+    // One button per GSX/native service at the bottom of the
+    // test panel: spawn it alone beside the selected aircraft,
+    // drive a slow circle (wheel spin + steering visible) and
+    // cycle its deployment animation 0->1->0, logging title /
+    // object / LVars / wheel speed every 2 s. Baggage carts
+    // come as a 3-cart train and the ULD/cargo loader with a
+    // second unit, like GSX, not a lone empty cart.
+    private sealed class ServiceTest
+    {
+        public required string Key;
+        public required GroundVehicleRole Role;
+        public double Lat, Lon, HeadingDeg, AgeSec, LogSec;
+        public int Index;
+    }
+    private readonly List<ServiceTest> _serviceTests = new();
+
+    public bool ToggleServiceTest(GroundVehicleRole role,
+        double lat, double lon, double headingDeg, double altFt)
+    {
+        if (_serviceTests.Any(t => t.Role == role))
+        {
+            foreach (var t in _serviceTests
+                         .Where(t => t.Role == role).ToList())
+            {
+                _sim.RemoveGroundVehicle(t.Key);
+                _serviceTests.Remove(t);
+            }
+            _logger.LogInformation(
+                "🧪 SERVICIO {Role}: retirado (toggle)", role);
+            return false;
+        }
+        var units = role == GroundVehicleRole.BaggageCart ? 3
+            : role == GroundVehicleRole.UldLoader ? 2 : 1;
+        var slot = _serviceTests.Select(t => t.Role)
+            .Distinct().Count();
+        var candidates =
+            GroundVehicleCatalog.Shared.Candidates(role);
+        _logger.LogInformation(
+            "🧪 SERVICIO {Role}: spawn x{Units} junto al avión, " +
+            "candidatos GSX/nativos [{Candidates}]",
+            role, units, string.Join(" | ", candidates));
+        for (var i = 0; i < units; i++)
+        {
+            // Grid right of the aircraft, 20 m apart; train
+            // units trail behind the first.
+            var (vLat, vLon) = Offset(lat, lon, headingDeg,
+                30 - i * 9, 45 + slot * 20);
+            var key = $"svc-test-{role}-{i}";
+            _sim.SpawnGroundVehicle(key, candidates,
+                vLat, vLon, altFt, headingDeg);
+            _sim.SetGroundVehicleLights(key, true);
+            _serviceTests.Add(new ServiceTest
+            {
+                Key = key, Role = role, Lat = vLat, Lon = vLon,
+                HeadingDeg = headingDeg, Index = i
+            });
+        }
+        return true;
+    }
+
+    public void ClearServiceTests()
+    {
+        foreach (var t in _serviceTests)
+            _sim.RemoveGroundVehicle(t.Key);
+        if (_serviceTests.Count > 0)
+            _logger.LogInformation(
+                "🧪 SERVICIOS: despawneados {Count} vehículos " +
+                "de prueba", _serviceTests.Count);
+        _serviceTests.Clear();
+    }
+
+    private void TickServiceTests(double dt)
+    {
+        foreach (var t in _serviceTests)
+        {
+            t.AgeSec += dt;
+            // Slow circle: heading turns 12 deg/s at 2 m/s, so
+            // wheel spin and steering are both visible; people
+            // walk the same circle.
+            t.HeadingDeg = (t.HeadingDeg + 12 * dt) % 360;
+            var speed = 2.0;
+            (t.Lat, t.Lon) = Offset(t.Lat, t.Lon,
+                t.HeadingDeg, speed * dt, 0);
+            // Deployment animation cycles 0->1 (6 s), hold,
+            // 1->0: catering box, belt, stairs, hose, LVars.
+            var cyc = t.AgeSec % 16;
+            var anim = cyc < 6 ? cyc / 6
+                : cyc < 10 ? 1 : 1 - (cyc - 10) / 6;
+            _sim.UpdateGroundVehicle(t.Key, t.Lat, t.Lon,
+                t.HeadingDeg, speed, anim, anim, anim, anim,
+                marshallerDistanceM:
+                    t.Role == GroundVehicleRole.Marshaller
+                        ? 20 : null,
+                marshallerHeadingErrorDeg:
+                    t.Role == GroundVehicleRole.Marshaller
+                        ? 0 : null);
+            t.LogSec += dt;
+            if (t.LogSec >= 2)
+            {
+                t.LogSec = 0;
+                _logger.LogInformation(
+                    "🧪 SERVICIO {Role} #{Index} anim={Anim:F2}: " +
+                    "{Diag}", t.Role, t.Index, anim,
+                    _sim.GroundVehicleDiagnostic(t.Key));
+            }
+        }
+    }
+
 
     // ================= Test 152 guidance =================
     // Marshaller: visual from 80 m, exclusive command from

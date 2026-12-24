@@ -687,6 +687,26 @@ public class SimConnectClient : IDisposable
         _groundVehicles.TryGetValue(key, out var v) &&
         v.ObjectId != 0;
 
+    // Test 162 service-test diagnostics: exact title created,
+    // object id, animation LVars and wheel-speed write, so
+    // Jon's log shows what actually appeared (or failed).
+    public string GroundVehicleDiagnostic(string key)
+    {
+        if (!_groundVehicles.TryGetValue(key, out var v))
+            return "sin estado (no pedido o retirado)";
+        var title = v.Titles.Length == 0 ? "(sin candidatos)"
+            : v.Titles[Math.Min(v.TitleIndex,
+                v.Titles.Length - 1)];
+        return $"titulo='{title}' candidato " +
+            $"{Math.Min(v.TitleIndex + 1, v.Titles.Length)}/" +
+            $"{v.Titles.Length} objectId={v.ObjectId} " +
+            $"ready={v.ObjectId != 0} failed={v.Failed} " +
+            $"velocidad={v.SpeedMps:F1} m/s " +
+            $"(VELOCITY BODY Z={v.SpeedMps * 3.28084:F1} ft/s) " +
+            $"hdg={v.HeadingDeg:F0} animLVars=[" +
+            string.Join(",", v.AnimVars) + "]";
+    }
+
     public void SpawnGroundVehicle(string key, string[] titles,
         double lat, double lon, double altFt, double heading)
     {

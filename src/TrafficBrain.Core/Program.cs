@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 161;
+    private const int TestNumber = 162;
 
     private static SimConnectClient? _simConnect;
     private static GroundHandlingManager? _groundHandling;
@@ -255,7 +255,7 @@ public partial class ProgramH4
                         AppDomain.CurrentDomain.BaseDirectory,
                         // v153: new roles (ACU/ASU/cobus/ULD/
                         // chocks) force a fresh GSX scan.
-                        "ground-vehicles-cache-v161.json")));
+                        "ground-vehicles-cache-v162.json")));
             var firstManager = new AircraftManager(
                 loggerFactory.CreateLogger<AircraftManager>(), _simConnect, _nextRequestOffset);
             _nextRequestOffset += 10;
@@ -1044,6 +1044,103 @@ public partial class ProgramH4
             systemsPanel.Children.Add(reverseButton);
 
             leftPanel.Children.Add(systemsPanel);
+
+            // Test 162 (Jon): one button per GSX/native service,
+            // apart at the very bottom of the test panel, to
+            // check each vehicle appears complete, wheels turn
+            // and its animation deploys. Click again = remove
+            // that service; the red button despawns them all.
+            var servicesTitle = new TextBlock
+            {
+                Text = "SERVICIOS GSX (uno a uno)",
+                FontSize = 12, FontWeight = FontWeights.Bold,
+                Foreground = UiAccent,
+                Margin = new Thickness(0, 14, 0, 6)
+            };
+            leftPanel.Children.Add(servicesTitle);
+            var servicesPanel = new WrapPanel();
+            foreach (var (label, role) in new
+                (string, GroundVehicleRole)[]
+            {
+                ("GPU", GroundVehicleRole.GroundPowerUnit),
+                ("Chocks/conos", GroundVehicleRole.ChocksCones),
+                ("Escaleras", GroundVehicleRole.BoardingStairs),
+                ("Cobus", GroundVehicleRole.Cobus),
+                ("Ambulift", GroundVehicleRole.Ambulift),
+                ("Catering", GroundVehicleRole.Catering),
+                ("Belt loader", GroundVehicleRole.BaggageLoader),
+                ("Carros equipaje x3",
+                    GroundVehicleRole.BaggageCart),
+                ("ULD/carga x2", GroundVehicleRole.UldLoader),
+                ("Fuel", GroundVehicleRole.FuelTruck),
+                ("Lavatory", GroundVehicleRole.LavatoryTruck),
+                ("Agua potable",
+                    GroundVehicleRole.PotableWaterTruck),
+                ("Limpieza", GroundVehicleRole.CleaningTruck),
+                ("Deicing", GroundVehicleRole.DeicingTruck),
+                ("ACU/PCA", GroundVehicleRole.AirConditioningUnit),
+                ("ASU", GroundVehicleRole.AirStartUnit),
+                ("Pushback", GroundVehicleRole.PushbackTug),
+                ("Follow-me", GroundVehicleRole.FollowMe),
+                ("Marshaller", GroundVehicleRole.Marshaller),
+                ("Wingwalker", GroundVehicleRole.Wingwalker),
+                ("Pasajero", GroundVehicleRole.Passenger),
+                ("Agente rampa", GroundVehicleRole.RampAgent),
+                ("Crew van", GroundVehicleRole.CrewVan),
+            })
+            {
+                var b = new Button
+                {
+                    Content = label, Width = 118, Height = 32,
+                    Margin = new Thickness(0, 0, 6, 6)
+                };
+                var capturedRole = role;
+                var capturedLabel = label;
+                b.Click += (s2, e2) =>
+                {
+                    if (_groundHandling == null) return;
+                    var m = _aircraftManager;
+                    var pos = m?.GetCurrentPosition()
+                        ?? _userPosition;
+                    if (pos == null)
+                    {
+                        statusText.Text +=
+                            "\n\n🧪 Sin avión ni posición: " +
+                            "spawnea un avión o entra en el sim.";
+                        return;
+                    }
+                    var on = _groundHandling.ToggleServiceTest(
+                        capturedRole, pos.Value.Lat,
+                        pos.Value.Lon, m?.GetHeading() ?? 0,
+                        _groundAltitudeFt);
+                    b.Content = on
+                        ? capturedLabel + " ✓" : capturedLabel;
+                    statusText.Text += on
+                        ? $"\n\n🧪 {capturedLabel}: spawneado a " +
+                          "la derecha del avión, círculo lento " +
+                          "+ animación; mira el log 🧪."
+                        : $"\n\n🧪 {capturedLabel}: retirado.";
+                };
+                servicesPanel.Children.Add(b);
+            }
+            var despawnServicesButton = new Button
+            {
+                Content = "🗑 DESPAWNEAR SERVICIOS",
+                Width = 242, Height = 34,
+                Margin = new Thickness(0, 0, 6, 6)
+            };
+            despawnServicesButton.Click += (s2, e2) =>
+            {
+                _groundHandling?.ClearServiceTests();
+                foreach (var child in servicesPanel.Children)
+                    if (child is Button bb &&
+                        bb.Content is string txt)
+                        bb.Content = txt.Replace(" ✓", "");
+                statusText.Text +=
+                    "\n\n🧪 Servicios de prueba despawneados.";
+            };
+            servicesPanel.Children.Add(despawnServicesButton);
+            leftPanel.Children.Add(servicesPanel);
 
             var leftScroll = new ScrollViewer
             {
