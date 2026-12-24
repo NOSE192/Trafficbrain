@@ -2494,7 +2494,10 @@ public sealed partial class GroundHandlingManager
                 v.Role == GroundVehicleRole.BoardingStairs
                     ? v.Anim01 : 0,
                 v.Role == GroundVehicleRole.FuelTruck
-                    ? v.Anim01 : 0);
+                    ? v.Anim01 : 0,
+                // Test 164: every role deploys (deicing,
+                // water, lavatory, pushback, cobus too).
+                deploy: v.Anim01);
     }
 
     /// Drive to a point with vehicle kinematics; true when

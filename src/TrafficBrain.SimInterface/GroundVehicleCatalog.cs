@@ -148,8 +148,38 @@ public sealed class GroundVehicleCatalog
     {
         List<GroundVehicleModel> gsx;
         lock (_sync)
+            // Test 164: RoleFor already classified by folder/
+            // Couatl type; IsExcludedTitle here re-discarded
+            // _man/woman/crew titles (belt loader, stairs,
+            // cleaning crew). Only editor objects stay out.
             gsx = _models.Where(m => m.Role == role &&
-                !IsExcludedTitle(m.Title)).ToList();
+                !IsEditorObject(m.Title)).ToList();
+        // Test 164: shortest-title ordering picked loose
+        // pieces (cargo dolly as baggage cart). Pin roles to
+        // their verified GSX folder when present.
+        var folders = new Dictionary<GroundVehicleRole, string>
+        {
+            [GroundVehicleRole.Catering] = "FSDT_Van_Catering",
+            [GroundVehicleRole.BaggageLoader] =
+                "FSDT_Baggage_Loader_Man",
+            [GroundVehicleRole.BaggageCart] = "FSDT_BaggageWagon",
+            [GroundVehicleRole.FuelTruck] =
+                "FSDT_FuelTruck_Mercedes",
+            [GroundVehicleRole.LavatoryTruck] =
+                "FSDT_Lavatory_Truck",
+            [GroundVehicleRole.PotableWaterTruck] =
+                "FSDT_Water_Truck",
+            [GroundVehicleRole.UldLoader] = "FSDT_Cargo_Loader",
+            [GroundVehicleRole.CrewVan] = "FSDT_Van_Passengers",
+            [GroundVehicleRole.Cobus] = "FSDT_Cobus",
+        };
+        if (folders.TryGetValue(role, out var dir))
+        {
+            var ok = gsx.Where(m => m.Folder != null &&
+                m.Folder.StartsWith(dir,
+                    StringComparison.OrdinalIgnoreCase)).ToList();
+            if (ok.Count > 0) gsx = ok;
+        }
         var ordered = gsx
             .OrderByDescending(m => airlineIcao != null &&
                 string.Equals(m.IcaoAirline, airlineIcao,
@@ -220,7 +250,7 @@ public sealed class GroundVehicleCatalog
                         // titles misclassified via their folder;
                         // never resurrect them from cache either.
                         _models.AddRange(cached.Where(m =>
-                            !IsExcludedTitle(m.Title)));
+                            !IsEditorObject(m.Title)));
                         GsxFound = true;
                     }
                     _logger.LogInformation(
@@ -449,7 +479,12 @@ public sealed class GroundVehicleCatalog
             f.Contains("barrier") || f.Contains("seats") ||
             f.Contains("corridor") || f.Contains("trolley") ||
             f.Contains("bypasspin") ||
-            f.Contains("truck_mercedes"))
+            f.Contains("seated") ||
+            // Test 164: Contains also matched
+            // fsdt_fueltruck_mercedes, killing every GSX
+            // fuel truck (log: 0 candidates). Only the bare
+            // Mercedes chassis component is excluded.
+            f.StartsWith("fsdt_truck_mercedes"))
             return null;
         if (f.Contains("van_catering"))
             return GroundVehicleRole.Catering;
