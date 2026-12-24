@@ -26,6 +26,9 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="assets\airline-logos\logos.b64.txt">
+      <LogicalName>AirlineLogos.b64.txt</LogicalName>
+    </EmbeddedResource>
     <None Update="appsettings.json">
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
     </None>

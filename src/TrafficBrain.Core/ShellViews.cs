@@ -8,6 +8,7 @@ using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Windows.Media.Imaging;
 using Serilog;
 
 namespace TrafficBrain.Core;
@@ -730,10 +731,16 @@ internal sealed record ShellBoardRow(
 internal sealed record ShellStandRow(
     string Stand, IReadOnlyList<string> Chips);
 
-// Airline brand tiles (Test 144): generated locally from the
-// callsign prefix — brand colour + code/name, no downloaded or
-// copied logos and no external dependency. Unknown prefixes get
-// a deterministic colour from their letters.
+// Airline tiles (Tests 144+170): real airline name logos bundled
+// as base64 text in assets/airline-logos/logos.b64.txt, embedded
+// as a resource and decoded to a local cache on first use
+// (113 of the 114
+// operators in airlinetypes.json; ACR has no verifiable logo and
+// keeps the generated tile). Logos are trademarks of their
+// owners, used only to identify the operator in the timetable;
+// see assets/airline-logos/README.md. Unknown prefixes and any
+// missing/corrupt file fall back to the Test 144 generated tile:
+// brand colour + code/name, deterministic colour from letters.
 internal static class ShellAirlineTiles
 {
     private sealed record Brand(string Name, string Bg, string Fg,
@@ -797,6 +804,203 @@ internal static class ShellAirlineTiles
         ["TBR"] = new("TRAFFICBRAIN", "#FFC72C", "#1C1704", "#1A1F28"),
     };
 
+    // Display names for the 114 operators (tooltip).
+    private static readonly Dictionary<string, string> Names = new()
+    {
+        ["AAL"] = "American Airlines",
+        ["ACA"] = "Air Canada",
+        ["ACR"] = "Aerocenter",
+        ["AEA"] = "Air Europa",
+        ["AEE"] = "Aegean Airlines",
+        ["AFR"] = "Air France",
+        ["AME"] = "Ejército del Aire y del Espacio",
+        ["AMX"] = "Aeromexico",
+        ["ANE"] = "Air Nostrum",
+        ["AOM"] = "AOM",
+        ["ARG"] = "Aerolineas Argentinas",
+        ["AVA"] = "Avianca",
+        ["AZG"] = "Silk Way West Airlines",
+        ["AZU"] = "Azul Linhas Aereas",
+        ["BAW"] = "British Airways",
+        ["BCS"] = "DHL Air",
+        ["BEL"] = "Brussels Airlines",
+        ["BVR"] = "ACM Air Charter",
+        ["CCA"] = "Air China",
+        ["CFG"] = "Condor",
+        ["CSN"] = "China Southern Airlines",
+        ["CTN"] = "Croatia Airlines",
+        ["CXI"] = "Corendon Airlines",
+        ["DAH"] = "Air Algerie",
+        ["DLH"] = "Lufthansa",
+        ["EAX"] = "EAS Barcelona",
+        ["EDW"] = "Edelweiss Air",
+        ["EFW"] = "BA Euroflyer",
+        ["EIN"] = "Aer Lingus",
+        ["EJU"] = "easyJet Europe",
+        ["ELI"] = "Elio Jet",
+        ["ELY"] = "El Al",
+        ["ENT"] = "Enter Air",
+        ["ETR"] = "Aerolíneas Estelar",
+        ["EVE"] = "Iberojet",
+        ["EWG"] = "Eurowings",
+        ["EXS"] = "Jet2",
+        ["EZS"] = "easyJet Switzerland",
+        ["EZY"] = "easyJet",
+        ["FFN"] = "Fly & Fun",
+        ["FIN"] = "Finnair",
+        ["FJO"] = "Flexjet",
+        ["FPO"] = "ASL Airlines France",
+        ["FYS"] = "European Flyers",
+        ["GTI"] = "Atlas Air",
+        ["HOP"] = "Air France Hop",
+        ["IBB"] = "Binter Canarias",
+        ["IBE"] = "Iberia",
+        ["IBS"] = "Iberia Express",
+        ["INI"] = "Initium Aviation",
+        ["ITY"] = "ITA Airways",
+        ["JAF"] = "TUI Airlines Belgium",
+        ["JDI"] = "Jet Story",
+        ["KAC"] = "Kuwait Airways",
+        ["KAL"] = "Korean Air",
+        ["KLM"] = "KLM",
+        ["LAN"] = "LATAM Airlines",
+        ["LGL"] = "Luxair",
+        ["LHX"] = "Lufthansa City Airlines",
+        ["LOT"] = "LOT",
+        ["LPE"] = "LATAM Perú",
+        ["LUC"] = "Albinati Aeronautics",
+        ["LVL"] = "LEVEL",
+        ["MAC"] = "Air Arabia Maroc",
+        ["MAF"] = "Mister Air",
+        ["MBU"] = "Marabu",
+        ["MSC"] = "Air Cairo",
+        ["MSR"] = "EgyptAir",
+        ["NIA"] = "Nile Air",
+        ["NJE"] = "NetJets Europe",
+        ["NMA"] = "Nesma Airlines",
+        ["NOS"] = "Neos",
+        ["NOZ"] = "Norwegian",
+        ["NSZ"] = "Norwegian Air Sweden",
+        ["OCN"] = "Discover Airlines",
+        ["PAV"] = "Proair Aviation",
+        ["PGT"] = "Pegasus Airlines",
+        ["QFY"] = "Quality Fly",
+        ["QTR"] = "Qatar Airways",
+        ["RAM"] = "Royal Air Maroc",
+        ["RIS"] = "Aeris",
+        ["RJA"] = "Royal Jordanian",
+        ["ROG"] = "CESDA",
+        ["ROT"] = "Tarom",
+        ["RYR"] = "Ryanair",
+        ["SAS"] = "SAS",
+        ["SAZ"] = "Rega",
+        ["SIA"] = "Singapore Airlines",
+        ["SVA"] = "Saudia",
+        ["SVW"] = "Global Jet Luxembourg",
+        ["SWR"] = "Swiss",
+        ["SWT"] = "Swiftair",
+        ["TAM"] = "LATAM Brasil",
+        ["TAP"] = "TAP Air Portugal",
+        ["TDR"] = "Trade Air",
+        ["THY"] = "Turkish Airlines",
+        ["TRA"] = "Transavia",
+        ["TSC"] = "Air Transat",
+        ["TUI"] = "TUI fly",
+        ["TVF"] = "Transavia France",
+        ["UAE"] = "Emirates",
+        ["ULC"] = "Albinati Aviation",
+        ["UNI"] = "Unicair",
+        ["VIR"] = "Virgin Atlantic",
+        ["VJH"] = "Air Hamburg",
+        ["VJT"] = "VistaJet",
+        ["VLG"] = "Vueling",
+        ["VOE"] = "Volotea",
+        ["VOR"] = "Flight Calibration Services",
+        ["WFA"] = "World Aviation Flight Academy",
+        ["WFL"] = "World2Fly",
+        ["WMT"] = "Wizz Air Malta",
+        ["WUK"] = "Wizz Air UK",
+        ["WZZ"] = "Wizz Air",
+    };
+
+    // Sister/parent brands sharing one logo file.
+    private static readonly Dictionary<string, string> LogoAlias = new()
+    {
+        ["EJU"] = "EZY", ["EZS"] = "EZY",
+        ["WMT"] = "WZZ", ["WUK"] = "WZZ",
+        ["TVF"] = "TRA", ["NSZ"] = "NOZ",
+        ["LPE"] = "LAN", ["TAM"] = "LAN",
+    };
+
+    private static readonly Dictionary<string, BitmapImage?> LogoCache =
+        new();
+
+    private static Dictionary<string, string>? _logoData;
+
+    private static Dictionary<string, string> LogoData()
+    {
+        if (_logoData != null) return _logoData;
+        var data = new Dictionary<string, string>();
+        try
+        {
+            using var stream = typeof(ShellAirlineTiles).Assembly
+                .GetManifestResourceStream("AirlineLogos.b64.txt");
+            if (stream != null)
+            {
+                using var reader = new System.IO.StreamReader(stream);
+                string? line;
+                while ((line = reader.ReadLine()) != null)
+                {
+                    var split = line.IndexOf(' ');
+                    if (split > 0)
+                        data[line[..split]] = line[(split + 1)..];
+                }
+            }
+        }
+        catch { /* no embedded logos: generated tiles */ }
+        _logoData = data;
+        return data;
+    }
+
+    private static BitmapImage? LogoFor(string prefix)
+    {
+        if (LogoCache.TryGetValue(prefix, out var cached))
+            return cached;
+        BitmapImage? image = null;
+        try
+        {
+            var data = LogoData();
+            var key = data.ContainsKey(prefix) ? prefix
+                : LogoAlias.TryGetValue(prefix, out var alias)
+                    && data.ContainsKey(alias) ? alias : null;
+            if (key != null)
+            {
+                var bytes = Convert.FromBase64String(data[key]);
+                var dir = System.IO.Path.Combine(
+                    Environment.GetFolderPath(
+                        Environment.SpecialFolder.LocalApplicationData),
+                    "TrafficBrain", "airline-logos");
+                System.IO.Directory.CreateDirectory(dir);
+                var path = System.IO.Path.Combine(dir, key + ".png");
+                if (!System.IO.File.Exists(path)
+                    || new System.IO.FileInfo(path).Length != bytes.Length)
+                    System.IO.File.WriteAllBytes(path, bytes);
+                image = new BitmapImage();
+                image.BeginInit();
+                image.CacheOption = BitmapCacheOption.OnLoad;
+                image.UriSource = new Uri(path);
+                image.EndInit();
+                image.Freeze();
+            }
+        }
+        catch
+        {
+            image = null; // corrupt data: generated tile instead
+        }
+        LogoCache[prefix] = image;
+        return image;
+    }
+
     private static readonly string[] FallbackBg =
         { "#33526B", "#5B3A6E", "#2E6E5E", "#7A4A21",
           "#6E2E3A", "#3A5E8C", "#546E2E", "#704214" };
@@ -820,6 +1024,25 @@ internal static class ShellAirlineTiles
     public static Border Tile(string callsign)
     {
         var prefix = PrefixOf(callsign);
+        var logo = LogoFor(prefix);
+        if (logo != null)
+        {
+            return new Border
+            {
+                Width = 58, Height = 58,
+                Background = Brush("#FFFFFF"),
+                CornerRadius = new CornerRadius(4),
+                ClipToBounds = true,
+                ToolTip = Names.TryGetValue(prefix, out var fullName)
+                    ? fullName : prefix,
+                Child = new Image
+                {
+                    Source = logo,
+                    Stretch = Stretch.Uniform,
+                    SnapsToDevicePixels = true
+                }
+            };
+        }
         var brand = Known.TryGetValue(prefix, out var known)
             ? known
             : new Brand(prefix,
