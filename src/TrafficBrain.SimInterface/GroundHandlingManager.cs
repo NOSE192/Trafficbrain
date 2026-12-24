@@ -545,7 +545,10 @@ public sealed partial class GroundHandlingManager
                 "🧪 SERVICIO {Role}: retirado (toggle)", role);
             return false;
         }
-        var units = role == GroundVehicleRole.BaggageCart ? 3
+        // Test 163: cleaning is a crew of people in GSX,
+        // carts a train of 3, ULD loader + cargo unit.
+        var units = role is GroundVehicleRole.BaggageCart or
+                GroundVehicleRole.CleaningTruck ? 3
             : role == GroundVehicleRole.UldLoader ? 2 : 1;
         var slot = _serviceTests.Select(t => t.Role)
             .Distinct().Count();

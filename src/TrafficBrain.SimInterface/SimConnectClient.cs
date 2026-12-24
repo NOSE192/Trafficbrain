@@ -608,6 +608,16 @@ public class SimConnectClient : IDisposable
         // actually created (from its model.xml).
         public string[] AnimVars = Array.Empty<string>();
         public double[] LastLVar = Array.Empty<double>();
+        // Test 163: GSX frame channels + companions
+        // (fuel trailer, attach_object driver).
+        public GroundAnimChannel[] Channels =
+            Array.Empty<GroundAnimChannel>();
+        public double[] LastFrame = Array.Empty<double>();
+        public List<(string Key, bool Trailer,
+            double[]? Xyz, double Lat, double Lon,
+            double Heading)> Companions = new();
+        public double PrevHeading = -999;
+        public DateTime PrevHeadingUtc;
         public DateTime LastAnimUtc = DateTime.MinValue;
     }
     private readonly ConcurrentDictionary<string, GroundVehicleState>
@@ -703,8 +713,9 @@ public class SimConnectClient : IDisposable
             $"ready={v.ObjectId != 0} failed={v.Failed} " +
             $"velocidad={v.SpeedMps:F1} m/s " +
             $"(VELOCITY BODY Z={v.SpeedMps * 3.28084:F1} ft/s) " +
-            $"hdg={v.HeadingDeg:F0} animLVars=[" +
-            string.Join(",", v.AnimVars) + "]";
+            $"hdg={v.HeadingDeg:F0} canales=[" +
+            string.Join(",", v.Channels.Select(c =>
+                c.Name + ":" + c.SimVar)) + "]";
     }
 
     public void SpawnGroundVehicle(string key, string[] titles,
@@ -794,6 +805,19 @@ public class SimConnectClient : IDisposable
             SimConnect.SIMCONNECT_UNUSED);
         sc.RegisterDataDefineStruct<MarshallerData>(
             (DataDefinition)2191);
+        // Test 163 wheel steering: ASOBO_Wheel_Turn reads
+        // rudder/steer; isolated so a refusal loses only
+        // steering, never the vehicle frame.
+        foreach (var (id, name, unit) in new[]
+            { (2210, "RUDDER POSITION", "position"),
+              (2211, "GEAR CENTER STEER ANGLE", "percent") })
+        {
+            sc.AddToDataDefinition((DataDefinition)id, name,
+                unit, SIMCONNECT_DATATYPE.FLOAT64, 0.0f,
+                SimConnect.SIMCONNECT_UNUSED);
+            sc.RegisterDataDefineStruct<GroundAnimData>(
+                (DataDefinition)id);
+        }
         sc.MapClientEventToSimEvent(GvEvent.BeaconOn,
             "BEACON_LIGHTS_ON");
         sc.MapClientEventToSimEvent(GvEvent.BeaconOff,
@@ -912,6 +936,57 @@ public class SimConnectClient : IDisposable
         }
     }
 
+    private static double Cycle(GroundAnimSegment seg,
+        double nowSec)
+    {
+        var span = seg.To - seg.From;
+        if (Math.Abs(span) < 0.01 || seg.Fps <= 0)
+            return seg.From;
+        var t = nowSec * seg.Fps % Math.Abs(span);
+        return seg.From + Math.Sign(span) * t;
+    }
+
+    private static GroundAnimSegment? PickSegment(
+        GroundAnimChannel ch, double speedMps)
+    {
+        string[] deploy = { "lift", "extend", "up", "open",
+            "openclose", "raiselower", "close", "closearms",
+            "unload", "load", "right", "adjust", "towbarclose" };
+        foreach (var n in deploy)
+        {
+            var seg = ch.Segments.FirstOrDefault(x =>
+                x.Name == n && !x.Loop);
+            if (seg != null) return seg;
+        }
+        if (speedMps > 0.1)
+        {
+            var walk = ch.Segments.FirstOrDefault(x =>
+                x.Loop && (x.Name.Contains("walk") ||
+                    x.Name == "drive" || x.Name == "ahead"));
+            if (walk != null) return walk;
+        }
+        return ch.Segments.FirstOrDefault(x => !x.Loop)
+            ?? ch.Segments.FirstOrDefault();
+    }
+
+    private static (double Lat, double Lon) OffsetM(
+        double lat, double lon, double headingDeg,
+        double fwdM, double rightM)
+    {
+        var h = headingDeg * Math.PI / 180;
+        var north = fwdM * Math.Cos(h) - rightM * Math.Sin(h);
+        var east = fwdM * Math.Sin(h) + rightM * Math.Cos(h);
+        return (lat + north / 111320.0,
+            lon + east / (111320.0 *
+                Math.Cos(lat * Math.PI / 180)));
+    }
+
+    private static double DistM(double la1, double lo1,
+        double la2, double lo2) => Math.Sqrt(
+        Math.Pow((la2 - la1) * 111320, 2) +
+        Math.Pow((lo2 - lo1) * 111320 *
+            Math.Cos(la1 * Math.PI / 180), 2));
+
     /// Per-frame write from the pump thread (VisualFrame).
     public void UpdateGroundVehicle(string key, double lat,
         double lon, double heading, double speedMps,
@@ -974,37 +1049,120 @@ public class SimConnectClient : IDisposable
                     SIMCONNECT_DATA_SET_FLAG.DEFAULT,
                     new GroundAnimData { Value = anim[i] });
             }
-        // Test 161: same deployment value to the model's
-        // own FSDT/GSX LVars (percent, or 0/1 for bool-like
-        // names), isolated definitions, 4 Hz on change.
+        // Test 163: GSX frame channels. Couatl writes the
+        // frame number into a reused A-var per object;
+        // deploy01 interpolates initial->deploy segment,
+        // loop segments (idle/walk/drive) cycle with time,
+        // people walk only while moving, marshaller frames
+        // follow distance/heading error.
         var deploy01 = Math.Max(Math.Max(cateringOpen01,
             baggageRamp01),
             Math.Max(boardingRamp01, fuelHose01));
-        if (v.AnimVars.Length > 0 &&
-            (DateTime.UtcNow - v.LastAnimUtc)
-                .TotalMilliseconds >= 0)
-            for (var i = 0; i < v.AnimVars.Length; i++)
+        var nowSec = DateTime.UtcNow.TimeOfDay.TotalSeconds;
+        for (var i = 0; i < v.Channels.Length; i++)
+        {
+            var ch = v.Channels[i];
+            double frame;
+            if (marshallerDistanceM.HasValue &&
+                ch.Segments.Any(x => x.Name == "stop"))
             {
-                var name = v.AnimVars[i];
-                var value = name.Contains("deployed",
-                        StringComparison.OrdinalIgnoreCase) ||
-                    name.Contains("_on",
-                        StringComparison.OrdinalIgnoreCase) ||
-                    name.Contains("active",
-                        StringComparison.OrdinalIgnoreCase)
-                    ? (deploy01 > 0.5 ? 1 : 0)
-                    : Math.Round(deploy01 * 50) * 2;
-                if (i < v.LastLVar.Length &&
-                    Math.Abs(value - v.LastLVar[i]) < 0.01)
-                    continue;
-                if (i < v.LastLVar.Length)
-                    v.LastLVar[i] = value;
-                _simConnect.SetDataOnSimObject(
-                    (DataDefinition)LVarDef(_simConnect, name),
-                    v.ObjectId,
-                    SIMCONNECT_DATA_SET_FLAG.DEFAULT,
-                    new GroundAnimData { Value = value });
+                var segName = marshallerDistanceM.Value <= 0.4
+                    ? "stop"
+                    : marshallerHeadingErrorDeg is > 4
+                        ? "left"
+                        : marshallerHeadingErrorDeg is < -4
+                            ? "right"
+                            : marshallerDistanceM.Value < 10
+                                ? "slow" : "straight";
+                var seg = ch.Segments.FirstOrDefault(x =>
+                    x.Name == segName) ?? ch.Segments[0];
+                frame = Cycle(seg, nowSec);
             }
+            else
+            {
+                var seg = PickSegment(ch, v.SpeedMps);
+                if (seg == null) frame = ch.Initial;
+                else if (seg.Loop)
+                    frame = v.SpeedMps > 0.1 ||
+                        deploy01 > 0.01
+                        ? Cycle(seg, nowSec) : seg.From;
+                else
+                    frame = ch.Initial +
+                        (seg.To - ch.Initial) * deploy01;
+            }
+            if (i < v.LastFrame.Length &&
+                Math.Abs(frame - v.LastFrame[i]) < 0.5)
+                continue;
+            if (i < v.LastFrame.Length) v.LastFrame[i] = frame;
+            _simConnect.SetDataOnSimObject(
+                (DataDefinition)LVarDef(_simConnect, ch.SimVar),
+                v.ObjectId, SIMCONNECT_DATA_SET_FLAG.DEFAULT,
+                new GroundAnimData { Value = frame });
+        }
+        // Wheel steering from heading rate / speed (bicycle).
+        var nowUtc = DateTime.UtcNow;
+        if (v.PrevHeading > -900)
+        {
+            var dtH = (nowUtc - v.PrevHeadingUtc)
+                .TotalSeconds;
+            if (dtH > 0.01 && v.SpeedMps > 0.3)
+            {
+                var dh = ((heading - v.PrevHeading + 540) %
+                    360) - 180;
+                var steer = Math.Clamp(
+                    dh / dtH * Math.PI / 180.0 *
+                    4.0 / v.SpeedMps, -1, 1);
+                _simConnect.SetDataOnSimObject(
+                    (DataDefinition)2210, v.ObjectId,
+                    SIMCONNECT_DATA_SET_FLAG.DEFAULT,
+                    new GroundAnimData { Value = steer });
+                _simConnect.SetDataOnSimObject(
+                    (DataDefinition)2211, v.ObjectId,
+                    SIMCONNECT_DATA_SET_FLAG.DEFAULT,
+                    new GroundAnimData
+                        { Value = steer * 100 });
+            }
+        }
+        v.PrevHeading = heading;
+        v.PrevHeadingUtc = nowUtc;
+        // Companions: trailer articulated behind, driver
+        // glued at attach_xyz (x right, z back in GSX cfg).
+        for (var ci = 0; ci < v.Companions.Count; ci++)
+        {
+            var c = v.Companions[ci];
+            double cLat, cLon, cHdg;
+            if (c.Trailer)
+            {
+                var back = OffsetM(lat, lon, heading, -7.5, 0);
+                if (c.Lat == 0) { cLat = back.Lat; cLon = back.Lon; cHdg = heading; }
+                else
+                {
+                    cHdg = c.Heading + Math.Clamp(
+                        (((heading - c.Heading + 540) % 360) - 180)
+                        * 0.08, -2, 2);
+                    var d = DistM(c.Lat, c.Lon, back.Lat, back.Lon);
+                    var step = Math.Min(d, Math.Abs(v.SpeedMps) * 0.05 + d * 0.2);
+                    var brg = Math.Atan2(back.Lon - c.Lon,
+                        back.Lat - c.Lat);
+                    cLat = c.Lat + step * Math.Cos(brg) / 111320.0;
+                    cLon = c.Lon + step * Math.Sin(brg) /
+                        (111320.0 * Math.Cos(c.Lat * Math.PI / 180));
+                }
+            }
+            else
+            {
+                var xyz = c.Xyz ?? new double[] { 0, 0, 0 };
+                var o = OffsetM(lat, lon, heading,
+                    xyz.Length > 2 ? -xyz[2] : 0,
+                    xyz.Length > 0 ? xyz[0] : 0);
+                cLat = o.Lat; cLon = o.Lon; cHdg = heading;
+            }
+            v.Companions[ci] = (c.Key, c.Trailer, c.Xyz,
+                cLat, cLon, cHdg);
+            UpdateGroundVehicle(c.Key, cLat, cLon, cHdg,
+                v.SpeedMps, deploy01, deploy01, deploy01,
+                deploy01);
+        }
         if (marshallerDistanceM.HasValue)
             _simConnect.SetDataOnSimObject((DataDefinition)2191,
                 v.ObjectId, SIMCONNECT_DATA_SET_FLAG.DEFAULT,
@@ -1053,6 +1211,8 @@ public class SimConnectClient : IDisposable
         // removed on arrival instead of orphaned in the sim.
         if (!_groundVehicles.TryRemove(key, out var v)) return;
         v.Cancelled = true;
+        foreach (var c in v.Companions.ToList())
+            RemoveGroundVehicle(c.Key);
         var objectId = v.ObjectId;
         v.ObjectId = 0;
         if (objectId != 0)
@@ -2673,15 +2833,37 @@ public class SimConnectClient : IDisposable
             }
             gv.AwaitingCreate = false;
             gv.ObjectId = data.dwObjectID;
-            gv.AnimVars = GroundVehicleCatalog.Shared
-                .AnimVarsFor(gv.Titles[Math.Min(gv.TitleIndex,
+            var model = GroundVehicleCatalog.Shared.ModelFor(
+                gv.Titles[Math.Min(gv.TitleIndex,
                     gv.Titles.Length - 1)]);
-            gv.LastLVar = Enumerable.Repeat(-1.0,
-                gv.AnimVars.Length).ToArray();
-            if (gv.AnimVars.Length > 0)
+            gv.Channels = model?.Channels ??
+                Array.Empty<GroundAnimChannel>();
+            gv.LastFrame = Enumerable.Repeat(-9999.0,
+                gv.Channels.Length).ToArray();
+            if (gv.Channels.Length > 0)
                 _logger.LogInformation(
-                    "🧰 {Key} anim LVars: {Vars}", gv.Key,
-                    string.Join(", ", gv.AnimVars));
+                    "🧰 {Key} canales GSX: {Vars}", gv.Key,
+                    string.Join(", ", gv.Channels.Select(c =>
+                        c.Name + "=" + c.SimVar + "@" +
+                        c.Initial)));
+            // Companions Couatl would spawn: fuel trailer
+            // and attach_object driver, glued/articulated.
+            if (model?.TrailerTitle is { } trailer)
+            {
+                var ck = gv.Key + "-trailer";
+                gv.Companions.Add((ck, true, null, 0, 0,
+                    gv.HeadingDeg));
+                SpawnGroundVehicle(ck, new[] { trailer },
+                    gv.Lat, gv.Lon, gv.AltFt, gv.HeadingDeg);
+            }
+            if (model?.AttachTitle is { } attachTitle)
+            {
+                var ck = gv.Key + "-driver";
+                gv.Companions.Add((ck, false,
+                    model.AttachXyz, 0, 0, gv.HeadingDeg));
+                SpawnGroundVehicle(ck, new[] { attachTitle },
+                    gv.Lat, gv.Lon, gv.AltFt, gv.HeadingDeg);
+            }
             _logger.LogInformation(
                 "🧰 Vehicle {Title} created {Key}",
                 gv.Titles[Math.Min(gv.TitleIndex,
