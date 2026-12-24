@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 159;
+    private const int TestNumber = 160;
 
     private static SimConnectClient? _simConnect;
     private static GroundHandlingManager? _groundHandling;
@@ -60,6 +60,11 @@ public partial class ProgramH4
     private static List<SimConnectClient.FacilityProcedure> _procedures = new();
     private static Dictionary<string, TaxiNode>? _taxiNodes;
     private static List<TaxiEdge>? _taxiEdges;
+    // Test 160: TAXI_PATH 6 VEHICLE (airside service roads, the
+    // primary vehicle network) + 7 ROAD (landside roads, fallback
+    // only, filtered to the airport perimeter in VehicleNav).
+    // Never mixed with the aircraft taxi graph.
+    private static List<TaxiEdge>? _vehicleEdges;
     private static PreparedTaxiGraph? _taxiGraph;
     private static PreparedTaxiGraph? _runwayGraph;
     private static readonly HashSet<int> _occupiedParkingIds = new();
@@ -300,6 +305,8 @@ public partial class ProgramH4
                         m.UpdateKinematics(simTime);
                     _simConnect.UpdateFireTrucks(simTime);
                     _simConnect.UpdateTugs(simTime);
+                    if (_groundHandling != null)
+                        _groundHandling.VehicleEdges = _vehicleEdges;
                     _groundHandling?.Update(simTime, fleet,
                         _userPosition, StandHasJetway,
                         // Test 152 guidance environment.
@@ -322,7 +329,7 @@ public partial class ProgramH4
                         _simEnvReceived
                             ? _simTemperatureC : null,
                         _simPrecipState,
-                        // Test 159 service roads (PATH edges).
+                        // Taxi edges: the vehicles keep off them (Test 160).
                         _taxiNodes, _taxiEdges);
                 }
                 else
@@ -2412,10 +2419,30 @@ public partial class ProgramH4
             });
         }
         var edges = new List<TaxiEdge>();
+        var vehicleEdges = new List<TaxiEdge>();
+        Log.Information("🚗 {Icao} TAXI_PATH por tipo: {Types}",
+            _airportIdent, string.Join(" ", layout.Paths
+                .GroupBy(p => p.Type).OrderBy(g => g.Key)
+                .Select(g => $"{g.Key}={g.Count()}")));
         foreach (var path in layout.Paths)
         {
-            // Path types: 1 TAXI, 2 RUNWAY, 3 PARKING, 4 PATH.
-            // Closed/vehicle/road/painted lines are not taxi routes.
+            // Path types: 1 TAXI, 2 RUNWAY, 3 PARKING, 4 PATH,
+            // 5 CLOSED, 6 VEHICLE, 7 ROAD, 8 PAINTEDLINE.
+            if (path.Type is 6 or 7)
+            {
+                if (nodes.TryGetValue($"FP{path.Start}", out var vFrom) &&
+                    nodes.TryGetValue($"FP{path.End}", out var vTo))
+                    vehicleEdges.Add(new TaxiEdge
+                    {
+                        FromNodeId = vFrom.NodeId, ToNodeId = vTo.NodeId,
+                        Distance = PreparedTaxiGraph.DistanceMeters(vFrom, vTo),
+                        // Keep the type: VEHICLE is the network,
+                        // ROAD only a filtered fallback (Test 160).
+                        PathType = path.Type == 6 ? "VEHICLE" : "ROAD",
+                        Width = path.WidthMeters
+                    });
+                continue;
+            }
             if (path.Type is not (1 or 2 or 3 or 4)) continue;
             var fromId = $"FP{path.Start}";
             // PARKING paths end at a parking spot, not a taxi point.
@@ -2445,6 +2472,13 @@ public partial class ProgramH4
         var pathfinder = new TaxiPathfinder(null);
         _taxiNodes = nodes;
         _taxiEdges = edges;
+        _vehicleEdges = vehicleEdges;
+        Log.Information(
+            "🚗 {Icao} red de vehículos: {Vehicle} VEHICLE + " +
+            "{Road} ROAD (fallback)",
+            _airportIdent,
+            vehicleEdges.Count(e => e.PathType == "VEHICLE"),
+            vehicleEdges.Count(e => e.PathType == "ROAD"));
         _parkings = parkings;
         _taxiGraph = pathfinder.Prepare(nodes, edges,
             snapMeters: 0.5, maxBridgeMeters: 0);

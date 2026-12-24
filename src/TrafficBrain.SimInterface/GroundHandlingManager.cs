@@ -28,7 +28,7 @@ public sealed record TurnaroundStatus(
 /// work goes through SimConnectClient's pump-thread queue; Update
 /// itself runs on the VisualFrame pump thread like kinematics.
 /// </summary>
-public sealed class GroundHandlingManager
+public sealed partial class GroundHandlingManager
 {
     private readonly ILogger _logger;
     private readonly SimConnectClient _sim;
@@ -55,12 +55,8 @@ public sealed class GroundHandlingManager
         public double DriveTargetLat, DriveTargetLon;
         public double DriveTravelledM, DrivePrevDistM = -1;
         public int DriveRetries;
-        // Test 159 service-road route: spawn far away on a
-        // Facility PATH (vehicle road) edge, drive the road to
-        // the stand entry, only then merge to the coupling.
-        // Route is spawn->entry; withdrawal runs it backwards.
-        public List<(double Lat, double Lon)> Route = new();
-        public int RouteIndex;
+        // Test 160: planned arrival and departure (VehicleNav.cs).
+        public VehicleNav.Drive? In, Out;
         public double AgeSec;
     }
 
@@ -162,9 +158,6 @@ public sealed class GroundHandlingManager
     private readonly Dictionary<string, Turnaround> _active = new();
     private IReadOnlyDictionary<string, TaxiNode>? _roadNodes;
     private IReadOnlyList<TaxiEdge>? _roadEdges;
-    private Dictionary<string, List<(string To, double Dist)>>?
-        _roadAdjacency;
-    private IReadOnlyList<TaxiEdge>? _roadAdjacencyFor;
     private double _lastSimTime = -1;
 
     // ---- Test 152 guidance: marshaller / follow-me / wingwalkers ----
@@ -387,6 +380,7 @@ public sealed class GroundHandlingManager
         var dt = _lastSimTime < 0 ? 0.016
             : Math.Clamp(simTime - _lastSimTime, 0, 0.25);
         _lastSimTime = simTime;
+        TrackTraffic(fleet, user, simTime);
 
         var seen = new HashSet<string>();
         foreach (var m in fleet)
@@ -1194,10 +1188,10 @@ public sealed class GroundHandlingManager
                 GroundVehicleRole.GroundPowerUnit) ||
          s.ElapsedSec >= 10 || s.WorkDone) ||
         // Test 159 failsafe: a vehicle still driving after
-        // 150 s (bad turn, blocked merge) must not wedge the
+        // 240 s (blocked route) must not wedge the
         // whole turnaround forever (Jon: services never
         // started because nothing counted as connected).
-        s.Vehicle is { AgeSec: > 150 };
+        s.Vehicle is { AgeSec: > 240 };
 
     /// The sim object exists, or creation definitively failed
     /// and the service continues invisible. Until then the
@@ -1464,7 +1458,7 @@ public sealed class GroundHandlingManager
                     v.Anim01 >= 0.99 && VisualSettled(v) &&
                     s.ElapsedSec >= 8) ||
                 s.ElapsedSec >= Math.Min(12, s.DurationSec) ||
-                s.Vehicle is { AgeSec: > 60 };
+                s.Vehicle is { AgeSec: > 240 };
         }
         if (!Ready(GroundVehicleRole.ChocksCones) ||
             !Ready(GroundVehicleRole.GroundPowerUnit))
@@ -1691,20 +1685,15 @@ public sealed class GroundHandlingManager
         var (fwd, right, hOff) = Coupling(
             GroundVehicleRole.AirStartUnit, m.Profile.Type);
         var target = Offset(pos.Lat, pos.Lon, hdg, fwd, right);
-        var (home, route) = ServiceRoadRoute(pos, hdg,
-            m.Profile.Type, fwd, right, target);
         var v = new Vehicle
         {
             Key = t.Key + "-AirStartUnit",
             Role = GroundVehicleRole.AirStartUnit,
-            Lat = home.Lat, Lon = home.Lon,
-            HeadingDeg = Bearing(home, target),
             TargetLat = target.Lat, TargetLon = target.Lon,
             TargetHeadingDeg = (hdg + hOff + 360) % 360,
-            HomeLat = home.Lat, HomeLon = home.Lon,
-            Route = route,
             Spawned = true
         };
+        PlanDrive(v, m);
         var airline = m.Callsign.Length >= 3
             ? m.Callsign[..3] : null;
         _sim.SpawnGroundVehicle(v.Key,
@@ -1828,117 +1817,6 @@ public sealed class GroundHandlingManager
     }
 
 
-    /// Test 159 service-road routing. Facility TAXI_PATH type
-    /// 4 (PATH) is the vehicle/service road network. Entry =
-    /// road node nearest the coupling; spawn = a node 180-340 m
-    /// of road away from that entry (Dijkstra over PATH edges),
-    /// so the vehicle visibly arrives from elsewhere on the
-    /// airport along the road. No road network (or none near
-    /// the stand): fallback service lane behind the stand,
-    /// parallel past the wingtip, spawn ~200 m out. Either
-    /// way the final merge to the coupling is DriveTowards.
-    private ((double Lat, double Lon) Home,
-        List<(double Lat, double Lon)> Route) ServiceRoadRoute(
-        (double Lat, double Lon) pos, double hdg,
-        AircraftTypeProfile type, double fwd, double right,
-        (double Lat, double Lon) target)
-    {
-        if (_roadNodes is { Count: > 0 } nodes &&
-            _roadEdges is { Count: > 0 } edges)
-        {
-            if (_roadAdjacency == null ||
-                !ReferenceEquals(_roadAdjacencyFor, edges))
-            {
-            var adj = new Dictionary<string,
-                List<(string To, double Dist)>>();
-            foreach (var e in edges)
-            {
-                if (e.PathType != "PATH") continue;
-                if (!nodes.ContainsKey(e.FromNodeId) ||
-                    !nodes.ContainsKey(e.ToNodeId)) continue;
-                void Link(string a, string b)
-                {
-                    if (!adj.TryGetValue(a, out var l))
-                        adj[a] = l = new();
-                    l.Add((b, Math.Max(e.Distance, 1)));
-                }
-                Link(e.FromNodeId, e.ToNodeId);
-                Link(e.ToNodeId, e.FromNodeId);
-            }
-            _roadAdjacency = adj;
-            _roadAdjacencyFor = edges;
-            }
-            var adj2 = _roadAdjacency;
-            string? entry = null;
-            var entryDist = double.MaxValue;
-            foreach (var id in adj2.Keys)
-            {
-                var n = nodes[id];
-                var d = DistanceM(target.Lat, target.Lon,
-                    n.Latitude, n.Longitude);
-                if (d < entryDist) { entryDist = d; entry = id; }
-            }
-            if (entry != null && entryDist <= 160)
-            {
-                // Dijkstra from the entry; spawn at the farthest
-                // node still within 340 m of road (at least the
-                // farthest reachable if the road is short).
-                var dist = new Dictionary<string, double>
-                    { [entry] = 0 };
-                var prev = new Dictionary<string, string>();
-                var pq = new PriorityQueue<string, double>();
-                pq.Enqueue(entry, 0);
-                while (pq.TryDequeue(out var cur, out var cd))
-                {
-                    if (cd > dist[cur] || cd > 340) continue;
-                    foreach (var (to, w) in adj2[cur])
-                    {
-                        var nd = cd + w;
-                        if (nd < dist.GetValueOrDefault(to,
-                                double.MaxValue))
-                        {
-                            dist[to] = nd;
-                            prev[to] = cur;
-                            pq.Enqueue(to, nd);
-                        }
-                    }
-                }
-                var spawn = dist
-                    .Where(kv => kv.Key != entry)
-                    .OrderByDescending(kv =>
-                        kv.Value <= 340 ? kv.Value : -kv.Value)
-                    .Select(kv => kv.Key).FirstOrDefault();
-                if (spawn != null && dist[spawn] >= 70)
-                {
-                    var ids = new List<string>();
-                    for (var c = spawn; ; c = prev[c])
-                    {
-                        ids.Add(c);
-                        if (c == entry) break;
-                    }
-                    // ids: spawn..entry; route legs after spawn.
-                    var route = ids.Skip(1).Select(id =>
-                        (nodes[id].Latitude,
-                         nodes[id].Longitude)).ToList();
-                    var homeNode = nodes[spawn];
-                    return ((homeNode.Latitude,
-                        homeNode.Longitude), route);
-                }
-            }
-        }
-        // Fallback service lane: spawn behind the stand on the
-        // coupling side, drive parallel past the wingtip, then
-        // merge in. Never across the aircraft or the gate.
-        var side = right >= 0 ? 1 : -1;
-        var lane = side * (type.WingspanMeters / 2 + 18);
-        var home = Offset(pos.Lat, pos.Lon, hdg,
-            -190, lane);
-        var leg1 = Offset(pos.Lat, pos.Lon, hdg, -70, lane);
-        var leg2 = Offset(pos.Lat, pos.Lon, hdg, fwd, lane);
-        return (home, new List<(double, double)>
-            { leg1, leg2 });
-    }
-
     private void SpawnVehicles(Turnaround t, double dt)
     {
         // One dispatch per interval (cart/second deice rig ride
@@ -1957,37 +1835,19 @@ public sealed class GroundHandlingManager
             var (fwd, right, hOff) = Coupling(role, m.Profile.Type);
             right *= mirrorRight;
             var target = Offset(pos.Lat, pos.Lon, hdg, fwd, right);
-            // Test 159 (Jon): vehicles follow the service road
-            // and spawn far away, as if coming from elsewhere
-            // on the airport, never popping in 58 m from the
-            // coupling across the apron. Route = Facility PATH
-            // (vehicle road) edges when the scenery has them;
-            // otherwise a service lane behind/beside the stand.
-            var (home, route) = ServiceRoadRoute(pos, hdg,
-                m.Profile.Type, fwd, right, target);
-            var first = route.Count > 0 ? route[0] : target;
             var v = new Vehicle
             {
                 Key = t.Key + "-" + role + suffix,
                 Role = role,
-                Lat = home.Lat, Lon = home.Lon,
-                HeadingDeg = Bearing(home, first),
                 TargetLat = target.Lat, TargetLon = target.Lon,
-                TargetHeadingDeg = (hdg + hOff + 360) % 360,
-                HomeLat = home.Lat, HomeLon = home.Lon,
-                Route = route
+                TargetHeadingDeg = (hdg + hOff + 360) % 360
             };
+            PlanDrive(v, m);
             _sim.SpawnGroundVehicle(v.Key,
                 GroundVehicleCatalog.Shared.Candidates(role,
                     airline),
                 v.Lat, v.Lon, m.GroundAltitudeFt, v.HeadingDeg);
             v.Spawned = true;
-            _logger.LogInformation(
-                "🧰 {Role} en route {Callsign}: spawn " +
-                "{Dist:F0} m out, {Legs} service-road legs",
-                role, m.Callsign,
-                DistanceM(home.Lat, home.Lon, target.Lat,
-                    target.Lon), route.Count);
             return v;
         }
         // Ordered: only the active phase gets vehicles. Later
@@ -2002,9 +1862,9 @@ public sealed class GroundHandlingManager
             x.Role == GroundVehicleRole.GroundPowerUnit);
         var gpuReady = gpuSvc == null || Deployed(gpuSvc) ||
             gpuSvc.Vehicle is { Phase: VehiclePhase.Gone } ||
-            // Failsafe: GPU still en route after 90 s must not
+            // Failsafe: GPU still en route after 240 s must not
             // hold every other service hostage.
-            gpuSvc.Vehicle is { AgeSec: > 90 };
+            gpuSvc.Vehicle is { AgeSec: > 240 };
         foreach (var s in t.Services)
         {
             if (!gpuReady &&
@@ -2088,13 +1948,13 @@ public sealed class GroundHandlingManager
             !(Deployed(stairs) ||
               stairs.Vehicle is
                   { Phase: VehiclePhase.Working } ||
-              stairs.Vehicle is { AgeSec: > 120 }))
+              stairs.Vehicle is { AgeSec: > 240 }))
             return false;
         var cobus = t.Services.FirstOrDefault(s =>
             s.Role == GroundVehicleRole.Cobus);
         return cobus == null || Deployed(cobus) ||
             cobus.Vehicle is { Phase: VehiclePhase.Working } ||
-            cobus.Vehicle is { AgeSec: > 120 };
+            cobus.Vehicle is { AgeSec: > 240 };
     }
 
     private void Tick(Turnaround t, double dt)
@@ -2473,23 +2333,7 @@ public sealed class GroundHandlingManager
                         !t.GpuReleaseStarted)));
         if (v.Phase == VehiclePhase.DrivingIn)
         {
-            // Service road first, coupling merge last.
-            if (v.RouteIndex < v.Route.Count)
-            {
-                var wp = v.Route[v.RouteIndex];
-                // Roll through intermediate road nodes without
-                // stopping at each one; only the entry leg
-                // captures (then the dock merge takes over).
-                var lastLeg = v.RouteIndex == v.Route.Count - 1;
-                if (!lastLeg && DistanceM(v.Lat, v.Lon,
-                        wp.Lat, wp.Lon) <= 7)
-                    v.RouteIndex++;
-                else if (DriveForward(v, wp.Lat, wp.Lon, dt,
-                        captureM: 4.0))
-                    v.RouteIndex++;
-            }
-            else if (DriveTowards(v, v.TargetLat, v.TargetLon, dt,
-                    finalHeading: v.TargetHeadingDeg))
+            if (FollowDrive(v, v.In!, dt))
             {
                 v.Phase = VehiclePhase.Working;
                 _logger.LogInformation(
@@ -2515,32 +2359,12 @@ public sealed class GroundHandlingManager
         else if (v.Phase == VehiclePhase.Withdrawing)
         {
             v.Anim01 = Math.Max(0, v.Anim01 - dt / 4);
-            if (v.Anim01 <= 0)
+            if (v.Anim01 <= 0 && FollowDrive(v, v.Out!, dt))
             {
-                // Back out to the road entry, then home along
-                // the same service road it arrived on.
-                bool home;
-                if (v.RouteIndex > 0)
-                {
-                    var wp = v.Route[v.RouteIndex - 1];
-                    home = false;
-                    if (v.RouteIndex > 1 && DistanceM(v.Lat,
-                            v.Lon, wp.Lat, wp.Lon) <= 7)
-                        v.RouteIndex--;
-                    else if (DriveForward(v, wp.Lat, wp.Lon, dt,
-                            captureM: 4.0))
-                        v.RouteIndex--;
-                }
-                else
-                    home = DriveTowards(v, v.HomeLat,
-                        v.HomeLon, dt);
-                if (home)
-                {
-                    v.Phase = VehiclePhase.Gone;
-                    _sim.RemoveGroundVehicle(v.Key);
-                    v.Spawned = false;
-                    return;
-                }
+                v.Phase = VehiclePhase.Gone;
+                _sim.RemoveGroundVehicle(v.Key);
+                v.Spawned = false;
+                return;
             }
         }
         if (v.Spawned)
