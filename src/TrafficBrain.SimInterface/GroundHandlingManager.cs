@@ -64,12 +64,24 @@ public sealed class GroundHandlingManager
         // docked for the whole scale and only withdraw in the
         // departure preparation (GPU last of all).
         public bool PersistentUntilDeparture;
+        // Test 155 (Jon): a service is Done only when its
+        // vehicle has finished AND physically driven away
+        // (Completed, set on VehiclePhase.Gone) — never when
+        // a simulated clock runs out while it is still docked
+        // or withdrawing. WorkDone is only "work finished,
+        // vehicle may withdraw". Progress caps at 99% until
+        // the vehicle is gone.
+        public bool Completed;
+        public bool WorkDone => ElapsedSec >= DurationSec;
         public GroundServiceState State =>
-            ElapsedSec <= 0 ? GroundServiceState.Pending
-            : ElapsedSec >= DurationSec ? GroundServiceState.Done
-            : GroundServiceState.InProgress;
-        public double Progress => DurationSec <= 0 ? 1
-            : Math.Clamp(ElapsedSec / DurationSec, 0, 1);
+            Completed ? GroundServiceState.Done
+            : ElapsedSec > 0 || Vehicle != null
+                ? GroundServiceState.InProgress
+                : GroundServiceState.Pending;
+        public double Progress => Completed ? 1
+            : DurationSec <= 0 ? 0.99
+            : Math.Min(0.99,
+                Math.Clamp(ElapsedSec / DurationSec, 0, 1));
     }
 
     private sealed class Turnaround
@@ -157,8 +169,8 @@ public sealed class GroundHandlingManager
         // Departure power + pushback readiness (Test 153):
         // APU/ASU first, GPU disconnected last, then pushback.
         var state = m.GetState();
-        var mainDone = t.Services.All(s => s.State ==
-            GroundServiceState.Done);
+        var mainDone = t.Services.All(s => s.Completed ||
+            s.PersistentUntilDeparture);
         services.Add(new GroundServiceStatus(
             t.ApuInop ? "ASU (APU inop)" : "APU",
             t.EnginesStarted ? "motores arrancados"
@@ -247,7 +259,18 @@ public sealed class GroundHandlingManager
         }
         var key = KeyOf(m);
         if (_active.TryGetValue(key, out var old))
-            WithdrawAll(old, immediate: true);
+        {
+            // Already in a turnaround (arrival): upgrade it to
+            // FULL instead of rebuilding. Test 154 rebuilt and
+            // re-dispatched every phase-0 vehicle 6 s later,
+            // orphaning the first set in the sim (Jon's log).
+            old.Full = true;
+            _logger.LogInformation(
+                "🧰 FULL TURNAROUND {Callsign}: existing " +
+                "turnaround upgraded, services/vehicles kept, " +
+                "pushback at the end", m.Callsign);
+            return true;
+        }
         var snow = (precipState & 4) != 0;
         var deice = outsideTempC.HasValue &&
             (outsideTempC.Value <= 3 || snow);
@@ -361,13 +384,10 @@ public sealed class GroundHandlingManager
             }
             if (t.VehiclesSpawned)
                 Tick(t, dt);
-            else
-                // Outside the bubble the clock still runs: the
-                // turnaround is real time, only visuals are culled.
-                foreach (var s in t.Services)
-                    if (PhaseActive(t, s))
-                        s.ElapsedSec = Math.Min(s.DurationSec,
-                            s.ElapsedSec + dt);
+            // Outside the bubble NOTHING advances: no simulated
+            // clock marking services done while their vehicles
+            // are culled. It resumes when Jon is back in range
+            // and the vehicles physically drive/work/leave.
             // Arrival power sequence, in or out of the bubble:
             // chocks + GPU docked -> engines/lights off ->
             // jetway connects. Never shutdown before GPU.
@@ -1014,9 +1034,19 @@ public sealed class GroundHandlingManager
         return total;
     }
 
+    // Next phase starts when previous vehicles have LEFT.
+    // Persistent stand equipment (GPU/chocks/stairs/cobus/ACU)
+    // is the exception: it stays docked all scale, so the
+    // next phase only needs it docked/working, while its
+    // checklist entry stays InProgress until departure
+    // withdrawal makes it Completed.
     private static bool PhaseActive(Turnaround t, Service s) =>
-        t.Services.Where(x => x.Phase < s.Phase)
-            .All(x => x.State == GroundServiceState.Done);
+        t.Services.Where(x => x.Phase < s.Phase).All(x =>
+            x.Completed ||
+            (x.PersistentUntilDeparture &&
+             (x.Vehicle is { Phase: VehiclePhase.Working or
+                 VehiclePhase.Withdrawing or VehiclePhase.Gone } ||
+              x.Jetway && t.JetwayConnected)));
 
     private Turnaround BuildTurnaround(string key,
         AircraftManager m, bool jetway, bool full = false,
@@ -1267,8 +1297,8 @@ public sealed class GroundHandlingManager
     private void TickDeparturePrep(Turnaround t, double dt)
     {
         var m = t.Aircraft;
-        var mainDone = t.Services.All(s => s.State ==
-            GroundServiceState.Done);
+        var mainDone = t.Services.All(s => s.Completed ||
+            s.PersistentUntilDeparture);
         var nonPersistentGone = t.Services
             .Where(s => !s.PersistentUntilDeparture)
             .All(s => s.Vehicle == null ||
@@ -1291,6 +1321,8 @@ public sealed class GroundHandlingManager
             if (t.JetwayConnected && m.ObjectId is { } joid)
             {
                 t.JetwayConnected = false;
+                foreach (var js in t.Services.Where(x => x.Jetway))
+                    js.Completed = true;
                 _sim.ToggleJetway(joid);
                 _logger.LogInformation(
                     "🧰 Jetway disconnected {Callsign}",
@@ -1572,6 +1604,13 @@ public sealed class GroundHandlingManager
     private readonly Dictionary<string, Vehicle> _extraVehicles =
         new();
 
+    private static bool AccessDocked(Turnaround t) =>
+        t.JetwayConnected ||
+        t.Services.Any(s => s.Role is
+            GroundVehicleRole.BoardingStairs or
+            GroundVehicleRole.Cobus &&
+            s.Vehicle is { Phase: VehiclePhase.Working });
+
     private void Tick(Turnaround t, double dt)
     {
         var m = t.Aircraft;
@@ -1579,16 +1618,43 @@ public sealed class GroundHandlingManager
         {
             if (s.Vehicle is { } v)
                 TickVehicle(t, s, v, dt);
-            else if (PhaseActive(t, s))
+            else if (!s.Completed && PhaseActive(t, s) &&
+                     AccessDocked(t))
+            {
+                // Passenger/checks work only runs while access
+                // (jetway or stairs+cobus) is physically docked.
                 s.ElapsedSec = Math.Min(s.DurationSec,
                     s.ElapsedSec + dt);
+                if (s.WorkDone && !s.Jetway) s.Completed = true;
+            }
+        }
+        // Vehicle services complete only once main vehicle
+        // (and cart / second deice rig) are Gone.
+        foreach (var s in t.Services)
+        {
+            if (s.Completed || !s.WorkDone ||
+                s.Vehicle is not { Phase: VehiclePhase.Gone })
+                continue;
+            if (s.Role is GroundVehicleRole.BaggageLoader or
+                    GroundVehicleRole.UldLoader &&
+                _cartVehicles.TryGetValue(t.Key, out var cv) &&
+                cv.Phase != VehiclePhase.Gone)
+                continue;
+            if (s.Role == GroundVehicleRole.DeicingTruck &&
+                _extraVehicles.TryGetValue(t.Key, out var ev) &&
+                ev.Phase != VehiclePhase.Gone)
+                continue;
+            s.Completed = true;
+            _logger.LogInformation(
+                "🧰 {Service} DONE {Callsign} (vehicle gone)",
+                s.Name, t.Aircraft.Callsign);
         }
         if (_cartVehicles.TryGetValue(t.Key, out var cart))
         {
             var bag = t.Services.FirstOrDefault(s =>
                 s.Role is GroundVehicleRole.BaggageLoader or
                     GroundVehicleRole.UldLoader &&
-                s.State != GroundServiceState.Done);
+                !s.Completed);
             TickVehicle(t, bag, cart, dt, countElapsed: false);
         }
         if (_extraVehicles.TryGetValue(t.Key, out var deice2))
@@ -1599,8 +1665,7 @@ public sealed class GroundHandlingManager
         }
         // Doors open while passengers/catering work, close after.
         var working = t.Services.Any(s =>
-            PhaseActive(t, s) &&
-            s.State != GroundServiceState.Done &&
+            PhaseActive(t, s) && !s.Completed &&
             s.Name is "Desembarque" or "Embarque" or "Catering");
         if (working && !t.DoorsToggled && m.ObjectId is { } oid)
         {
@@ -1611,8 +1676,8 @@ public sealed class GroundHandlingManager
                 "🧰 Doors open {Callsign}", m.Callsign);
         }
         if (!working && t.DoorsToggled &&
-            t.Services.All(s => s.State ==
-                GroundServiceState.Done) &&
+            t.Services.Where(s => !s.PersistentUntilDeparture)
+                .All(s => s.Completed) &&
             m.ObjectId is { } oid2)
         {
             t.DoorsToggled = false;
@@ -1627,8 +1692,7 @@ public sealed class GroundHandlingManager
     private void TickVehicle(Turnaround t, Service? s, Vehicle v,
         double dt, bool countElapsed = true)
     {
-        var done = s == null ||
-            s.State == GroundServiceState.Done;
+        var done = s == null || s.WorkDone;
         // Persistent stand equipment stays docked for the
         // whole scale. In departure prep everything except
         // the GPU disconnects first; GPU only when released.

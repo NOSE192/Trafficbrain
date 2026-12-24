@@ -215,29 +215,53 @@ public sealed class GroundVehicleCatalog
     {
         var folder = Path.GetFileName(
             Path.GetDirectoryName(cfgPath) ?? "");
+        // A GSX sim.cfg holds MANY [fltsim.x] titles. Test 154
+        // took only the first title and classified by folder:
+        // the Cobus folder's first title was a seated passenger,
+        // so people spawned as the bus (Jon's log). Parse every
+        // title, classify by the TITLE, folder only as a hint
+        // when the title itself is generic.
         string? title = null, airline = null;
+        void Flush()
+        {
+            if (string.IsNullOrWhiteSpace(title)) return;
+            var role = Classify(title) ?? Classify(folder);
+            if (role != null &&
+                !into.Any(m => m.Title.Equals(title,
+                    StringComparison.OrdinalIgnoreCase)))
+                into.Add(new GroundVehicleModel(title, role.Value,
+                    string.IsNullOrWhiteSpace(airline)
+                        ? null : airline, "GSX"));
+            title = null; airline = null;
+        }
         foreach (var raw in File.ReadLines(cfgPath))
         {
             var line = raw.Trim();
+            if (line.StartsWith("[fltsim",
+                    StringComparison.OrdinalIgnoreCase))
+            { Flush(); continue; }
             var eq = line.IndexOf('=');
             if (eq < 0) continue;
             var key = line[..eq].Trim().ToLowerInvariant();
             var value = line[(eq + 1)..].Trim()
                 .Trim('"').Split(';')[0].Trim();
-            if (key == "title" && title == null) title = value;
+            if (key == "title") { Flush(); title = value; }
             else if (key == "icao_airline") airline = value;
         }
-        if (string.IsNullOrWhiteSpace(title)) return;
-        var role = Classify(folder + " " + title);
-        if (role == null) return;
-        into.Add(new GroundVehicleModel(title, role.Value,
-            string.IsNullOrWhiteSpace(airline) ? null : airline,
-            "GSX"));
+        Flush();
     }
 
     private static GroundVehicleRole? Classify(string text)
     {
         var t = text.ToLowerInvariant();
+        // People are not vehicles: GSX passenger/crew figures
+        // live inside vehicle folders and must never spawn as
+        // a bus/truck. Marshaller/wingwalker handled below.
+        if ((t.Contains("passenger") || t.Contains("seated") ||
+             t.Contains("people") || t.Contains("person")) &&
+            !t.Contains("marshaller") &&
+            !t.Contains("wingwalker"))
+            return null;
         // Guidance first: GSX names can also contain generic
         // crew/vehicle words that would misclassify below.
         if (t.Contains("marshaller")) return GroundVehicleRole.Marshaller;

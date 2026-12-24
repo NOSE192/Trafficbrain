@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 154;
+    private const int TestNumber = 155;
 
     private static SimConnectClient? _simConnect;
     private static GroundHandlingManager? _groundHandling;
@@ -250,7 +250,7 @@ public partial class ProgramH4
                         AppDomain.CurrentDomain.BaseDirectory,
                         // v153: new roles (ACU/ASU/cobus/ULD/
                         // chocks) force a fresh GSX scan.
-                        "ground-vehicles-cache-v153.json")));
+                        "ground-vehicles-cache-v155.json")));
             var firstManager = new AircraftManager(
                 loggerFactory.CreateLogger<AircraftManager>(), _simConnect, _nextRequestOffset);
             _nextRequestOffset += 10;
@@ -416,7 +416,9 @@ public partial class ProgramH4
 
             _simConnect.ExceptionReceived += (s, msg) =>
             {
-                Log.Warning("SimConnect exception: {Message}", msg);
+                // SimConnectClient already logs throttled with
+                // SendID/Index; logging here too flooded Jon's
+                // log with 70k duplicate INVALID_DATA_SIZE lines.
                 if (msg.Contains("CREATE_OBJECT_FAILED"))
                     _aircraftManager?.OnSpawnFailed();
             };

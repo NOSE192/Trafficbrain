@@ -564,6 +564,9 @@ public class SimConnectClient : IDisposable
         public volatile bool Failed;
         public bool DesiredLights;
         public bool LightsSent;
+        public bool AwaitingCreate;
+        public double[] LastAnim = { -1, -1, -1, -1 };
+        public DateTime LastAnimUtc = DateTime.MinValue;
     }
     private readonly ConcurrentDictionary<string, GroundVehicleState>
         _groundVehicles = new();
@@ -587,6 +590,15 @@ public class SimConnectClient : IDisposable
         public double AircraftHeadingError; // degrees
     }
 
+    // Test 155 ROOT CAUSE (Jon's log: 70,909 INVALID_DATA_SIZE
+    // from the first vehicle): position and the four ground-
+    // service animation simvars shared ONE definition. At
+    // least one animation var is not a valid FLOAT64 datum on
+    // these objects, so SimConnect rejected the WHOLE write
+    // every frame: vehicles spawned and then never moved.
+    // Position now travels alone (known-good vars, same as
+    // fire trucks); each animation var has its own definition
+    // so a bad one can only lose its own animation.
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     private struct GroundVehicleData
     {
@@ -595,11 +607,10 @@ public class SimConnectClient : IDisposable
         public double Pitch;
         public double Heading;
         public double VelocityBodyZ;      // feet/second
-        public double CateringOpen;       // percent
-        public double BaggageRampY;       // feet
-        public double BoardingRampEnd;    // percent
-        public double FuelHoseDeployed;   // bool as double
     }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct GroundAnimData { public double Value; }
 
     public bool GroundVehicleFailed(string key) =>
         _groundVehicles.TryGetValue(key, out var v) && v.Failed;
@@ -612,9 +623,13 @@ public class SimConnectClient : IDisposable
     {
         Enqueue(sc =>
         {
+            // Same key already created/creating: keep it. Test
+            // 154 re-dispatch overwrote the entry and orphaned
+            // the first object in the sim.
             if (_groundVehicles.TryGetValue(key, out var old) &&
-                old.ObjectId != 0)
-                sc.AIRemoveObject(old.ObjectId, (DataRequest)2195);
+                (old.ObjectId != 0 || old.AwaitingCreate) &&
+                !old.Failed)
+                return;
             RegisterGroundVehicleDefinitions(sc);
             var v = new GroundVehicleState
             {
@@ -640,12 +655,25 @@ public class SimConnectClient : IDisposable
         Add("PLANE PITCH DEGREES", "degrees");
         Add("PLANE HEADING DEGREES TRUE", "degrees");
         Add("VELOCITY BODY Z", "feet per second");
-        Add("CATERINGTRUCK OPEN", "percent");
-        Add("BAGGAGELOADER END RAMP Y", "feet");
-        Add("BOARDINGRAMP END POSITION", "percent");
-        Add("FUELTRUCK HOSE DEPLOYED", "bool");
         sc.RegisterDataDefineStruct<GroundVehicleData>(
             (DataDefinition)2190);
+        // Animation vars isolated, one definition each.
+        var animVars = new[]
+        {
+            ("CATERINGTRUCK OPEN", "percent"),
+            ("BAGGAGELOADER END RAMP Y", "feet"),
+            ("BOARDINGRAMP END POSITION", "percent"),
+            ("FUELTRUCK HOSE DEPLOYED", "bool")
+        };
+        for (var i = 0; i < animVars.Length; i++)
+        {
+            sc.AddToDataDefinition((DataDefinition)(2201 + i),
+                animVars[i].Item1, animVars[i].Item2,
+                SIMCONNECT_DATATYPE.FLOAT64, 0.0f,
+                SimConnect.SIMCONNECT_UNUSED);
+            sc.RegisterDataDefineStruct<GroundAnimData>(
+                (DataDefinition)(2201 + i));
+        }
         sc.AddToDataDefinition((DataDefinition)2191,
             "MARSHALLER AIRCRAFT DISTANCE", "meters",
             SIMCONNECT_DATATYPE.FLOAT64, 0.0f,
@@ -682,6 +710,7 @@ public class SimConnectClient : IDisposable
         if (v.TitleIndex >= v.Titles.Length)
         {
             v.Failed = true;
+            v.AwaitingCreate = false;
             _logger.LogWarning(
                 "🧰 No ground vehicle title for {Key} " +
                 "(GSX/native absent); service continues invisible",
@@ -692,6 +721,7 @@ public class SimConnectClient : IDisposable
         if (_nextGvRequest > 2179) _nextGvRequest = 2100;
         _gvRequestKeys[request] = key;
         v.AskedAtUtc = DateTime.UtcNow;
+        v.AwaitingCreate = true;
         sc.AICreateSimulatedObject(v.Titles[v.TitleIndex],
             new SIMCONNECT_DATA_INITPOSITION
             {
@@ -722,12 +752,29 @@ public class SimConnectClient : IDisposable
             {
                 Latitude = lat, Longitude = lon, Pitch = 0,
                 Heading = heading,
-                VelocityBodyZ = speedMps * 3.28084,
-                CateringOpen = cateringOpen01 * 100,
-                BaggageRampY = baggageRamp01 * 12,
-                BoardingRampEnd = boardingRamp01 * 100,
-                FuelHoseDeployed = fuelHose01
+                VelocityBodyZ = speedMps * 3.28084
             });
+        // Animations: only the relevant one, only when it
+        // changes, at most 4 Hz. A rejected anim var then
+        // costs a few exceptions, never the vehicle's motion.
+        var anim = new[]
+        {
+            cateringOpen01 * 100, baggageRamp01 * 12,
+            boardingRamp01 * 100, fuelHose01
+        };
+        if ((DateTime.UtcNow - v.LastAnimUtc)
+                .TotalMilliseconds >= 250)
+            for (var i = 0; i < anim.Length; i++)
+            {
+                if (Math.Abs(anim[i] - v.LastAnim[i]) < 0.01)
+                    continue;
+                v.LastAnim[i] = anim[i];
+                v.LastAnimUtc = DateTime.UtcNow;
+                _simConnect.SetDataOnSimObject(
+                    (DataDefinition)(2201 + i), v.ObjectId,
+                    SIMCONNECT_DATA_SET_FLAG.DEFAULT,
+                    new GroundAnimData { Value = anim[i] });
+            }
         if (marshallerDistanceM.HasValue)
             _simConnect.SetDataOnSimObject((DataDefinition)2191,
                 v.ObjectId, SIMCONNECT_DATA_SET_FLAG.DEFAULT,
@@ -1001,6 +1048,14 @@ public class SimConnectClient : IDisposable
             sc.AddToDataDefinition((DataDefinition)1960, name,
                 "degrees", SIMCONNECT_DATATYPE.FLOAT64, 0.0f,
                 SimConnect.SIMCONNECT_UNUSED);
+        // TruckPositionData has FIVE doubles; Test 154 defined
+        // only four here, so every tug write was rejected with
+        // INVALID_DATA_SIZE and the tug never drove. The fifth
+        // field carries wheel speed for the tug.
+        sc.AddToDataDefinition((DataDefinition)1960,
+            "VELOCITY BODY Z", "feet per second",
+            SIMCONNECT_DATATYPE.FLOAT64, 0.0f,
+            SimConnect.SIMCONNECT_UNUSED);
         sc.RegisterDataDefineStruct<TruckPositionData>(
             (DataDefinition)1960);
         // Lights: intensity simvars + landing/strobe events,
@@ -1499,7 +1554,10 @@ public class SimConnectClient : IDisposable
                 new TruckPositionData
                 {
                     Latitude = tug.Lat, Longitude = tug.Lon,
-                    Pitch = 0, Heading = tug.HeadingDeg
+                    Pitch = 0, Heading = tug.HeadingDeg,
+                    // Fifth field = VELOCITY BODY Z for the tug
+                    // definition (wheel spin while driving).
+                    WaterCommand = tug.SpeedMps * 3.28084
                 });
         }
     }
@@ -2091,15 +2149,20 @@ public class SimConnectClient : IDisposable
             // A pending tug title that does not exist in this
             // install: try the next candidate, then give up
             // gracefully (invisible tug, pushback still moves).
+            // Failures answer in request order: retry the
+            // OLDEST still-awaiting vehicle, once. Test 154
+            // picked the newest pending every time, so one
+            // missing native title kept re-creating the Cobus
+            // passenger three times (Jon's log).
             var gvPending = _groundVehicles
                 .Where(x => x.Value.ObjectId == 0 &&
-                            !x.Value.Failed &&
-                            (DateTime.UtcNow - x.Value.AskedAtUtc)
-                                .TotalSeconds <= 10)
-                .OrderByDescending(x => x.Value.AskedAtUtc)
+                            x.Value.AwaitingCreate &&
+                            !x.Value.Failed)
+                .OrderBy(x => x.Value.AskedAtUtc)
                 .FirstOrDefault();
             if (gvPending.Value != null)
             {
+                gvPending.Value.AwaitingCreate = false;
                 gvPending.Value.TitleIndex++;
                 CreateGroundVehicleLocked(sender, gvPending.Key,
                     gvPending.Value);
@@ -2161,10 +2224,21 @@ public class SimConnectClient : IDisposable
         {
             if (_groundVehicles.TryGetValue(gvKey, out var gv))
             {
+                gv.AwaitingCreate = false;
+                if (gv.ObjectId != 0 &&
+                    gv.ObjectId != data.dwObjectID)
+                {
+                    // Duplicate from a retry race: remove the
+                    // extra object, keep the first.
+                    sender.AIRemoveObject(data.dwObjectID,
+                        (DataRequest)2195);
+                    return;
+                }
                 gv.ObjectId = data.dwObjectID;
                 _logger.LogInformation(
                     "🧰 Vehicle {Title} created {Key}",
-                    gv.Titles[gv.TitleIndex], gvKey);
+                    gv.Titles[Math.Min(gv.TitleIndex,
+                        gv.Titles.Length - 1)], gvKey);
             }
             sender.AIReleaseControl(data.dwObjectID,
                 (DataRequest)2196);
