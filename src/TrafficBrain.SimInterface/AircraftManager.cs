@@ -29,6 +29,8 @@ public class AircraftManager
     private static bool _definitionsRegistered;
     private readonly int _requestOffset;
     public string Callsign { get; set; } = "TBR001";
+    /// Full generated identity (Test 169): codes, registration, squawk.
+    public AircraftIdentity? Identity { get; set; }
 
     /// Type + load this aircraft flies with. Every engine reads it:
     /// stand fit, taxi speed/width, VR/VAPP, acceleration, climb and

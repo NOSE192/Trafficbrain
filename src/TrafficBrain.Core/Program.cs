@@ -41,13 +41,14 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 168;
+    private const int TestNumber = 169;
 
     private static SimConnectClient? _simConnect;
     private static GroundHandlingManager? _groundHandling;
     // Flight card (Test 149): shown on map click / traffic pick.
     internal static bool _flightCardVisible;
     private static readonly List<AircraftManager> _fleet = new();
+    private static readonly AircraftCodeEngine _codeEngine = new();
     private static int _selectedAircraft;
     private static int _nextRequestOffset;
     private static (double Lat, double Lon)? _userPosition;
@@ -255,11 +256,12 @@ public partial class ProgramH4
                         AppDomain.CurrentDomain.BaseDirectory,
                         // v153: new roles (ACU/ASU/cobus/ULD/
                         // chocks) force a fresh GSX scan.
-                        "ground-vehicles-cache-v168.json")));
+                        "ground-vehicles-cache-v169.json")));
             var firstManager = new AircraftManager(
                 loggerFactory.CreateLogger<AircraftManager>(), _simConnect, _nextRequestOffset);
             _nextRequestOffset += 10;
-            firstManager.Callsign = "TBR001";
+            firstManager.Identity = _codeEngine.Reserve(firstManager.Profile.Type);
+            firstManager.Callsign = firstManager.Identity.Callsign;
             firstManager.SetGroundAltitudeFt(_groundAltitudeFt);
             firstManager.AutoTakeoffAfterTaxi = false;
             _fleet.Add(firstManager);
@@ -836,7 +838,7 @@ public partial class ProgramH4
                 Margin = new Thickness(0, 8, 0, 6)
             };
             var fleetList = new ListBox { Height = 90, Width = 340, Margin = new Thickness(0, 0, 0, 6) };
-            fleetList.Items.Add("TBR001");
+            fleetList.Items.Add(_fleet.Count > 0 ? _fleet[0].Callsign : "TBR001");
             fleetList.SelectedIndex = 0;
             fleetList.SelectionChanged += (s2, e2) =>
             {
@@ -1554,7 +1556,8 @@ public partial class ProgramH4
                     loggerFactory.CreateLogger<AircraftManager>(), _simConnect,
                     _nextRequestOffset);
                 _nextRequestOffset += 10;
-                manager.Callsign = $"TBR{_fleet.Count + 1:D3}";
+                manager.Identity = _codeEngine.Reserve(manager.Profile.Type);
+                manager.Callsign = manager.Identity.Callsign;
                 manager.SetGroundAltitudeFt(_groundAltitudeFt);
                 manager.AutoTakeoffAfterTaxi = false;
                 if (_fleet.Count > 0)
@@ -1575,6 +1578,7 @@ public partial class ProgramH4
                 fleetList.SelectedIndex = _selectedAircraft;
                 CentreMapOn(lat, lon, pixelsPerMeter: 0.15);
                 manager.SpawnAtParking(lat, lon, heading);
+                Log.Information("🪪 Identidad {Identity}", manager.Identity?.Summary);
                 statusText.Text += $"\n\n{manager.Callsign} spawned: {where}. " +
                                    "It stays parked; test lights/systems.";
                 resetButton.IsEnabled = true;
@@ -1600,6 +1604,7 @@ public partial class ProgramH4
                     _iconLabels.Remove(_fleet[idx]);
                 }
                 statusText.Text += $"\n\n{_fleet[idx].Callsign} deleted.";
+                _codeEngine.Release(_fleet[idx].Identity);
                 _fleet.RemoveAt(idx);
                 fleetList.Items.RemoveAt(idx);
                 _selectedAircraft = Math.Max(0, Math.Min(idx, _fleet.Count - 1));
@@ -1681,7 +1686,8 @@ public partial class ProgramH4
                     loggerFactory.CreateLogger<AircraftManager>(),
                     _simConnect, _nextRequestOffset);
                 _nextRequestOffset += 10;
-                manager.Callsign = $"TBR{_fleet.Count + 1:D3}";
+                manager.Identity = _codeEngine.Reserve(manager.Profile.Type);
+                manager.Callsign = manager.Identity.Callsign;
                 manager.SetGroundAltitudeFt(_groundAltitudeFt);
                 if (_fleet.Count > 0)
                 {
@@ -2120,10 +2126,11 @@ public partial class ProgramH4
                 // moving, stands occupied forever.
                 _groundHandling?.ClearAll();
                 foreach (var m in _fleet.ToArray()) m.Despawn();
+                foreach (var m in _fleet.Skip(1)) _codeEngine.Release(m.Identity);
                 if (_fleet.Count > 1) _fleet.RemoveRange(1, _fleet.Count - 1);
                 _selectedAircraft = 0;
                 fleetList.Items.Clear();
-                fleetList.Items.Add("TBR001");
+                fleetList.Items.Add(_fleet.Count > 0 ? _fleet[0].Callsign : "TBR001");
                 fleetList.SelectedIndex = 0;
                 _occupiedParkingIds.Clear();
                 _standReservations.Clear();

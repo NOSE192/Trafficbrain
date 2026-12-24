@@ -216,7 +216,8 @@ public partial class ProgramH4
             PayloadKg: _aircraftManager?.Profile.Load.PayloadKg));
 
         _fpCounter++;
-        var callsign = _aircraftManager?.Callsign
+        var callsign = _aircraftManager?.Identity?.Callsign
+            ?? _aircraftManager?.Callsign
             ?? $"TBR{100 + _fpCounter}";
         var departure = DateTime.Now.AddMinutes(15);
         var arrival = departure + plan.EstimatedEnrouteTime
