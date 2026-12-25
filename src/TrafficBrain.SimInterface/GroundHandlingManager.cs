@@ -135,6 +135,11 @@ public sealed partial class GroundHandlingManager
         public bool ApuInop;
         public bool ArrivalShutdownDone;
         public bool JetwayConnected;
+        // Toggle sent, bridge motion NOT physically
+        // verified (no simvar confirms docking): log/UI
+        // must say requested/unverified, never connected
+        // on trust (Jon log: "no stand pose, trusting").
+        public bool JetwayRequested;
         public bool DeparturePrepStarted;
         public double ApuTimerSec = -1;
         public bool ApuReady;
@@ -296,7 +301,19 @@ public sealed partial class GroundHandlingManager
             Passengers: load.Passengers,
             CargoAltMeters: cargoAlt,
             CargoDoorWidthMeters: type.CargoDoorWidthMeters,
-            UldCode: type.UldCode);
+            UldCode: type.UldCode,
+            // Fuel variant conditions from the real cfg:
+            // hydrant needs fuelPointHeight>=3.40 and
+            // undergroundRefueling (jetway stands default
+            // underground in GSX; remote stands tanker).
+            // Height estimated from wing size until a
+            // GSX.cfg/profile supplies the panel height.
+            FuelPointHeightMeters: Math.Clamp(
+                2.1 + type.WingspanMeters * 0.045, 2.4, 6.8),
+            UndergroundRefueling:
+                _active.TryGetValue(KeyOf(m), out var tw)
+                    ? tw.Jetway : null,
+            CrewMembers: 4);
     }
 
     private string[] CandidatesFor(
@@ -1520,7 +1537,8 @@ public sealed partial class GroundHandlingManager
     }
 
     private static bool JetwayDocked(Turnaround t) =>
-        t.JetwayConnected && t.JetwayToggled &&
+        (t.JetwayConnected || t.JetwayRequested) &&
+        t.JetwayToggled &&
         !t.JetwayFallbackStairs &&
         t.JetwayConnectElapsedSec >= 12;
 
@@ -1854,7 +1872,9 @@ public sealed partial class GroundHandlingManager
             !Ready(GroundVehicleRole.GroundPowerUnit))
             return;
         m.SetGroundPowerConnected(true);
-        if (t.ArrivalShutdownDone && t.JetwayConnected)
+        if (t.ArrivalShutdownDone &&
+            (t.JetwayConnected || t.JetwayRequested ||
+             t.JetwayFallbackStairs))
             return;
         // Shutdown only on arrival (marshaller -> Complete)
         // or inside FULL TURNAROUND. An aircraft spawned
@@ -1865,6 +1885,7 @@ public sealed partial class GroundHandlingManager
             m.ShutdownEnginesAndLightsAtStand();
         t.ArrivalShutdownDone = true;
         if (t.Jetway && !t.JetwayConnected &&
+            !t.JetwayRequested &&
             m.ObjectId is { } oid)
         {
             // Test 156: verify geometry before toggling. The
@@ -1876,8 +1897,9 @@ public sealed partial class GroundHandlingManager
             // by JetwayToggled. Misaligned -> rear-left stairs
             // clear of the retracted bridge, no bus at a
             // contact gate.
-            var aligned = true;
-            var detail = "no stand pose, trusting gate type";
+            var aligned = false;
+            var detail = "no stand pose: toggle sent, " +
+                "docking unverified";
             if (m.ArrivalStandPose is { } pose)
             {
                 var pos = m.GetPosition();
@@ -1889,15 +1911,22 @@ public sealed partial class GroundHandlingManager
                 detail = $"{dist:F1} m off stand, " +
                     $"heading error {hdgErr:F0} deg";
             }
-            t.JetwayConnected = true;
-            if (aligned && !t.JetwayToggled)
+            if (!t.JetwayToggled &&
+                (aligned || m.ArrivalStandPose == null))
             {
+                // No pose: still toggle (gate type says a
+                // bridge exists) but state stays requested/
+                // unverified; aligned pose is the only
+                // geometry check we have, and even that does
+                // not prove the bridge docked.
+                t.JetwayRequested = true;
                 t.JetwayToggled = true;
                 t.JetwayConnectElapsedSec = 0;
                 _sim.ToggleJetway(oid);
                 _logger.LogInformation(
-                    "🧰 Jetway connected {Callsign} stand " +
-                    "{Stand} ({Detail})",
+                    "🧰 Jetway requested {Callsign} stand " +
+                    "{Stand} ({Detail}); docking not " +
+                    "physically verified",
                     m.Callsign, m.OriginStand, detail);
             }
             else if (!aligned)
@@ -1956,10 +1985,12 @@ public sealed partial class GroundHandlingManager
                 _sim.ToggleAircraftExit(oid, 0);
                 _sim.ToggleAircraftExit(oid, 2);
             }
-            if (t.JetwayConnected && t.JetwayToggled &&
+            if ((t.JetwayConnected || t.JetwayRequested) &&
+                t.JetwayToggled &&
                 m.ObjectId is { } joid)
             {
                 t.JetwayConnected = false;
+                t.JetwayRequested = false;
                 t.JetwayToggled = false;
                 foreach (var js in t.Services.Where(x => x.Jetway))
                     js.Completed = true;
@@ -2361,14 +2392,16 @@ public sealed partial class GroundHandlingManager
     {
         var m = t.Aircraft;
         if (t.JetwayConnectElapsedSec >= 0 &&
-            t.JetwayConnected && t.JetwayToggled)
+            (t.JetwayConnected || t.JetwayRequested) &&
+                t.JetwayToggled)
             t.JetwayConnectElapsedSec += dt;
         foreach (var s in t.Services)
         {
             if (s.Vehicle is { } v)
                 TickVehicle(t, s, v, dt);
             else if (!s.Completed && PhaseActive(t, s) &&
-                     (s.Jetway ? t.JetwayConnected
+                     (s.Jetway ? t.JetwayConnected ||
+                         t.JetwayRequested
                       : s.PeopleTarget > 0 ? AccessDocked(t)
                       : true))
             {
@@ -2484,10 +2517,12 @@ public sealed partial class GroundHandlingManager
             _sim.ToggleAircraftExit(oid, 0);
             _sim.ToggleAircraftExit(oid, 2);
         }
-        if (t.JetwayConnected && t.JetwayToggled &&
+        if ((t.JetwayConnected || t.JetwayRequested) &&
+                t.JetwayToggled &&
             m.ObjectId is { } joid)
         {
             t.JetwayConnected = false;
+            t.JetwayRequested = false;
             t.JetwayToggled = false;
             foreach (var js in t.Services.Where(x => x.Jetway))
                 js.Completed = true;
@@ -3225,10 +3260,12 @@ public sealed partial class GroundHandlingManager
             // Bubble culling skips this: logical connections
             // survive, only visuals despawn.
             var m = t.Aircraft;
-            if (t.JetwayConnected && t.JetwayToggled &&
+            if ((t.JetwayConnected || t.JetwayRequested) &&
+                t.JetwayToggled &&
                 m.ObjectId is { } oid)
             {
                 t.JetwayConnected = false;
+                t.JetwayRequested = false;
                 t.JetwayToggled = false;
                 _sim.ToggleJetway(oid);
             }

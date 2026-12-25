@@ -58,6 +58,15 @@ public class AircraftManager
     /// asked for that aircraft, so a missing title must fail
     /// visibly instead of silently spawning a different model.
     public string? ExactSpawnTitle { get; set; }
+    /// Test 179: ordered exact-title candidates (real scanned
+    /// FSLTL titles for the same type/airline). Tried in order;
+    /// never falls through to a different model.
+    public string[]? ExactSpawnTitles { get; set; }
+    /// Fired once when SimConnect confirms creation (ObjectId
+    /// assigned) / when every candidate title failed. The FSLTL
+    /// catalog ✓ depends on these, never on the click.
+    public event Action? SpawnConfirmed;
+    public event Action? SpawnFailedFinal;
 
     // Flight plan (FlightPlanEngine). When set, Climb/Cruise follow the
     // plan legs with fly-by sequencing and hand over to the existing
@@ -508,6 +517,11 @@ public class AircraftManager
     // spawns (Test 176) set ExactSpawnTitle and get no fallback.
     private string[] AircraftTitles()
     {
+        if (ExactSpawnTitles is { Length: > 0 })
+            return ExactSpawnTitles
+                .Where(t => !string.IsNullOrWhiteSpace(t))
+                .Select(t => t.Trim()).Distinct(
+                    StringComparer.OrdinalIgnoreCase).ToArray();
         if (!string.IsNullOrWhiteSpace(ExactSpawnTitle))
             return new[] { ExactSpawnTitle.Trim() };
         var type = Profile.Type.IcaoType;
@@ -1118,6 +1132,7 @@ public class AircraftManager
                 _lastSimulationTimeSeconds = null;
             }
             _logger.LogInformation("✅ Aircraft spawned, ObjectID={ObjectId}, State={State}", objectId, _state);
+            SpawnConfirmed?.Invoke();
 
             lock (_sync)
             {
@@ -1157,6 +1172,7 @@ public class AircraftManager
             {
                 _spawnPending = false;
                 _logger.LogError("Spawn failed with all {Count} titles", AircraftTitles().Length);
+                SpawnFailedFinal?.Invoke();
                 return;
             }
             _spawnAttemptIndex++;

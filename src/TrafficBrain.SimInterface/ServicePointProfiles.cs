@@ -228,7 +228,137 @@ public static class ServicePointProfiles
         point = default;
         var id = Aliases.TryGetValue(icaoType, out var a)
             ? a : icaoType;
+        // Real GSX.cfg profile beats the adapted table.
+        if (GsxAircraftProfiles.TryGet(id, key, out point) ||
+            GsxAircraftProfiles.TryGet(icaoType, key,
+                out point))
+            return true;
         return Table.TryGetValue(id, out var pts) &&
             pts.TryGetValue(key, out point);
+    }
+}
+
+/// Test 179: real GSX aircraft profiles (GSX.cfg shipped
+/// with some aircraft, verified on Jon's PC: FlyByWire
+/// A380). Coordinates are x=lateral, y=longitudinal metres
+/// from datum. Scanned once from Community aircraft
+/// packages; types without a GSX.cfg keep the table above.
+/// Airport .ini profiles are NOT read: stand geometry
+/// stays Facility Data (Jon rule, no hardcoding).
+public static class GsxAircraftProfiles
+{
+    private static readonly Dictionary<string,
+        Dictionary<string, ServicePointProfiles.Point>>
+        Profiles = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly object Sync = new();
+    public static int Count
+    { get { lock (Sync) return Profiles.Count; } }
+
+    public static bool TryGet(string icao, string key,
+        out ServicePointProfiles.Point point)
+    {
+        lock (Sync)
+        {
+            point = default;
+            return Profiles.TryGetValue(icao, out var pts) &&
+                pts.TryGetValue(key, out point);
+        }
+    }
+
+    public static void Load(IEnumerable<string> roots)
+    {
+        var found = new Dictionary<string,
+            Dictionary<string, ServicePointProfiles.Point>>(
+            StringComparer.OrdinalIgnoreCase);
+        foreach (var root in roots.Distinct(
+                     StringComparer.OrdinalIgnoreCase))
+        {
+            if (string.IsNullOrWhiteSpace(root) ||
+                !Directory.Exists(root)) continue;
+            IEnumerable<string> cfgs;
+            try
+            {
+                cfgs = Directory.EnumerateFiles(root,
+                    "GSX.cfg", SearchOption.AllDirectories)
+                    .Take(400).ToList();
+            }
+            catch { continue; }
+            foreach (var cfg in cfgs)
+            {
+                try { Parse(cfg, found); }
+                catch { /* one bad profile never blocks */ }
+            }
+        }
+        lock (Sync)
+        {
+            Profiles.Clear();
+            foreach (var kv in found) Profiles[kv.Key] = kv.Value;
+        }
+    }
+
+    private static void Parse(string path,
+        Dictionary<string,
+            Dictionary<string, ServicePointProfiles.Point>> into)
+    {
+        string? icao = null;
+        var pts = new Dictionary<string,
+            ServicePointProfiles.Point>();
+        var section = "";
+        foreach (var raw in File.ReadLines(path))
+        {
+            var line = raw.Trim();
+            if (line.StartsWith("["))
+            {
+                section = line.Trim('[', ']')
+                    .ToLowerInvariant();
+                continue;
+            }
+            var eq = line.IndexOf('=');
+            if (eq < 0) continue;
+            var key = line[..eq].Trim().ToLowerInvariant();
+            var value = line[(eq + 1)..].Trim();
+            if (section == "aircraft" && key == "icaotype")
+                icao = value.Trim().ToUpperInvariant();
+            ServicePointProfiles.Point? P()
+            {
+                var n = value.Split(new[] { ' ', '\t' },
+                        StringSplitOptions.RemoveEmptyEntries)
+                    .Select(x => double.TryParse(x,
+                        System.Globalization.NumberStyles.Any,
+                        System.Globalization.CultureInfo
+                            .InvariantCulture, out var d)
+                        ? d : double.NaN).ToArray();
+                return n.Length >= 2 &&
+                    !double.IsNaN(n[0]) && !double.IsNaN(n[1])
+                    ? new ServicePointProfiles.Point(n[1], n[0])
+                    : null;
+            }
+            string? map = (section, key) switch
+            {
+                ("aircraft", "gpupos") => "gpu",
+                ("aircraft", "fuelpos") => "fuel",
+                ("aircraft", "waterpos") => "water",
+                ("aircraft", "lavatorypos") => "lavatory",
+                ("aircraft", "nosegear") => "pushback",
+                ("exit1", "pos") => "doorL1",
+                ("exit2", "pos") => "stairs",
+                ("service1", "pos") => "cateringRear",
+                ("cargo1", "pos") => "cargoForward",
+                ("cargo2", "pos") => "cargoAft",
+                _ => null
+            };
+            if (map == null) continue;
+            if (key == "nosegear")
+            {
+                if (double.TryParse(value,
+                        System.Globalization.NumberStyles.Any,
+                        System.Globalization.CultureInfo
+                            .InvariantCulture, out var ng))
+                    pts[map] = new(ng, 0);
+            }
+            else if (P() is { } pt) pts[map] = pt;
+        }
+        if (!string.IsNullOrWhiteSpace(icao) && pts.Count > 0)
+            into[icao] = pts;
     }
 }

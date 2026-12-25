@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 177;
+    private const int TestNumber = 179;
 
     private static SimConnectClient? _simConnect;
     // Test 173: last read-only GSX snapshot of the USER aircraft
@@ -254,13 +254,23 @@ public partial class ProgramH4
                     "Microsoft.Limitless_8wekyb3d8bbwe",
                     "LocalCache", "Packages", "Community"),
             };
+            // Test 179: scan real installed FSLTL titles
+            // before building the catalog buttons. Invented
+            // FSLTL_<TYPE>_<ICAO> titles do not exist for most
+            // airlines (real: "FSLTL A20N BAW British Airways").
+            FsltlCatalog.LoadIndex(communityRoots,
+                System.IO.Path.Combine(
+                    AppDomain.CurrentDomain.BaseDirectory,
+                    "fsltl-titles-cache-v179.json"));
+            _ = System.Threading.Tasks.Task.Run(() =>
+                GsxAircraftProfiles.Load(communityRoots));
             _ = System.Threading.Tasks.Task.Run(() =>
                 GroundVehicleCatalog.Shared.Load(communityRoots,
                     System.IO.Path.Combine(
                         AppDomain.CurrentDomain.BaseDirectory,
                         // v153: new roles (ACU/ASU/cobus/ULD/
                         // chocks) force a fresh GSX scan.
-                        "ground-vehicles-cache-v177.json")));
+                        "ground-vehicles-cache-v179b.json")));
             var firstManager = new AircraftManager(
                 loggerFactory.CreateLogger<AircraftManager>(), _simConnect, _nextRequestOffset);
             _nextRequestOffset += 10;
@@ -627,7 +637,7 @@ public partial class ProgramH4
             phaseRow.Children.Add(new TextBlock
             {
                 Text = "Ground handling: referencia " +
-                    "autorizada © Rampflow Team",
+                    "autorizada © Rampflow Team · datos Apron",
                 Margin = new Thickness(6, 8, 6, 0),
                 FontSize = 10,
                 Opacity = 0.7
@@ -863,12 +873,18 @@ public partial class ProgramH4
                 ToolTip = "Buscar tipo, modelo, aerolínea o código"
             };
             var catalogModeRow = new WrapPanel();
+            var catalogTypeList = FsltlCatalog.IndexLoaded
+                ? FsltlCatalog.InstalledTypes
+                : FsltlCatalog.Types;
+            var catalogAirlineMap = FsltlCatalog.IndexLoaded
+                ? FsltlCatalog.InstalledAirlines
+                : FsltlCatalog.AirlineVariants;
             var catalogTypesButton = MakeButton(
-                $"✈ Aviones FSLTL ({FsltlCatalog.Types.Count})");
+                $"✈ Aviones FSLTL ({catalogTypeList.Count})");
             catalogTypesButton.Width = 168;
             var catalogAirlinesButton = MakeButton(
                 "🏢 Aerolíneas (" +
-                $"{FsltlCatalog.AirlineVariants.Count})");
+                $"{catalogAirlineMap.Count})");
             catalogAirlinesButton.Width = 168;
             catalogModeRow.Children.Add(catalogTypesButton);
             catalogModeRow.Children.Add(catalogAirlinesButton);
@@ -913,6 +929,7 @@ public partial class ProgramH4
 
             var catalogSpawned =
                 new Dictionary<string, AircraftManager>();
+            var catalogPending = new HashSet<string>();
             var catalogButtons = new Dictionary<string,
                 (Button Button, string Label)>();
             var catalogSearchable =
@@ -922,9 +939,13 @@ public partial class ProgramH4
                 foreach (var (key, entry) in catalogButtons)
                     entry.Button.Content =
                         catalogSpawned.ContainsKey(key)
-                            ? "✓ " + entry.Label : entry.Label;
+                            ? "✓ " + entry.Label
+                            : catalogPending.Contains(key)
+                                ? "⏳ " + entry.Label
+                                : entry.Label;
                 catalogStatus.Text =
-                    $"Solo FSLTL · spawneados del catálogo: " +
+                    $"Solo FSLTL · títulos reales instalados: " +
+                    $"{FsltlCatalog.InstalledCount} · spawneados: " +
                     $"{catalogSpawned.Count}. Clic otra vez en " +
                     "un botón ✓ para despawnear ese avión.";
             }
@@ -952,7 +973,7 @@ public partial class ProgramH4
                 catalogSearchable.Add((b, searchText));
                 return b;
             }
-            foreach (var type in FsltlCatalog.Types)
+            foreach (var type in catalogTypeList)
             {
                 var captured = type;
                 var label = $"{type.IcaoType} · {type.Model}";
@@ -981,7 +1002,7 @@ public partial class ProgramH4
                 catalogVariantTitle.Visibility = Visibility.Visible;
                 catalogVariantScroll.Visibility = Visibility.Visible;
                 foreach (var (type, count) in
-                         FsltlCatalog.AirlineVariants[airline]
+                         catalogAirlineMap[airline]
                              .OrderBy(v => v.Type))
                 {
                     var capturedType = type;
@@ -999,7 +1020,7 @@ public partial class ProgramH4
                 RefreshCatalogButtons();
                 ApplyCatalogSearch();
             }
-            foreach (var airline in FsltlCatalog.AirlineVariants
+            foreach (var airline in catalogAirlineMap
                          .Keys.OrderBy(a => a))
             {
                 var captured = airline;
@@ -1797,7 +1818,10 @@ public partial class ProgramH4
             AircraftManager? SpawnStatic(double lat, double lon,
                 double heading, string where,
                 AircraftInstance? profile = null,
-                string? exactTitle = null)
+                string? exactTitle = null,
+                string[]? exactTitles = null,
+                Action? onConfirmed = null,
+                Action? onFailed = null)
             {
                 if (_simConnect == null) return null;
                 var manager = new AircraftManager(
@@ -1806,6 +1830,11 @@ public partial class ProgramH4
                 _nextRequestOffset += 10;
                 if (profile != null) manager.Profile = profile;
                 manager.ExactSpawnTitle = exactTitle;
+                manager.ExactSpawnTitles = exactTitles;
+                if (onConfirmed != null)
+                    manager.SpawnConfirmed += onConfirmed;
+                if (onFailed != null)
+                    manager.SpawnFailedFinal += onFailed;
                 manager.Identity = _codeEngine.Reserve(manager.Profile.Type);
                 manager.Callsign = manager.Identity.Callsign;
                 Log.Information("🪪 Identidad {Identity}", manager.Identity.Summary);
@@ -1858,7 +1887,10 @@ public partial class ProgramH4
                 foreach (var key in catalogSpawned
                              .Where(kv => kv.Value == manager)
                              .Select(kv => kv.Key).ToList())
+                {
                     catalogSpawned.Remove(key);
+                    catalogPending.Remove(key);
+                }
                 statusText.Text +=
                     $"\n\n{manager.Callsign} despawneado ({reason}).";
                 Log.Information(
@@ -1888,7 +1920,22 @@ public partial class ProgramH4
                     RemoveFleetManager(existing, "catálogo FSLTL");
                     return;
                 }
-                var title = FsltlCatalog.Title(type, airline);
+                var titles = FsltlCatalog.IndexLoaded
+                    ? FsltlCatalog.ResolveTitles(type, airline)
+                    : new[] { FsltlCatalog.Title(type, airline) };
+                if (titles.Length == 0)
+                {
+                    catalogStatus.Text =
+                        $"{type}" +
+                        (airline == null ? "" : $" · {airline}") +
+                        " no está instalado en tu FSLTL; " +
+                        "no se marca ni se sustituye por otro.";
+                    Log.Warning(
+                        "✈ FSLTL {Type} {Airline}: sin título " +
+                        "real instalado", type, airline ?? "-");
+                    return;
+                }
+                var title = titles[0];
                 if (_parkings == null || _taxiGraph == null)
                 {
                     catalogStatus.Text =
@@ -1931,35 +1978,91 @@ public partial class ProgramH4
                 }
                 if (chosen == null || node == null)
                 {
+                    // Test 179: heavies (A359/A388/B747) were
+                    // vetoed by stand radius/kind at many
+                    // airports and never spawned. This is a
+                    // test catalog: fall back to the largest
+                    // free stand, warned in log/status, rather
+                    // than silently not spawning.
+                    foreach (var stand in _parkings
+                                 .Where(st => !_occupiedParkingIds
+                                     .Contains(st.ParkingId))
+                                 .OrderByDescending(st =>
+                                     st.Radius ?? 0))
+                    {
+                        if (StandBlocked(stand)) continue;
+                        node = _taxiGraph.Nodes.FirstOrDefault(
+                            n => n.ParkingId == stand.ParkingId);
+                        if (node == null) continue;
+                        chosen = stand;
+                        break;
+                    }
+                    if (chosen != null)
+                        Log.Warning(
+                            "✈ FSLTL {Title}: sin stand compatible " +
+                            "para {Type}; uso el stand libre más " +
+                            "grande {Stand} (test)",
+                            title, type,
+                            StandAllocator.Describe(chosen));
+                }
+                if (chosen == null || node == null)
+                {
                     catalogStatus.Text =
-                        $"Sin stand libre compatible para {type} " +
-                        $"({instance.Type.Model}) en este " +
-                        "aeropuerto; no se spawnea encima de otro.";
-                    statusText.Text +=
-                        $"\n\n✈ {title}: sin stand libre " +
-                        "compatible (rol/envergadura/ocupación).";
+                        $"Sin ningún stand libre para {type} " +
+                        "en este aeropuerto.";
                     Log.Warning(
-                        "✈ FSLTL {Title}: sin stand libre compatible",
+                        "✈ FSLTL {Title}: sin stand libre",
                         title);
                     return;
                 }
-                var spawned = SpawnStatic(node.Latitude,
+                catalogPending.Add(key);
+                RefreshCatalogButtons();
+                AircraftManager? spawned = null;
+                spawned = SpawnStatic(node.Latitude,
                     node.Longitude, chosen.Heading,
                     $"FSLTL {title} en stand " +
                     StandAllocator.Describe(chosen),
-                    instance, title);
-                if (spawned == null) return;
+                    instance, title, titles,
+                    onConfirmed: () =>
+                        System.Windows.Application.Current
+                            ?.Dispatcher?.BeginInvoke(() =>
+                        {
+                            catalogPending.Remove(key);
+                            if (spawned != null)
+                                catalogSpawned[key] = spawned;
+                            RefreshCatalogButtons();
+                            catalogStatus.Text =
+                                $"✓ {title} creado en " +
+                                $"{spawned?.OriginStand}. Clic " +
+                                "otra vez para despawnear.";
+                        }),
+                    onFailed: () =>
+                        System.Windows.Application.Current
+                            ?.Dispatcher?.BeginInvoke(() =>
+                        {
+                            catalogPending.Remove(key);
+                            catalogStatus.Text =
+                                $"✗ {title} no se pudo crear " +
+                                "(ver log); no queda marcado.";
+                            if (spawned != null)
+                                RemoveFleetManager(spawned,
+                                    "FSLTL create falló");
+                            RefreshCatalogButtons();
+                        }));
+                if (spawned == null)
+                {
+                    catalogPending.Remove(key);
+                    RefreshCatalogButtons();
+                    return;
+                }
                 spawned.OriginStand =
                     StandAllocator.Describe(chosen);
                 ReserveStand(spawned, chosen, atStand: true);
-                catalogSpawned[key] = spawned;
                 RefreshCatalogButtons();
                 catalogStatus.Text =
-                    $"{title} → {spawned.Callsign} en " +
-                    $"{spawned.OriginStand}. Si el título no " +
-                    "está instalado, el log lo dirá y no saldrá " +
-                    "otro modelo en su lugar; clic otra vez " +
-                    "para retirarlo.";
+                    $"⏳ Creando {title} en " +
+                    $"{spawned.OriginStand}… el ✓ sale solo " +
+                    "cuando MSFS confirma el objeto.";
                 Log.Information(
                     "✈ FSLTL catálogo {Title} {Callsign} stand {Stand}",
                     title, spawned.Callsign, spawned.OriginStand);

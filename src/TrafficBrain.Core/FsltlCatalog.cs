@@ -1,3 +1,6 @@
+using System.IO;
+using System.Text.Json;
+using Serilog;
 using TrafficBrain.SimInterface;
 
 namespace TrafficBrain.Core;
@@ -183,9 +186,27 @@ internal static class FsltlCatalog
             .OrderBy(t => t.IcaoType, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-    public static AircraftTypeProfile TypeProfile(string type) =>
-        ExtraTypes.TryGetValue(type, out var extra) ? extra
-        : AircraftProfileCatalog.GetOrDefault(type).Type;
+    public static AircraftTypeProfile TypeProfile(string type)
+    {
+        type = type.ToUpperInvariant();
+        if (ExtraTypes.TryGetValue(type, out var extra))
+            return extra;
+        if (AircraftProfileCatalog.All.TryGetValue(type,
+                out var known))
+            return known.Type;
+        // Scanned cargo variants (B77LF, A332F, B738F...):
+        // base profile, cargo role, real ICAO code kept.
+        var baseType = type.EndsWith("F") ? type[..^1] : type;
+        if (baseType == "B77L") baseType = "B77F";
+        var profile = AircraftProfileCatalog
+            .GetOrDefault(baseType).Type;
+        return profile with
+        {
+            IcaoType = type,
+            Role = type.EndsWith("F")
+                ? AircraftRole.CargoAirliner : profile.Role
+        };
+    }
 
     /// One spawnable instance: the real type profile (stand fit,
     /// speeds, weights) carrying the chosen airline so identity,
@@ -208,6 +229,205 @@ internal static class FsltlCatalog
             FuelKg: profile.MaxTakeoffWeightKg * 0.22,
             LandingFuelKg: profile.MaxTakeoffWeightKg * 0.10);
         return new AircraftInstance(profile, load);
+    }
+
+
+    // ---- Test 179: real installed-title index ----
+    // Jon's sim proved the invented FSLTL_<TYPE>_<ICAO> pattern
+    // wrong: airline titles are e.g. "FSLTL A20N BAW British
+    // Airways" and "FSLTL_A388_UAE-Emirates", many catalog types
+    // are not in FSLTL at all, and B38M lives inside B738 cfg
+    // variations. So scan the installed fsltl* packages'
+    // aircraft.cfg files (same idea as the GSX scan) and spawn
+    // only titles that really exist on this machine.
+    public sealed record InstalledTitle(string Title, string Type,
+        string Airline, string Folder);
+    private static List<InstalledTitle> _installed = new();
+    public static bool IndexLoaded => _installed.Count > 0;
+    public static int InstalledCount => _installed.Count;
+
+    public static void LoadIndex(IEnumerable<string> communityRoots,
+        string? cachePath = null)
+    {
+        try
+        {
+            if (cachePath != null && File.Exists(cachePath) &&
+                (DateTime.UtcNow -
+                 File.GetLastWriteTimeUtc(cachePath)).TotalDays < 7)
+            {
+                var cached = JsonSerializer.Deserialize
+                    <List<InstalledTitle>>(
+                        File.ReadAllText(cachePath));
+                if (cached is { Count: > 0 })
+                {
+                    _installed = Dedupe(cached);
+                    Log.Information(
+                        "✈ FSLTL títulos reales: {Count} desde caché",
+                        _installed.Count);
+                    return;
+                }
+            }
+            var found = new List<InstalledTitle>();
+            foreach (var root in communityRoots.Distinct(
+                         StringComparer.OrdinalIgnoreCase))
+            {
+                if (string.IsNullOrWhiteSpace(root) ||
+                    !Directory.Exists(root)) continue;
+                foreach (var pkg in Directory.EnumerateDirectories(
+                             root, "fsltl*"))
+                {
+                    var dir = Path.Combine(pkg, "SimObjects",
+                        "Airplanes");
+                    if (!Directory.Exists(dir)) continue;
+                    foreach (var cfg in Directory.EnumerateFiles(
+                                 dir, "aircraft.cfg",
+                                 SearchOption.AllDirectories))
+                    {
+                        try { ParseCfg(cfg, found); }
+                        catch { /* unreadable cfg: skip */ }
+                    }
+                }
+            }
+            _installed = Dedupe(found);
+            Log.Information(
+                "✈ FSLTL títulos reales escaneados: {Count} " +
+                "({Types} tipos, {Airlines} aerolíneas)",
+                _installed.Count,
+                _installed.Select(t => t.Type).Distinct().Count(),
+                _installed.Select(t => t.Airline).Distinct().Count());
+            if (cachePath != null && _installed.Count > 0)
+                File.WriteAllText(cachePath,
+                    JsonSerializer.Serialize(_installed));
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex,
+                "✈ FSLTL scan falló; catálogo sin verificar");
+        }
+    }
+
+    private static List<InstalledTitle> Dedupe(
+        List<InstalledTitle> list) => list
+        .Where(t => !string.IsNullOrWhiteSpace(t.Title) &&
+            !t.Title.Contains("STUB",
+                StringComparison.OrdinalIgnoreCase) &&
+            !t.Title.Contains("Asobo",
+                StringComparison.OrdinalIgnoreCase))
+        .GroupBy(t => t.Title, StringComparer.OrdinalIgnoreCase)
+        .Select(g => g.First()).ToList();
+
+    private static void ParseCfg(string cfg,
+        List<InstalledTitle> into)
+    {
+        var folder = Path.GetFileName(
+            Path.GetDirectoryName(cfg) ?? "");
+        string? generalType = null;
+        string? title = null, airline = null, type = null;
+        var inFltsim = false;
+        void Flush()
+        {
+            if (title != null)
+                into.Add(new InstalledTitle(title,
+                    (type ?? generalType ?? "").ToUpperInvariant(),
+                    (airline ?? "ZZZZ").ToUpperInvariant(),
+                    folder));
+            title = airline = type = null;
+        }
+        foreach (var raw in File.ReadLines(cfg))
+        {
+            var line = raw.Trim();
+            if (line.StartsWith("["))
+            {
+                if (inFltsim) Flush();
+                inFltsim = line.StartsWith("[FLTSIM",
+                    StringComparison.OrdinalIgnoreCase);
+                continue;
+            }
+            var eq = line.IndexOf('=');
+            if (eq < 0) continue;
+            var key = line[..eq].Trim().TrimStart(';')
+                .ToLowerInvariant();
+            var value = line[(eq + 1)..].Split(';')[0]
+                .Trim().Trim('"');
+            if (!inFltsim)
+            {
+                if (key == "icao_type_designator")
+                    generalType = value;
+                continue;
+            }
+            if (key == "title") title = value;
+            else if (key == "icao_airline") airline = value;
+            else if (key == "icao_type_designator") type = value;
+        }
+        if (inFltsim) Flush();
+    }
+
+    /// Scanned types, unique (no duplicates), with a profile.
+    public static IReadOnlyList<AircraftTypeProfile>
+        InstalledTypes => _installed
+            .Select(t => t.Type)
+            .Where(t => t.Length >= 3)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(t => t, StringComparer.OrdinalIgnoreCase)
+            .Select(TypeProfile).ToList();
+
+    /// Scanned airlines -> unique types with title counts.
+    public static IReadOnlyDictionary<string,
+        (string Type, int Count)[]> InstalledAirlines =>
+        _installed
+            .Where(t => t.Airline.Length == 3 &&
+                        t.Airline != "ZZZZ")
+            .GroupBy(t => t.Airline,
+                StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key.ToUpperInvariant(),
+                g => g.GroupBy(t => t.Type,
+                        StringComparer.OrdinalIgnoreCase)
+                    .Select(x => (Type: x.Key.ToUpperInvariant(),
+                        Count: x.Count()))
+                    .OrderBy(x => x.Type).ToArray(),
+                StringComparer.OrdinalIgnoreCase);
+
+    /// Real titles to try, best first. Airline button: that
+    /// airline+type titles, then generic ZZZZ of the type.
+    /// Type button: ZZZZ first, then any livery of the type.
+    /// Empty = not installed; caller must say so, not mark ✓.
+    public static string[] ResolveTitles(string type,
+        string? airline)
+    {
+        type = type.ToUpperInvariant();
+        var ofType = _installed.Where(t => t.Type.Equals(
+            type, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (ofType.Count == 0) return Array.Empty<string>();
+        int Rank(InstalledTitle t)
+        {
+            var plain = t.Title.Equals(
+                $"FSLTL_{type}_{t.Airline}",
+                StringComparison.OrdinalIgnoreCase) ? 0 : 1;
+            var special = t.Folder.Contains("_VA") ||
+                t.Folder.Contains("_VTSM") ||
+                t.Folder.Contains("WHITETAIL") ||
+                t.Folder.EndsWith("_NC") ||
+                t.Folder.EndsWith("_OC") ? 2 : 0;
+            return plain + special;
+        }
+        IEnumerable<InstalledTitle> ordered;
+        if (!string.IsNullOrWhiteSpace(airline))
+        {
+            var al = airline.Trim().ToUpperInvariant();
+            ordered = ofType
+                .Where(t => t.Airline == al)
+                .OrderBy(Rank).ThenBy(t => t.Title.Length)
+                .Concat(ofType.Where(t => t.Airline == "ZZZZ"));
+        }
+        else
+        {
+            ordered = ofType
+                .OrderBy(t => t.Airline == "ZZZZ" ? 0 : 1)
+                .ThenBy(Rank).ThenBy(t => t.Title.Length);
+        }
+        return ordered.Select(t => t.Title)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(6).ToArray();
     }
 
     public static string Title(string type, string? airlineIcao) =>

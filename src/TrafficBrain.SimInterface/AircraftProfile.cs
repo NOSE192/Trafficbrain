@@ -82,7 +82,12 @@ public sealed record AircraftTypeProfile(
     /// gear stations are supplied with the FSLTL profiles;
     /// Jon verifies the cradle sits on the wheel in the sim.
     public double NoseGearOffsetMeters =>
-        Math.Clamp(0.36 * LengthMeters, 2.5, 28.0);
+        // Per-type pushback station (GSX.cfg nosegear when
+        // scanned, else profile table) beats the 36% rule.
+        ServicePointProfiles.TryGet(IcaoType, "pushback",
+            out var pb)
+            ? Math.Clamp(pb.Fwd, 2.5, 34.0)
+            : Math.Clamp(0.36 * LengthMeters, 2.5, 28.0);
 
     /// Stand radius the aircraft needs: half the wingspan plus a
     /// wingtip clearance margin. Parking radius in the sim data is

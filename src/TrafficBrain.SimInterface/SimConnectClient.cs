@@ -665,9 +665,24 @@ public class SimConnectClient : IDisposable
         public bool[] ChannelStowed = Array.Empty<bool>();
         public bool[] ChannelDeployed = Array.Empty<bool>();
         public DateTime LastChannelUtc = DateTime.MinValue;
-        public List<(string Key, bool Trailer,
-            double[]? Xyz, double Lat, double Lon,
-            double Heading)> Companions = new();
+        public List<CompanionState> Companions = new();
+    }
+    // One piece of a GSX assembly. Trailer = towed behind
+    // the root through a hitch (drawbar kinematics, never
+    // heading copy); Lead = tractor towing the root wagon;
+    // otherwise glued at attach_xyz (driver/operator).
+    private sealed class CompanionState
+    {
+        public required string Key;
+        public bool Trailer;
+        public bool Lead;
+        public double[]? Xyz;
+        public double Lat, Lon, Heading;
+        // Hitch geometry from sim.cfg couatl.towoffset*:
+        // root hitch behind its origin, drawbar length to
+        // the trailer origin.
+        public double HitchBackM = 3.0;
+        public double DrawbarM = 4.5;
     }
     private readonly ConcurrentDictionary<string, GroundVehicleState>
         _groundVehicles = new();
@@ -1520,29 +1535,67 @@ public class SimConnectClient : IDisposable
                     "aceptada o ignorada en silencio (manda lo visual)",
                     ch.SimVar, title, frame, v.Key);
         }
-        // Companions: trailer articulated behind, driver
-        // glued at attach_xyz (x right, z back in GSX cfg).
-        for (var ci = 0; ci < v.Companions.Count; ci++)
+        // Companions: articulated assemblies. A trailer
+        // follows its hitch point with drawbar kinematics:
+        // its origin stays DrawbarM from the hitch and its
+        // heading is the drawbar direction, so in a curve
+        // it cuts in like a real trailer instead of copying
+        // the tractor heading (ChatGPT/Apron point, verified
+        // geometry: couatl.towoffsetfront/back in sim.cfg).
+        foreach (var c in v.Companions)
         {
-            var c = v.Companions[ci];
             double cLat, cLon, cHdg;
             if (c.Trailer)
             {
-                var back = OffsetM(lat, lon, heading, -7.5, 0);
-                if (c.Lat == 0) { cLat = back.Lat; cLon = back.Lon; cHdg = heading; }
+                var hitch = OffsetM(lat, lon, heading,
+                    -c.HitchBackM, 0);
+                if (c.Lat == 0)
+                {
+                    var back = OffsetM(hitch.Lat, hitch.Lon,
+                        heading, -c.DrawbarM, 0);
+                    cLat = back.Lat; cLon = back.Lon;
+                    cHdg = heading;
+                }
                 else
                 {
-                    cHdg = c.Heading + Math.Clamp(
-                        (((heading - c.Heading + 540) % 360) - 180)
-                        * 0.08, -2, 2);
-                    var d = DistM(c.Lat, c.Lon, back.Lat, back.Lon);
-                    var step = Math.Min(d, Math.Abs(v.SpeedMps) * 0.05 + d * 0.2);
-                    var brg = Math.Atan2(back.Lon - c.Lon,
-                        back.Lat - c.Lat);
-                    cLat = c.Lat + step * Math.Cos(brg) / 111320.0;
-                    cLon = c.Lon + step * Math.Sin(brg) /
-                        (111320.0 * Math.Cos(c.Lat * Math.PI / 180));
+                    // Project previous origin onto the
+                    // drawbar circle around the new hitch.
+                    var dx = (c.Lon - hitch.Lon) * 111320.0 *
+                        Math.Cos(hitch.Lat * Math.PI / 180);
+                    var dy = (c.Lat - hitch.Lat) * 111320.0;
+                    var d = Math.Max(0.01,
+                        Math.Sqrt(dx * dx + dy * dy));
+                    var ux = dx / d; var uy = dy / d;
+                    cLat = hitch.Lat +
+                        uy * c.DrawbarM / 111320.0;
+                    cLon = hitch.Lon + ux * c.DrawbarM /
+                        (111320.0 * Math.Cos(
+                            hitch.Lat * Math.PI / 180));
+                    cHdg = (Math.Atan2(ux, uy) * 180 /
+                        Math.PI + 360) % 360;
                 }
+            }
+            else if (c.Lead)
+            {
+                // Tractor ahead of the wagon: hitch in front
+                // of the wagon, tractor origin one drawbar
+                // beyond it, heading lagging the wagon by
+                // the articulation the curve demands.
+                var hitch = OffsetM(lat, lon, heading,
+                    c.HitchBackM, 0);
+                var ahead = OffsetM(hitch.Lat, hitch.Lon,
+                    c.Heading == 0 ? heading : c.Heading,
+                    c.DrawbarM, 0);
+                cLat = ahead.Lat; cLon = ahead.Lon;
+                var err = ((heading - c.Heading + 540) %
+                    360) - 180;
+                cHdg = c.Lat == 0 ? heading
+                    : (c.Heading + Math.Clamp(err,
+                        -25 * Math.Abs(v.SpeedMps) * 0.016,
+                        25 * Math.Abs(v.SpeedMps) * 0.016) +
+                       360) % 360;
+                if (Math.Abs(v.SpeedMps) < 0.05)
+                    cHdg = c.Lat == 0 ? heading : c.Heading;
             }
             else
             {
@@ -1552,8 +1605,7 @@ public class SimConnectClient : IDisposable
                     xyz.Length > 0 ? xyz[0] : 0);
                 cLat = o.Lat; cLon = o.Lon; cHdg = heading;
             }
-            v.Companions[ci] = (c.Key, c.Trailer, c.Xyz,
-                cLat, cLon, cHdg);
+            c.Lat = cLat; c.Lon = cLon; c.Heading = cHdg;
             UpdateGroundVehicle(c.Key, cLat, cLon, cHdg,
                 v.SpeedMps, deploy01, deploy01, deploy01,
                 deploy01, deploy: deploy01, stow: stow,
@@ -1698,6 +1750,7 @@ public class SimConnectClient : IDisposable
         public TugPhase Phase = TugPhase.Approach;
         public double Lat, Lon, HeadingDeg;
         public double SpeedMps;      // signed: + forward
+        public double WheelbaseM = 6.83;
         public double SteerDeg;
         public DateTime PhaseSinceUtc = DateTime.UtcNow;
         public volatile bool Coupled;
@@ -2077,7 +2130,7 @@ public class SimConnectClient : IDisposable
         double targetLat, double targetLon, double maxSpeedMps,
         double dt, bool reverse = false, bool stopAtTarget = true)
     {
-        const double wheelbaseM = 6.83;
+        var wheelbaseM = tug.WheelbaseM;
         var dist = TugDistanceM(tug.Lat, tug.Lon,
             targetLat, targetLon);
         var bearing = TugBearingDeg(tug.Lat, tug.Lon,
@@ -2226,7 +2279,7 @@ public class SimConnectClient : IDisposable
                         Math.Sqrt(2 * 0.5 * Math.Max(0, fwd - 0.2)));
                     tug.SpeedMps += Math.Clamp(-want - tug.SpeedMps,
                         -1.1 * dt, 0.8 * dt);
-                    var yawRate = tug.SpeedMps / 6.83 *
+                    var yawRate = tug.SpeedMps / tug.WheelbaseM *
                         Math.Tan(tug.SteerDeg * Math.PI / 180.0) *
                         180.0 / Math.PI;
                     tug.HeadingDeg = (tug.HeadingDeg +
@@ -3355,18 +3408,96 @@ public class SimConnectClient : IDisposable
             if (model?.TrailerTitle is { } trailer)
             {
                 var ck = gv.Key + "-trailer";
-                gv.Companions.Add((ck, true, null, 0, 0,
-                    gv.HeadingDeg));
+                var trailerModel = GroundVehicleCatalog
+                    .Shared.ModelFor(trailer);
+                gv.Companions.Add(new CompanionState
+                {
+                    Key = ck, Trailer = true,
+                    Heading = gv.HeadingDeg,
+                    HitchBackM = model.TowOffsetBackM ?? 3.0,
+                    DrawbarM = (trailerModel?
+                        .TowOffsetFrontM ?? 1.5) + 2.0
+                });
                 SpawnGroundVehicle(ck, new[] { trailer },
                     gv.Lat, gv.Lon, gv.AltFt, gv.HeadingDeg);
             }
             if (model?.AttachTitle is { } attachTitle)
             {
                 var ck = gv.Key + "-driver";
-                gv.Companions.Add((ck, false,
-                    model.AttachXyz, 0, 0, gv.HeadingDeg));
+                gv.Companions.Add(new CompanionState
+                {
+                    Key = ck, Xyz = model.AttachXyz,
+                    Heading = gv.HeadingDeg
+                });
                 SpawnGroundVehicle(ck, new[] { attachTitle },
                     gv.Lat, gv.Lon, gv.AltFt, gv.HeadingDeg);
+            }
+            // Hydrant operator (fuelman= in sim.cfg) is a
+            // separate piece from the attach helper.
+            if (model?.FuelmanTitle is { } fuelman &&
+                !gv.Companions.Any(c =>
+                    c.Key == gv.Key + "-fuelman"))
+            {
+                var ck = gv.Key + "-fuelman";
+                gv.Companions.Add(new CompanionState
+                {
+                    Key = ck, Xyz = new double[] { 0, 0, 0 },
+                    Heading = gv.HeadingDeg
+                });
+                SpawnGroundVehicle(ck, new[] { fuelman },
+                    gv.Lat, gv.Lon, gv.AltFt, gv.HeadingDeg);
+            }
+            // GPU assembly: GPUWagon + towbar + tractor,
+            // three independent objects articulated at the
+            // hitch (Jon: camión + generador conjunto).
+            if (model?.CouatlType != null &&
+                model.CouatlType.Equals("GPUWagon",
+                    StringComparison.OrdinalIgnoreCase) &&
+                !gv.Companions.Any(c => c.Lead))
+            {
+                var towbar = model.Title + "_towbar";
+                if (GroundVehicleCatalog.Shared
+                        .ModelFor(towbar) != null)
+                {
+                    var ck = gv.Key + "-towbar";
+                    gv.Companions.Add(new CompanionState
+                    {
+                        Key = ck, Lead = true,
+                        Heading = gv.HeadingDeg,
+                        HitchBackM =
+                            model.TowOffsetFrontM ?? 1.1,
+                        DrawbarM = 1.2
+                    });
+                    SpawnGroundVehicle(ck,
+                        new[] { towbar }, gv.Lat, gv.Lon,
+                        gv.AltFt, gv.HeadingDeg);
+                }
+                var tractors = GroundVehicleCatalog.Shared
+                    .Candidates(GroundVehicleRole.PushbackTug)
+                    .Where(t => t.Contains("Tug_M1A",
+                        StringComparison.OrdinalIgnoreCase) ||
+                        t.Contains("Tug_660",
+                            StringComparison.OrdinalIgnoreCase))
+                    .Take(4).ToArray();
+                if (tractors.Length > 0)
+                {
+                    var ck = gv.Key + "-tractor";
+                    gv.Companions.Add(new CompanionState
+                    {
+                        Key = ck, Lead = true,
+                        Heading = gv.HeadingDeg,
+                        HitchBackM =
+                            model.TowOffsetFrontM ?? 1.1,
+                        DrawbarM = 3.4
+                    });
+                    SpawnGroundVehicle(ck, tractors,
+                        gv.Lat, gv.Lon, gv.AltFt,
+                        gv.HeadingDeg);
+                    _logger.LogInformation(
+                        "🧰 GPU assembly {Key}: wagon {Title} " +
+                        "+ towbar + tractor articulado",
+                        gv.Key, model.Title);
+                }
             }
             // Test 165: GSX FSDT_Baggage_Loader_Man is ONLY
             // the man + suitcases (verified in its glTF node
@@ -3380,9 +3511,11 @@ public class SimConnectClient : IDisposable
                     c.Key == gv.Key + "-belt"))
             {
                 var ck = gv.Key + "-belt";
-                gv.Companions.Add((ck, false,
-                    new double[] { 0, 0, 0 }, 0, 0,
-                    gv.HeadingDeg));
+                gv.Companions.Add(new CompanionState
+                {
+                    Key = ck, Xyz = new double[] { 0, 0, 0 },
+                    Heading = gv.HeadingDeg
+                });
                 SpawnGroundVehicle(ck,
                     new[] { "Aso_Baggage_Loader_01" },
                     gv.Lat, gv.Lon, gv.AltFt, gv.HeadingDeg);
@@ -3423,6 +3556,17 @@ public class SimConnectClient : IDisposable
             if (_tugs.TryGetValue(tugKey, out var tug))
             {
                 tug.ObjectId = data.dwObjectID;
+                // Per-model geometry from its sim.cfg
+                // (front/rear wheel stations), not one
+                // fixed 6.83 m for every tractor.
+                var tugModel = GroundVehicleCatalog.Shared
+                    .ModelFor(tug.Titles[Math.Min(
+                        tug.TitleIndex,
+                        tug.Titles.Length - 1)]);
+                if (tugModel?.FrontWheelsM is { } fw &&
+                    tugModel.RearWheelsM is { } rw)
+                    tug.WheelbaseM = Math.Clamp(
+                        fw + rw, 2.2, 7.5);
                 _logger.LogInformation(
                     "🚜 Tug {Title} created for {Key}, driving " +
                     "to the nose gear",
