@@ -53,10 +53,11 @@ public class AircraftManager
     public string RouteTo { get; set; } = "LEBL";
     public DateTime? DepartureTime { get; set; }
     public DateTime? ArrivalTime { get; set; }
-    /// Test 174 Rush Hour: this flight's own timetable state
-    /// (pushback in X, boarding, delayed...), shown on the board
-    /// instead of a generic parked label. Null outside Rush Hour.
-    public string? ScheduleNote { get; set; }
+    /// Test 176: exact SimConnect title for an FSLTL catalog
+    /// test spawn. When set, no fallback title is tried: Jon
+    /// asked for that aircraft, so a missing title must fail
+    /// visibly instead of silently spawning a different model.
+    public string? ExactSpawnTitle { get; set; }
 
     // Flight plan (FlightPlanEngine). When set, Climb/Cruise follow the
     // plan legs with fly-by sequencing and hand over to the existing
@@ -501,11 +502,14 @@ public class AircraftManager
     // spawn (despawn + respawn, same attempt index) must not
     // burn the new spawn's title.
     private int _spawnGeneration;
-    // Test 174: FSLTL title follows the actual type + airline of
-    // this aircraft (Rush Hour variety), with generic and legacy
-    // fallbacks so a missing livery never blocks the spawn.
+    // FSLTL title follows the actual type + airline of this
+    // aircraft, with generic and legacy fallbacks so a missing
+    // livery never blocks an operational spawn. Catalog test
+    // spawns (Test 176) set ExactSpawnTitle and get no fallback.
     private string[] AircraftTitles()
     {
+        if (!string.IsNullOrWhiteSpace(ExactSpawnTitle))
+            return new[] { ExactSpawnTitle.Trim() };
         var type = Profile.Type.IcaoType;
         var airline = Identity?.AirlineIcao ?? Profile.Type.Airline;
         var titles = new List<string>();

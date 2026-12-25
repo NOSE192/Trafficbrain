@@ -285,11 +285,6 @@ public partial class ProgramH4
             }
             var status = state switch
             {
-                // Rush Hour aircraft show their own timetable
-                // state (pushback soon / boarding / delayed...).
-                "Parked" or "Complete" when
-                    !string.IsNullOrEmpty(m.ScheduleNote) =>
-                    m.ScheduleNote!,
                 "Parked" => $"PARQUEO {stand}",
                 "TaxiOut" => "RODANDO",
                 "HoldingShort" => "EN ESPERA",

@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 174;
+    private const int TestNumber = 176;
 
     private static SimConnectClient? _simConnect;
     // Test 173: last read-only GSX snapshot of the USER aircraft
@@ -53,10 +53,6 @@ public partial class ProgramH4
     internal static bool _flightCardVisible;
     private static readonly List<AircraftManager> _fleet = new();
     private static readonly AircraftCodeEngine _codeEngine = new();
-    // Test 174 Rush Hour: profile queued for the next GATE/LANDING
-    // spawn, and a generation counter so Reset cancels the wave.
-    private static AircraftInstance? _rushProfile;
-    private static int _rushGeneration;
     private static int _selectedAircraft;
     private static int _nextRequestOffset;
     private static (double Lat, double Lon)? _userPosition;
@@ -264,7 +260,7 @@ public partial class ProgramH4
                         AppDomain.CurrentDomain.BaseDirectory,
                         // v153: new roles (ACU/ASU/cobus/ULD/
                         // chocks) force a fresh GSX scan.
-                        "ground-vehicles-cache-v174.json")));
+                        "ground-vehicles-cache-v176.json")));
             var firstManager = new AircraftManager(
                 loggerFactory.CreateLogger<AircraftManager>(), _simConnect, _nextRequestOffset);
             _nextRequestOffset += 10;
@@ -301,17 +297,32 @@ public partial class ProgramH4
                     var fleet = _fleet.ToArray();
                     for (var i = 0; i < fleet.Length; i++)
                         fleet[i].GroundPriority = i;
-                    foreach (var m in fleet)
-                        m.SetTraffic(fleet
-                            .Select((o, idx) => (o, idx))
-                            .Where(x => x.o != m).Select(x =>
-                        {
-                            var pos = x.o.GetPosition();
-                            return new AircraftManager.TrafficSnapshot(
-                                pos.Lat, pos.Lon, x.o.GetState(),
-                                x.o.GetSpeedKts(),
-                                x.o.GetHeading(), x.idx);
-                        }).ToList());
+                    // Test 176 (folded from the prepared 175
+                    // audit): build each traffic snapshot once
+                    // and share it. The old per-aircraft LINQ
+                    // rebuilt n*(n-1) snapshots with locks and
+                    // closures on every visual frame, which the
+                    // FSLTL catalog makes easy to reach.
+                    var snapshots = new AircraftManager
+                        .TrafficSnapshot[fleet.Length];
+                    for (var i = 0; i < fleet.Length; i++)
+                    {
+                        var pos = fleet[i].GetPosition();
+                        snapshots[i] = new AircraftManager
+                            .TrafficSnapshot(pos.Lat, pos.Lon,
+                                fleet[i].GetState(),
+                                fleet[i].GetSpeedKts(),
+                                fleet[i].GetHeading(), i);
+                    }
+                    for (var i = 0; i < fleet.Length; i++)
+                    {
+                        var traffic = new List<AircraftManager
+                            .TrafficSnapshot>(
+                                Math.Max(0, fleet.Length - 1));
+                        for (var j = 0; j < fleet.Length; j++)
+                            if (j != i) traffic.Add(snapshots[j]);
+                        fleet[i].SetTraffic(traffic);
+                    }
                     foreach (var m in fleet)
                         m.UpdateKinematics(simTime);
                     _simConnect.UpdateFireTrucks(simTime);
@@ -549,13 +560,6 @@ public partial class ProgramH4
             phaseRow.Children.Add(sit1Button);
             phaseRow.Children.Add(sit2Button);
             phaseRow.Children.Add(sit3Button);
-            var rushNoAtcButton = MakeButton("🔥 RUSH HOUR sin ATC");
-            rushNoAtcButton.Width = 150;
-            var rushAtcButton = MakeButton("🔥 RUSH HOUR con ATC");
-            rushAtcButton.Width = 150;
-            rushNoAtcButton.IsEnabled = rushAtcButton.IsEnabled = false;
-            phaseRow.Children.Add(rushNoAtcButton);
-            phaseRow.Children.Add(rushAtcButton);
             var rtoButton = MakeButton("🛑 RTO (abortar)");
             rtoButton.Click += (s, e) =>
                 _aircraftManager?.RequestRejectedTakeoff();
@@ -822,6 +826,205 @@ public partial class ProgramH4
             foreach (var r in _runwayEnds)
                 runwayCombo.Items.Add(
                     $"RWY {RunwayDesignator(r)}  hdg {r.Heading:F0}");
+
+
+            // -------------------------------------- FSLTL CATALOG
+            // Test 176 (Jon): Rush Hour is gone. First thing in
+            // the test panel: one toggle button per FSLTL type,
+            // and an airlines button whose 114 operators open
+            // only that airline's FSLTL variants (206 combos
+            // from airlinetypes.json). Click = spawn parked at
+            // a compatible free stand; click again = despawn
+            // that exact aircraft. No AIG / FS Traffic titles.
+            var catalogTitle = new TextBlock
+            {
+                Text = "FSLTL — AVIONES Y AEROLÍNEAS (clic = spawn, " +
+                       "clic otra vez = despawn)",
+                FontSize = 12, FontWeight = FontWeights.Bold,
+                Foreground = UiAccent,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 10, 0, 6)
+            };
+            var catalogSearch = new TextBox
+            {
+                Width = 340, Margin = new Thickness(0, 0, 0, 6),
+                ToolTip = "Buscar tipo, modelo, aerolínea o código"
+            };
+            var catalogModeRow = new WrapPanel();
+            var catalogTypesButton = MakeButton(
+                $"✈ Aviones FSLTL ({FsltlCatalog.Types.Count})");
+            catalogTypesButton.Width = 168;
+            var catalogAirlinesButton = MakeButton(
+                "🏢 Aerolíneas (" +
+                $"{FsltlCatalog.AirlineVariants.Count})");
+            catalogAirlinesButton.Width = 168;
+            catalogModeRow.Children.Add(catalogTypesButton);
+            catalogModeRow.Children.Add(catalogAirlinesButton);
+            var catalogStatus = new TextBlock
+            {
+                Text = "Solo FSLTL. El avión aparece aparcado en " +
+                       "un stand libre compatible con su tamaño/rol.",
+                FontSize = 11, TextWrapping = TextWrapping.Wrap,
+                Foreground = UiMuted,
+                Margin = new Thickness(0, 2, 0, 6)
+            };
+            var catalogTypePanel = new WrapPanel();
+            var catalogAirlinePanel = new WrapPanel();
+            var catalogVariantTitle = new TextBlock
+            {
+                Text = "", FontSize = 12,
+                FontWeight = FontWeights.Bold,
+                Foreground = UiAccent,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 8, 0, 6),
+                Visibility = Visibility.Collapsed
+            };
+            var catalogVariantPanel = new WrapPanel();
+            ScrollViewer CatalogScroll(WrapPanel panel,
+                double height) => new()
+            {
+                Content = panel, Height = height, Width = 348,
+                VerticalScrollBarVisibility =
+                    ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility =
+                    ScrollBarVisibility.Disabled,
+                Margin = new Thickness(0, 0, 0, 6)
+            };
+            var catalogTypeScroll =
+                CatalogScroll(catalogTypePanel, 230);
+            var catalogAirlineScroll =
+                CatalogScroll(catalogAirlinePanel, 230);
+            catalogAirlineScroll.Visibility = Visibility.Collapsed;
+            var catalogVariantScroll =
+                CatalogScroll(catalogVariantPanel, 170);
+            catalogVariantScroll.Visibility = Visibility.Collapsed;
+
+            var catalogSpawned =
+                new Dictionary<string, AircraftManager>();
+            var catalogButtons = new Dictionary<string,
+                (Button Button, string Label)>();
+            var catalogSearchable =
+                new List<(Button Button, string Text)>();
+            void RefreshCatalogButtons()
+            {
+                foreach (var (key, entry) in catalogButtons)
+                    entry.Button.Content =
+                        catalogSpawned.ContainsKey(key)
+                            ? "✓ " + entry.Label : entry.Label;
+                catalogStatus.Text =
+                    $"Solo FSLTL · spawneados del catálogo: " +
+                    $"{catalogSpawned.Count}. Clic otra vez en " +
+                    "un botón ✓ para despawnear ese avión.";
+            }
+            void ApplyCatalogSearch()
+            {
+                var q = catalogSearch.Text.Trim();
+                foreach (var (button, text) in catalogSearchable)
+                    button.Visibility = q.Length == 0 ||
+                        text.Contains(q,
+                            StringComparison.OrdinalIgnoreCase)
+                        ? Visibility.Visible
+                        : Visibility.Collapsed;
+            }
+            catalogSearch.TextChanged += (s2, e2) =>
+                ApplyCatalogSearch();
+            Button CatalogButton(string label, double width,
+                string searchText)
+            {
+                var b = new Button
+                {
+                    Content = label, Width = width, Height = 34,
+                    Margin = new Thickness(0, 0, 6, 6),
+                    ToolTip = searchText
+                };
+                catalogSearchable.Add((b, searchText));
+                return b;
+            }
+            foreach (var type in FsltlCatalog.Types)
+            {
+                var captured = type;
+                var label = $"{type.IcaoType} · {type.Model}";
+                var b = CatalogButton(label, 168,
+                    $"{label} {FsltlCatalog.Title(type.IcaoType, null)}");
+                var key = "TYPE:" + type.IcaoType;
+                catalogButtons[key] = (b, label);
+                b.Click += (s2, e2) => ToggleCatalogSpawn(key,
+                    captured.IcaoType, null);
+                catalogTypePanel.Children.Add(b);
+            }
+            void ShowCatalogAirline(string airline)
+            {
+                var staleVariantButtons = catalogVariantPanel
+                    .Children.OfType<Button>().ToHashSet();
+                catalogVariantPanel.Children.Clear();
+                catalogSearchable.RemoveAll(x =>
+                    staleVariantButtons.Contains(x.Button));
+                foreach (var key in catalogButtons.Keys
+                             .Where(k => k.StartsWith("VAR:"))
+                             .ToList())
+                    catalogButtons.Remove(key);
+                var name = ShellAirlineTiles.AirlineName(airline);
+                catalogVariantTitle.Text =
+                    $"{airline} · {name} — variantes FSLTL";
+                catalogVariantTitle.Visibility = Visibility.Visible;
+                catalogVariantScroll.Visibility = Visibility.Visible;
+                foreach (var (type, count) in
+                         FsltlCatalog.AirlineVariants[airline]
+                             .OrderBy(v => v.Type))
+                {
+                    var capturedType = type;
+                    var model = FsltlCatalog.TypeProfile(type).Model;
+                    var label = $"{type} · {model} ×{count}";
+                    var b = CatalogButton(label, 168,
+                        $"{airline} {name} {label} " +
+                        FsltlCatalog.Title(type, airline));
+                    var key = $"VAR:{airline}:{type}";
+                    catalogButtons[key] = (b, label);
+                    b.Click += (s2, e2) => ToggleCatalogSpawn(
+                        key, capturedType, airline);
+                    catalogVariantPanel.Children.Add(b);
+                }
+                RefreshCatalogButtons();
+                ApplyCatalogSearch();
+            }
+            foreach (var airline in FsltlCatalog.AirlineVariants
+                         .Keys.OrderBy(a => a))
+            {
+                var captured = airline;
+                var name = ShellAirlineTiles.AirlineName(airline);
+                var variants = FsltlCatalog
+                    .AirlineVariants[airline].Length;
+                var label = $"{airline} · {name}";
+                var b = CatalogButton(label, 168,
+                    $"{label} {variants} variantes FSLTL");
+                b.Click += (s2, e2) => ShowCatalogAirline(captured);
+                catalogAirlinePanel.Children.Add(b);
+            }
+            catalogTypesButton.Click += (s2, e2) =>
+            {
+                catalogTypeScroll.Visibility = Visibility.Visible;
+                catalogAirlineScroll.Visibility =
+                    Visibility.Collapsed;
+                catalogVariantTitle.Visibility =
+                    Visibility.Collapsed;
+                catalogVariantScroll.Visibility =
+                    Visibility.Collapsed;
+            };
+            catalogAirlinesButton.Click += (s2, e2) =>
+            {
+                catalogTypeScroll.Visibility =
+                    Visibility.Collapsed;
+                catalogAirlineScroll.Visibility =
+                    Visibility.Visible;
+            };
+            leftPanel.Children.Add(catalogTitle);
+            leftPanel.Children.Add(catalogSearch);
+            leftPanel.Children.Add(catalogModeRow);
+            leftPanel.Children.Add(catalogStatus);
+            leftPanel.Children.Add(catalogTypeScroll);
+            leftPanel.Children.Add(catalogAirlineScroll);
+            leftPanel.Children.Add(catalogVariantTitle);
+            leftPanel.Children.Add(catalogVariantScroll);
 
             leftPanel.Children.Add(phaseRow);
             leftPanel.Children.Add(controlRow);
@@ -1271,8 +1474,6 @@ public partial class ProgramH4
                 spawnStandButton.IsEnabled = true;
                 spawnTaxiwayButton.IsEnabled = true;
                 spawnRunwayButton.IsEnabled = true;
-                rushNoAtcButton.IsEnabled = true;
-                rushAtcButton.IsEnabled = true;
             }
 
             void EnsureDefinitionsRegistered()
@@ -1355,8 +1556,6 @@ public partial class ProgramH4
                         m.OnConnectionLost();
                     _groundHandling?.ClearAll();
                     _pendingStarts.Clear();
-                    _rushGeneration++;
-                    _rushProfile = null;
                     _completionAt = null;
                     _phaseRunning = false;
                     _phase = Phase.None;
@@ -1397,6 +1596,8 @@ public partial class ProgramH4
                         foreach (var dot in _trafficMarkers.Values)
                             _worldLayer?.Children.Remove(dot);
                         _trafficMarkers.Clear();
+                        catalogSpawned.Clear();
+                        RefreshCatalogButtons();
                         statusText.Text =
                             "MSFS desconectado. Esperando reconexión…";
                     });
@@ -1582,18 +1783,18 @@ public partial class ProgramH4
             }
 
             // ------------------------------------------- STATIC SPAWN
-            AircraftManager? SpawnStatic(double lat, double lon, double heading, string where)
+            AircraftManager? SpawnStatic(double lat, double lon,
+                double heading, string where,
+                AircraftInstance? profile = null,
+                string? exactTitle = null)
             {
                 if (_simConnect == null) return null;
                 var manager = new AircraftManager(
                     loggerFactory.CreateLogger<AircraftManager>(), _simConnect,
                     _nextRequestOffset);
                 _nextRequestOffset += 10;
-                if (_rushProfile != null)
-                {
-                    manager.Profile = _rushProfile;
-                    _rushProfile = null;
-                }
+                if (profile != null) manager.Profile = profile;
+                manager.ExactSpawnTitle = exactTitle;
                 manager.Identity = _codeEngine.Reserve(manager.Profile.Type);
                 manager.Callsign = manager.Identity.Callsign;
                 Log.Information("🪪 Identidad {Identity}", manager.Identity.Summary);
@@ -1623,30 +1824,141 @@ public partial class ProgramH4
                 return manager;
             }
 
+            // One removal path for Delete selected and for a
+            // catalog toggle-off: despawn, map marker/label,
+            // identity release, fleet/list and catalog state
+            // can never drift apart.
+            void RemoveFleetManager(AircraftManager manager,
+                string reason)
+            {
+                var idx = _fleet.IndexOf(manager);
+                if (idx < 0) return;
+                manager.Despawn();
+                if (_fleetMarkers.TryGetValue(manager, out var dot))
+                {
+                    _worldLayer?.Children.Remove(dot);
+                    _fleetMarkers.Remove(manager);
+                }
+                if (_iconLabels.TryGetValue(manager, out var lbl))
+                {
+                    _worldLayer?.Children.Remove(lbl);
+                    _iconLabels.Remove(manager);
+                }
+                foreach (var key in catalogSpawned
+                             .Where(kv => kv.Value == manager)
+                             .Select(kv => kv.Key).ToList())
+                    catalogSpawned.Remove(key);
+                statusText.Text +=
+                    $"\n\n{manager.Callsign} despawneado ({reason}).";
+                Log.Information(
+                    "🗑 {Callsign} despawneado ({Reason})",
+                    manager.Callsign, reason);
+                _codeEngine.Release(manager.Identity);
+                _fleet.RemoveAt(idx);
+                if (idx < fleetList.Items.Count)
+                    fleetList.Items.RemoveAt(idx);
+                _selectedAircraft = Math.Max(0,
+                    Math.Min(idx, _fleet.Count - 1));
+                if (_fleet.Count > 0)
+                    fleetList.SelectedIndex = _selectedAircraft;
+                RefreshCatalogButtons();
+            }
+
+            // Test 176 FSLTL catalog toggle. Spawn parked at
+            // the best compatible free stand (role + wingspan
+            // + radius via StandAllocator), never on Jon's own
+            // stand and never on a fresh external-traffic
+            // position. Exact FSLTL title only.
+            void ToggleCatalogSpawn(string key, string type,
+                string? airline)
+            {
+                if (catalogSpawned.TryGetValue(key, out var existing))
+                {
+                    RemoveFleetManager(existing, "catálogo FSLTL");
+                    return;
+                }
+                var title = FsltlCatalog.Title(type, airline);
+                if (_parkings == null || _taxiGraph == null)
+                {
+                    catalogStatus.Text =
+                        "Espera al layout del aeropuerto para " +
+                        $"spawnear {title}.";
+                    statusText.Text +=
+                        $"\n\n✈ {title}: espera al layout MSFS.";
+                    return;
+                }
+                var instance = FsltlCatalog.Instance(type, airline);
+                bool StandBlocked(Parking stand)
+                {
+                    if (_userPosition is { } user &&
+                        PreparedTaxiGraph.DistanceMeters(
+                            user.Lat, user.Lon,
+                            stand.Latitude, stand.Longitude) < 60)
+                        return true;
+                    lock (_simTraffic)
+                        return _simTraffic.Values.Any(t =>
+                            t.Info.OnGround &&
+                            (DateTime.UtcNow - t.Seen)
+                                .TotalSeconds < 15 &&
+                            PreparedTaxiGraph.DistanceMeters(
+                                t.Info.Latitude, t.Info.Longitude,
+                                stand.Latitude,
+                                stand.Longitude) < 60);
+                }
+                Parking? chosen = null;
+                TaxiNode? node = null;
+                foreach (var stand in StandAllocator.RankedStands(
+                             _parkings, instance,
+                             _occupiedParkingIds))
+                {
+                    if (StandBlocked(stand)) continue;
+                    node = _taxiGraph.Nodes.FirstOrDefault(
+                        n => n.ParkingId == stand.ParkingId);
+                    if (node == null) continue;
+                    chosen = stand;
+                    break;
+                }
+                if (chosen == null || node == null)
+                {
+                    catalogStatus.Text =
+                        $"Sin stand libre compatible para {type} " +
+                        $"({instance.Type.Model}) en este " +
+                        "aeropuerto; no se spawnea encima de otro.";
+                    statusText.Text +=
+                        $"\n\n✈ {title}: sin stand libre " +
+                        "compatible (rol/envergadura/ocupación).";
+                    Log.Warning(
+                        "✈ FSLTL {Title}: sin stand libre compatible",
+                        title);
+                    return;
+                }
+                var spawned = SpawnStatic(node.Latitude,
+                    node.Longitude, chosen.Heading,
+                    $"FSLTL {title} en stand " +
+                    StandAllocator.Describe(chosen),
+                    instance, title);
+                if (spawned == null) return;
+                spawned.OriginStand =
+                    StandAllocator.Describe(chosen);
+                ReserveStand(spawned, chosen, atStand: true);
+                catalogSpawned[key] = spawned;
+                RefreshCatalogButtons();
+                catalogStatus.Text =
+                    $"{title} → {spawned.Callsign} en " +
+                    $"{spawned.OriginStand}. Si el título no " +
+                    "está instalado, el log lo dirá y no saldrá " +
+                    "otro modelo en su lugar; clic otra vez " +
+                    "para retirarlo.";
+                Log.Information(
+                    "✈ FSLTL catálogo {Title} {Callsign} stand {Stand}",
+                    title, spawned.Callsign, spawned.OriginStand);
+            }
+
             deleteAircraftButton.Click += (s, e) =>
             {
                 var idx = fleetList.SelectedIndex;
                 if (idx < 0 || idx >= _fleet.Count) return;
-                _fleet[idx].Despawn();
-                if (_fleetMarkers.TryGetValue(_fleet[idx], out var dot))
-                {
-                    _worldLayer?.Children.Remove(dot);
-                    _fleetMarkers.Remove(_fleet[idx]);
-                }
-                // Audit 137: the callsign label too, or it floats
-                // on the map forever (stale sweep only walks
-                // _fleetMarkers, which no longer has this aircraft).
-                if (_iconLabels.TryGetValue(_fleet[idx], out var lbl))
-                {
-                    _worldLayer?.Children.Remove(lbl);
-                    _iconLabels.Remove(_fleet[idx]);
-                }
-                statusText.Text += $"\n\n{_fleet[idx].Callsign} deleted.";
-                _codeEngine.Release(_fleet[idx].Identity);
-                _fleet.RemoveAt(idx);
-                fleetList.Items.RemoveAt(idx);
-                _selectedAircraft = Math.Max(0, Math.Min(idx, _fleet.Count - 1));
-                if (_fleet.Count > 0) fleetList.SelectedIndex = _selectedAircraft;
+                RemoveFleetManager(_fleet[idx], "Delete selected");
             };
 
             spawnStandButton.Click += (s, e) =>
@@ -1718,172 +2030,12 @@ public partial class ProgramH4
                 Click(patternButton);
                 ScheduleStart(() => Click(patternButton), 45);
             };
-            void StartRushHour(bool withAtc)
-            {
-                if (_taxiGraph == null || _parkings == null ||
-                    _runwayEnds.Count == 0)
-                {
-                    statusText.Text += "\n\nRUSH HOUR: espera al layout del aeropuerto.";
-                    return;
-                }
-                var usable = _parkings.Count(pk =>
-                    StandAllocator.Classify(pk.Type) is
-                        StandAllocator.StandKind.GateSmall or
-                        StandAllocator.StandKind.GateMedium or
-                        StandAllocator.StandKind.GateHeavy or
-                        StandAllocator.StandKind.GateExtra);
-                var runwayLength = _runwayEnds.Max(r => r.Length);
-                var (target, slots) = RushHourEngine.Plan(
-                    usable, _occupiedParkingIds.Count,
-                    runwayLength, withAtc);
-                var generation = ++_rushGeneration;
-                Log.Information(
-                    "🔥 RUSH HOUR {Mode}: {Usable} stands útiles, objetivo 70%={Target} (tope {Cap}), {Slots} aviones en oleada",
-                    withAtc ? "con ATC" : "sin ATC", usable, target,
-                    RushHourEngine.MaxAircraft, slots.Count);
-                statusText.Text +=
-                    $"\n\n🔥 RUSH HOUR {(withAtc ? "con ATC" : "sin ATC")}: " +
-                    $"{slots.Count} aviones a destiempo (pushback cercano, " +
-                    $"embarque, turnaround, retrasados, llegadas), " +
-                    $"objetivo {target}/{usable} stands (70%).";
-                // Each Rush aircraft lives on its own timetable
-                // clock: scheduled time, delay and phase differ
-                // per aircraft and show on the board.
-                var rushPlaces = (_nearbyAirports ?? new())
-                    .Select(a => a.Ident)
-                    .Where(i => i != _airportIdent).ToList();
-                var rushPlaceIndex = 0;
-                void ApplyRushSchedule(AircraftManager m, RushSlot slot)
-                {
-                    var now = DateTime.Now;
-                    var place = rushPlaces.Count > 0
-                        ? rushPlaces[rushPlaceIndex++ % rushPlaces.Count]
-                        : "CIRCUITO LOCAL";
-                    var flight = TimeSpan.FromMinutes(
-                        65 + Math.Abs(m.Callsign.GetHashCode()) % 150);
-                    m.ScheduleNote = slot.Label;
-                    if (slot.Kind == RushKind.Arrival)
-                    {
-                        m.RouteFrom = place;
-                        m.RouteTo = _airportIdent;
-                        m.ArrivalTime = now.AddMinutes(
-                            slot.ScheduleOffsetMinutes);
-                        m.DepartureTime = m.ArrivalTime - flight;
-                    }
-                    else
-                    {
-                        m.RouteFrom = _airportIdent;
-                        m.RouteTo = place;
-                        m.DepartureTime = now.AddMinutes(
-                            slot.ScheduleOffsetMinutes);
-                        m.ArrivalTime = m.DepartureTime + flight;
-                    }
-                    Log.Information(
-                        "🔥 Rush horario {Callsign}: {Label}, " +
-                        "programado {When:HH:mm}, retraso {Delay} min, " +
-                        "turnaround {Progress:P0}",
-                        m.Callsign, slot.Label,
-                        slot.Kind == RushKind.Arrival
-                            ? m.ArrivalTime : m.DepartureTime,
-                        slot.DelayMinutes, slot.TurnaroundProgress);
-                }
-                void StartRushTurnaround(AircraftManager m,
-                    RushSlot slot, int attempt)
-                {
-                    if (generation != _rushGeneration ||
-                        _groundHandling == null) return;
-                    var ok = _groundHandling.StartFullTurnaround(m,
-                        StandHasJetway(m),
-                        _simEnvReceived ? _simTemperatureC : null,
-                        _simPrecipState);
-                    if (ok)
-                    {
-                        Log.Information(
-                            "🔥 Rush turnaround {Callsign} ({Label})",
-                            m.Callsign, slot.Label);
-                        return;
-                    }
-                    // Object may not exist in the sim yet: retry
-                    // for ~40 s instead of dropping the phase.
-                    if (attempt < 10)
-                        ScheduleStart(() => StartRushTurnaround(
-                            m, slot, attempt + 1), 4, m);
-                }
-                foreach (var slot in slots)
-                {
-                    var captured = slot;
-                    ScheduleStart(() =>
-                    {
-                        if (generation != _rushGeneration) return;
-                        _rushProfile = captured.Aircraft;
-                        Log.Information(
-                            "🔥 Rush {Kind} {Label}: {Type} {Airline} en +{Delay:F0}s",
-                            captured.Kind, captured.Label,
-                            captured.Aircraft.Type.IcaoType,
-                            captured.Aircraft.Type.Airline,
-                            captured.DelaySeconds);
-                        if (captured.Kind != RushKind.Parked)
-                        {
-                            var before = _fleet.Count;
-                            Click(captured.Kind == RushKind.Departure
-                                ? patternButton : landingGateButton);
-                            foreach (var m in _fleet.Skip(before))
-                                ApplyRushSchedule(m, captured);
-                        }
-                        else
-                        {
-                            // Parked: smallest sufficient free stand.
-                            var stand = StandAllocator.RankedStands(
-                                    _parkings, captured.Aircraft,
-                                    _occupiedParkingIds)
-                                .FirstOrDefault();
-                            var node = stand == null ? null
-                                : _taxiGraph.Nodes.FirstOrDefault(
-                                    n => n.ParkingId == stand.ParkingId);
-                            if (stand == null || node == null)
-                            {
-                                _rushProfile = null;
-                                Log.Warning("🔥 Rush parked sin stand compatible para {Type}",
-                                    captured.Aircraft.Type.IcaoType);
-                                return;
-                            }
-                            var spawned = SpawnStatic(node.Latitude,
-                                node.Longitude, stand.Heading,
-                                $"rush stand {StandAllocator.Describe(stand)}");
-                            if (spawned != null)
-                            {
-                                ReserveStand(spawned, stand, true);
-                                spawned.OriginStand =
-                                    StandAllocator.Describe(stand);
-                                ApplyRushSchedule(spawned, captured);
-                                // Active phases get real services,
-                                // staggered per aircraft; a long
-                                // layover just sits on its clock.
-                                if (captured.TurnaroundStartSeconds >= 0)
-                                    ScheduleStart(() =>
-                                        StartRushTurnaround(spawned,
-                                            captured, 0),
-                                        captured.TurnaroundStartSeconds,
-                                        spawned);
-                            }
-                        }
-                        _rushProfile = null;
-                    }, captured.DelaySeconds);
-                }
-            }
-            rushNoAtcButton.Click += (s, e) => StartRushHour(false);
-            rushAtcButton.Click += (s, e) => StartRushHour(true);
             AircraftManager NewFleetManager()
             {
                 var manager = new AircraftManager(
                     loggerFactory.CreateLogger<AircraftManager>(),
                     _simConnect, _nextRequestOffset);
                 _nextRequestOffset += 10;
-                if (_rushProfile != null)
-                {
-                    manager.Profile = _rushProfile;
-                    _rushProfile = null;
-                }
                 manager.Identity = _codeEngine.Reserve(manager.Profile.Type);
                 manager.Callsign = manager.Identity.Callsign;
                 Log.Information("🪪 Identidad {Identity}", manager.Identity.Summary);
@@ -1912,7 +2064,7 @@ public partial class ProgramH4
                 // This flight's aircraft and load: every GATE->GATE
                 // weighs different, so VR, VAPP, acceleration, climb
                 // and gust response differ too.
-                var aircraft = _rushProfile ?? new AircraftInstance(
+                var aircraft = new AircraftInstance(
                     AircraftTypeProfile.A320Neo,
                     FlightLoad.Random(AircraftTypeProfile.A320Neo,
                                       new Random(), sectorKm: 300));
@@ -2273,7 +2425,7 @@ public partial class ProgramH4
                     statusText.Text += "\n\nNo runways from MSFS yet; wait for the facility layout.";
                     return;
                 }
-                var aircraft = _rushProfile ?? new AircraftInstance(
+                var aircraft = new AircraftInstance(
                     AircraftTypeProfile.A320Neo,
                     FlightLoad.Random(AircraftTypeProfile.A320Neo,
                                       new Random(), 800));
@@ -2349,8 +2501,8 @@ public partial class ProgramH4
                 _phase = Phase.None;
                 _paused = false;
                 _pendingStarts.Clear();
-                _rushGeneration++;
-                _rushProfile = null;
+                catalogSpawned.Clear();
+                RefreshCatalogButtons();
                 _completionAt = null;
                 ClearRoute();
                 CentreMapOn(_originLat, _originLon, pixelsPerMeter: 0.05);

@@ -1021,6 +1021,12 @@ internal static class ShellAirlineTiles
         return brush;
     }
 
+    /// Full display name for an operator code (Test 176 FSLTL
+    /// airline buttons); the code itself when unknown.
+    public static string AirlineName(string icao) =>
+        Names.TryGetValue(icao.ToUpperInvariant(), out var name)
+            ? name : icao.ToUpperInvariant();
+
     public static Border Tile(string callsign)
     {
         var prefix = PrefixOf(callsign);

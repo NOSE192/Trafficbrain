@@ -831,9 +831,6 @@ public partial class ProgramH4
             var (_, label) = ShellPhase.Describe(state);
             var status = state switch
             {
-                "Parked" or "Complete" when
-                    !string.IsNullOrEmpty(m.ScheduleNote) =>
-                    m.ScheduleNote!,
                 "Parked" or "Complete" => "EN ESCALA · SERVICIOS",
                 "Pushback" => "EN PUSHBACK",
                 "TaxiOut" or "HoldingShort" or "LineUp" =>

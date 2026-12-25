@@ -244,9 +244,17 @@ public sealed class AircraftCodeEngine
     private static Airline AirlineFor(AircraftTypeProfile type,
         int rotation)
     {
-        if (Airlines.TryGetValue(type.Airline?.Trim() ?? "",
-                out var named))
+        var requested = type.Airline?.Trim().ToUpperInvariant() ?? "";
+        if (Airlines.TryGetValue(requested, out var named))
             return named;
+        // Test 176: an explicitly chosen FSLTL airline outside
+        // the 28-carrier table keeps its own ICAO prefix (logo,
+        // callsign and livery agree) instead of rotating into a
+        // different carrier. Name/radio fall back to the code
+        // until the full 114-airline table is wired here.
+        if (requested.Length == 3 && requested != "ZZZ")
+            return new Airline(requested, "--", requested,
+                requested, "");
         var narrowAirbus = type.IcaoType.ToUpperInvariant() is
             "A318" or "A319" or "A320" or "A321" or "A20N" or
             "A21N";
