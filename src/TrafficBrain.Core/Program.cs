@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 176;
+    private const int TestNumber = 177;
 
     private static SimConnectClient? _simConnect;
     // Test 173: last read-only GSX snapshot of the USER aircraft
@@ -260,7 +260,7 @@ public partial class ProgramH4
                         AppDomain.CurrentDomain.BaseDirectory,
                         // v153: new roles (ACU/ASU/cobus/ULD/
                         // chocks) force a fresh GSX scan.
-                        "ground-vehicles-cache-v176.json")));
+                        "ground-vehicles-cache-v177.json")));
             var firstManager = new AircraftManager(
                 loggerFactory.CreateLogger<AircraftManager>(), _simConnect, _nextRequestOffset);
             _nextRequestOffset += 10;
@@ -828,6 +828,18 @@ public partial class ProgramH4
                     $"RWY {RunwayDesignator(r)}  hdg {r.Heading:F0}");
 
 
+            // Test 177 fix (CS0165 on Jon's machine): fleetList is
+            // declared before the FSLTL catalog because the catalog
+            // button lambdas call ToggleCatalogSpawn, which reaches
+            // fleetList through SpawnStatic/RemoveFleetManager; a
+            // captured local must be definitely assigned before the
+            // lambda that (transitively) uses it is created. The
+            // SelectionChanged handler and panel insertion stay at
+            // their original place further down.
+            var fleetList = new ListBox { Height = 90, Width = 340, Margin = new Thickness(0, 0, 0, 6) };
+            fleetList.Items.Add(_fleet.Count > 0 ? _fleet[0].Callsign : "TBR001");
+            fleetList.SelectedIndex = 0;
+
             // -------------------------------------- FSLTL CATALOG
             // Test 176 (Jon): Rush Hour is gone. First thing in
             // the test panel: one toggle button per FSLTL type,
@@ -1069,9 +1081,8 @@ public partial class ProgramH4
                 FontSize = 11, TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 8, 0, 6)
             };
-            var fleetList = new ListBox { Height = 90, Width = 340, Margin = new Thickness(0, 0, 0, 6) };
-            fleetList.Items.Add(_fleet.Count > 0 ? _fleet[0].Callsign : "TBR001");
-            fleetList.SelectedIndex = 0;
+            // fleetList itself is declared above the FSLTL catalog
+            // (Test 177 CS0165 fix); handler + panel order unchanged.
             fleetList.SelectionChanged += (s2, e2) =>
             {
                 if (fleetList.SelectedIndex >= 0)
