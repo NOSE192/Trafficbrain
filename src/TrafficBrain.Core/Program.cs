@@ -41,9 +41,13 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 170;
+    private const int TestNumber = 173;
 
     private static SimConnectClient? _simConnect;
+    // Test 173: last read-only GSX snapshot of the USER aircraft
+    // (L:FSDT_GSX_*). UI readout only; never a proxy for the AI
+    // fleet's own visible turnaround.
+    private static GsxServiceSnapshot? _gsxSnapshot;
     private static GroundHandlingManager? _groundHandling;
     // Flight card (Test 149): shown on map click / traffic pick.
     internal static bool _flightCardVisible;
@@ -256,12 +260,13 @@ public partial class ProgramH4
                         AppDomain.CurrentDomain.BaseDirectory,
                         // v153: new roles (ACU/ASU/cobus/ULD/
                         // chocks) force a fresh GSX scan.
-                        "ground-vehicles-cache-v170.json")));
+                        "ground-vehicles-cache-v173.json")));
             var firstManager = new AircraftManager(
                 loggerFactory.CreateLogger<AircraftManager>(), _simConnect, _nextRequestOffset);
             _nextRequestOffset += 10;
             firstManager.Identity = _codeEngine.Reserve(firstManager.Profile.Type);
             firstManager.Callsign = firstManager.Identity.Callsign;
+            Log.Information("🪪 Identidad {Identity}", firstManager.Identity.Summary);
             firstManager.SetGroundAltitudeFt(_groundAltitudeFt);
             firstManager.AutoTakeoffAfterTaxi = false;
             _fleet.Add(firstManager);
@@ -433,6 +438,9 @@ public partial class ProgramH4
             // spawn that failed never retried. Nothing to do here;
             // the client logs throttled with SendID/Index.
 
+            _simConnect.GsxStateReceived += snapshot =>
+                _gsxSnapshot = snapshot;
+
             _simConnect.Start();
 
             var app = new Application();
@@ -484,6 +492,15 @@ public partial class ProgramH4
                 Text = "Position: --",
                 FontSize = 11,
                 Margin = new Thickness(0, 5, 0, 10)
+            };
+            var gsxReadoutText = new TextBlock
+            {
+                Text = "GSX · avión del usuario: esperando datos reales de GSX…",
+                TextWrapping = TextWrapping.Wrap,
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = UiAccent,
+                Margin = new Thickness(0, 0, 0, 10)
             };
 
             Button MakeButton(string content) => new()
@@ -783,6 +800,7 @@ public partial class ProgramH4
             leftPanel.Children.Add(statusText);
             leftPanel.Children.Add(stateText);
             leftPanel.Children.Add(coordText);
+            leftPanel.Children.Add(gsxReadoutText);
 
             // No runway selector for moving aircraft: GATE->GATE
             // chooses the runway in use itself, like a real airport
@@ -1558,6 +1576,7 @@ public partial class ProgramH4
                 _nextRequestOffset += 10;
                 manager.Identity = _codeEngine.Reserve(manager.Profile.Type);
                 manager.Callsign = manager.Identity.Callsign;
+                Log.Information("🪪 Identidad {Identity}", manager.Identity.Summary);
                 manager.SetGroundAltitudeFt(_groundAltitudeFt);
                 manager.AutoTakeoffAfterTaxi = false;
                 if (_fleet.Count > 0)
@@ -1578,7 +1597,6 @@ public partial class ProgramH4
                 fleetList.SelectedIndex = _selectedAircraft;
                 CentreMapOn(lat, lon, pixelsPerMeter: 0.15);
                 manager.SpawnAtParking(lat, lon, heading);
-                Log.Information("🪪 Identidad {Identity}", manager.Identity?.Summary);
                 statusText.Text += $"\n\n{manager.Callsign} spawned: {where}. " +
                                    "It stays parked; test lights/systems.";
                 resetButton.IsEnabled = true;
@@ -1688,6 +1706,7 @@ public partial class ProgramH4
                 _nextRequestOffset += 10;
                 manager.Identity = _codeEngine.Reserve(manager.Profile.Type);
                 manager.Callsign = manager.Identity.Callsign;
+                Log.Information("🪪 Identidad {Identity}", manager.Identity.Summary);
                 manager.SetGroundAltitudeFt(_groundAltitudeFt);
                 if (_fleet.Count > 0)
                 {
@@ -2264,8 +2283,28 @@ public partial class ProgramH4
             };
 
             var profileTick = 0;
+            var gsxUiTick = 0;
             kinematicTimer.Tick += (s, e) =>
             {
+                // Test 173: real GSX counters/states of Jon's own
+                // aircraft, even with no AI aircraft selected.
+                // Stale (>4 s) shows as no data, never invented.
+                if (++gsxUiTick % 15 == 0)
+                {
+                    var gsx = _gsxSnapshot;
+                    gsxReadoutText.Text = gsx != null &&
+                        DateTime.UtcNow - gsx.ReceivedUtc <
+                            TimeSpan.FromSeconds(4)
+                        ? $"GSX · avión usuario (LVars reales) · objetivo {gsx.PassengerTarget} pax" +
+                          $" · desembarque {gsx.DeboardingTotal} total / {gsx.DeboardingCurrent} en curso" +
+                          $" · embarque {gsx.BoardingTotal} total / {gsx.BoardingCurrent} en curso" +
+                          $"\nEstados GSX: desembarque {gsx.DeboardingState} · catering {gsx.CateringState}" +
+                          $" · fuel {gsx.RefuelingState} · embarque {gsx.BoardingState}" +
+                          $" · salida {gsx.DepartureState} · deicing {gsx.DeicingState}" +
+                          $" · carga {gsx.BoardingCargoPercent:F0}% / descarga {gsx.DeboardingCargoPercent:F0}%"
+                        : "GSX · avión del usuario: sin datos recientes; " +
+                          "no se muestra un recuento inventado.";
+                }
                 if (_aircraftManager == null) return;
                 // Keep the aircraft profile live (~2 Hz), not only on
                 // selection clicks.

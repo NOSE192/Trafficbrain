@@ -173,22 +173,14 @@ public sealed class GroundVehicleCatalog
                 (role != GroundVehicleRole.Passenger ||
                     !m.Title.Contains("SEATED",
                         StringComparison.OrdinalIgnoreCase)) &&
-                (role != GroundVehicleRole.Catering ||
-                    ctx.ExitAltMeters.HasValue) &&
-                (role != GroundVehicleRole.BoardingStairs ||
-                    ctx.ExitAltMeters.HasValue) &&
-                (role != GroundVehicleRole.UldLoader ||
-                    (ctx.ExitAltMeters.HasValue &&
-                     !string.IsNullOrWhiteSpace(ctx.UldCode) &&
-                     ctx.CargoDoorWidthMeters.HasValue)) &&
-                // fuelCapacity is a tank-capacity condition, not
-                // the current fuel load or MTOW-MZFW. Unknown means
-                // do not choose a potentially wrong short/long tanker.
-                (role != GroundVehicleRole.FuelTruck ||
-                    ctx.FuelCapacityKg.HasValue ||
-                    !(m.Conditions ?? Array.Empty<string>()).Any(c =>
-                        c.Contains("fuelCapacity",
-                            StringComparison.OrdinalIgnoreCase))) &&
+                // Test 171: missing profile geometry no longer
+                // vetoes GSX. The manager supplies a logged size
+                // heuristic for exitAlt/fuelCapacity; ULD code /
+                // cargo width stay unknown, so their conditions
+                // evaluate as unknown (deprioritised below via
+                // UnknownConditions), never as a hard no. The
+                // 168 veto left only static native titles with
+                // no cfg animation for catering/stairs/ULD/fuel.
                 ConditionsPass(m, ctx))
                 .ToList();
         // Pin roles to their verified GSX folder when present.
@@ -245,9 +237,32 @@ public sealed class GroundVehicleCatalog
                         StringComparison.OrdinalIgnoreCase))
                     .ToList();
         }
+        // Test 172 (ChatGPT merge, Jon rules kept): complete
+        // assemblies first, never a loose towbar; TugGPU beats
+        // a lone GPU wagon, exact cone caddy beats loose cones,
+        // animated deicing beats a static shell. Native titles
+        // remain appended below as Jon's fallback.
+        gsx = gsx.Where(m =>
+            !(role == GroundVehicleRole.GroundPowerUnit &&
+              ModelText(m).Contains("GPUWAGONTOWBAR"))).ToList();
+        if (role == GroundVehicleRole.ChocksCones &&
+            gsx.Any(m => m.Title.Equals(
+                "FSDT_Traffic_Cone_Caddy",
+                StringComparison.OrdinalIgnoreCase)))
+            gsx = gsx.Where(m => m.Title.Equals(
+                "FSDT_Traffic_Cone_Caddy",
+                StringComparison.OrdinalIgnoreCase)).ToList();
         var ordered = gsx
+            .OrderBy(m => role == GroundVehicleRole.GroundPowerUnit
+                ? (m.CouatlType ?? "").Equals("TugGPU",
+                    StringComparison.OrdinalIgnoreCase) ? 0
+                  : ModelText(m).Contains("GPUWAGON") ? 2 : 1
+                : role == GroundVehicleRole.DeicingTruck
+                ? m.Channels.Any(c => c.Segments.Any(seg =>
+                    !seg.Loop && seg.To > seg.From)) ? 0 : 1
+                : 0)
             // Open/railing wagon BEFORE airline (165 lupa).
-            .OrderBy(m => role == GroundVehicleRole.BaggageCart
+            .ThenBy(m => role == GroundVehicleRole.BaggageCart
                 ? m.Title.Contains("Open",
                     StringComparison.OrdinalIgnoreCase) ? 0
                   : m.Title.Contains("Railing",
@@ -275,33 +290,24 @@ public sealed class GroundVehicleCatalog
         return ordered;
     }
 
-    /// Capability gate: does installed GSX cover this role
+    /// Capability report: does installed GSX cover this role
     /// for this aircraft, or must native fallback serve?
+    /// Test 171: diagnostic only (Candidates() no longer vetoes
+    /// GSX for missing profile geometry; the manager logs this
+    /// reason when a native title ends up first).
     public (bool Gsx, string Reason) Capability(
         GroundVehicleRole role,
         GroundVehicleContext? context = null)
     {
         var ctx = context ?? new GroundVehicleContext();
-        // Never select a GSX variant using invented door geometry.
-        // Native MSFS candidates remain available through Candidates().
-        if ((role == GroundVehicleRole.Catering ||
-             role == GroundVehicleRole.BoardingStairs) &&
-            !ctx.ExitAltMeters.HasValue)
-            return (false,
-                "altura real de puerta no disponible en AircraftProfile; nativo");
-        if (role == GroundVehicleRole.UldLoader &&
-            (!ctx.ExitAltMeters.HasValue ||
-             !ctx.CargoDoorWidthMeters.HasValue ||
-             string.IsNullOrWhiteSpace(ctx.UldCode)))
-            return (false,
-                "faltan altura/ancho/ULDCode de bodega; nativo");
         lock (_sync)
         {
             var any = _models.Any(m => m.Role == role &&
                 !IsEditorObject(m.Title));
             if (!any)
                 return (false,
-                    "sin modelo GSX para el rol; nativo");
+                    "sin modelo GSX en catálogo para el rol " +
+                    "(o escaneo GSX aún en curso); nativo");
             if (role == GroundVehicleRole.Catering &&
                 ctx.ExitAltMeters is > 1.457 &&
                 !_models.Any(m => m.Role == role &&
@@ -312,6 +318,12 @@ public sealed class GroundVehicleCatalog
                         StringComparison.OrdinalIgnoreCase)))
                 return (false,
                     "puerta alta sin catering alto GSX; nativo");
+            if (!ctx.ExitAltMeters.HasValue ||
+                !ctx.FuelCapacityKg.HasValue)
+                return (true,
+                    "GSX cubre el rol; geometría de perfil " +
+                    "ausente, variante elegida por heurística " +
+                    "de tamaño logueada (171)");
             return (true, "GSX instalado cubre el rol");
         }
     }
@@ -964,7 +976,8 @@ public sealed class GroundVehicleCatalog
         // Components never spawn alone: tanks, towbar pieces,
         // fuel trailer, luggages, drivers, editor/props.
         if (t is "fueltrailer" or "baggagewagontowbar" or
-                "cargowagontowbar" ||
+                "cargowagontowbar" or "gpuwagontowbar" ||
+            f.Contains("_towbar") ||
             f.Contains("_tank") || f.Contains("luggages") ||
             f.Contains("safedock") || f.Contains("font") ||
             f.Contains("lights") || f.Contains("pointer") ||

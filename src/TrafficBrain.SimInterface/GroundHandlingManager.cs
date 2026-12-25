@@ -49,6 +49,9 @@ public sealed partial class GroundHandlingManager
         public bool Spawned;
         public bool SpawnDiagnosticLogged;
         public bool SpawnFailureLogged;
+        // Test 171: one assembly re-dispatch after a create
+        // failure (root or companion), never a retry loop.
+        public int AssemblyRetries;
         // DriveTowards state (per target): 0/3/4 = merge
         // waypoints aligning onto the dock lane, 1 = final/
         // direct leg, 2 = reversing straight out first.
@@ -240,42 +243,71 @@ public sealed partial class GroundHandlingManager
     private static string KeyOf(AircraftManager m) =>
         m.Callsign + "-" + (m.ObjectId?.ToString() ?? "x");
 
+    // Test 171 diagnostic dedupe: geometry-estimate and
+    // native-first logs once per type/role, never per frame.
+    private readonly HashSet<string> _geometryFallbackLogged =
+        new();
+    private readonly HashSet<GroundVehicleRole>
+        _nativeFirstLogged = new();
+
     /// Couatl condition context from the real flight: gross
-    /// weight in lb (pushback), fuel capacity estimate
-    /// (MTOW-MZFW), door/cargo sill heights from type size
-    /// (stairs/ULD exitAlt), passenger count (bus).
-    private static GroundVehicleContext ContextFor(
-        AircraftManager m)
+    /// weight in lb (pushback), fuel capacity, door/cargo sill
+    /// heights (stairs/ULD exitAlt), passenger count (bus).
+    /// Test 171: profile geometry wins when present; when the
+    /// profile has none (all 78 types today) the pre-168 size
+    /// heuristic estimates it instead of vetoing GSX outright.
+    /// The 168 veto sent catering/stairs/ULD/fuel to static
+    /// native titles with no cfg animation, which looked worse
+    /// than a heuristic-chosen GSX variant. ULD code and cargo
+    /// door width are NOT invented: they stay unknown and the
+    /// catalog only deprioritises conditions it cannot evaluate.
+    private GroundVehicleContext ContextFor(AircraftManager m)
     {
         var type = m.Profile.Type;
         var load = m.Profile.Load;
-        // Door sill geometry is aircraft-profile data, not a
-        // fuselage-length heuristic. If absent, the catalog refuses
-        // to guess a high/low GSX variant and uses native fallback.
-        var exitAlt = type.ServiceDoorSillHeightMeters;
+        var estimatedExitAlt = Math.Clamp(
+            1.1 + type.LengthMeters * 0.058, 1.6, 5.4);
+        var exitAlt = type.ServiceDoorSillHeightMeters ??
+            estimatedExitAlt;
+        var cargoAlt = type.CargoDoorSillHeightMeters ??
+            Math.Clamp(exitAlt - 1.1, 1.2, 4.2);
+        // Tank capacity estimate only for GSX fueler-length
+        // conditions; MTOW-MZFW is not real capacity and is
+        // never shown as such.
+        var fuelCapacity = type.MaxFuelCapacityKg ??
+            Math.Max(1000, type.MaxTakeoffWeightKg -
+                type.MaxZeroFuelWeightKg);
+        if ((type.ServiceDoorSillHeightMeters == null ||
+             type.MaxFuelCapacityKg == null) &&
+            _geometryFallbackLogged.Add(type.IcaoType))
+            _logger.LogWarning(
+                "🧰 Geometría estimada {Type}: perfil sin " +
+                "doorSill/fuelCapacity; heurística pre-168 " +
+                "exitAlt={ExitAlt:F2} m cargoAlt={CargoAlt:F2} m " +
+                "fuelCap~{FuelCap:F0} kg para elegir variante " +
+                "GSX (sin veto a nativo estático)",
+                type.IcaoType, exitAlt, cargoAlt, fuelCapacity);
         return new GroundVehicleContext(
             Cargo: type.Role == AircraftRole.CargoAirliner,
             AircraftWeightLb: (type.OperatingEmptyWeightKg +
                 load.PayloadKg + load.FuelKg) * 2.20462,
-            // GSX fueler length is selected by the aircraft's actual
-            // tank capacity. MTOW-MZFW is not fuel capacity; if the
-            // profile lacks it, keep the condition unknown and let the
-            // native generic fuel truck be the deterministic fallback.
-            FuelCapacityKg: type.MaxFuelCapacityKg,
+            FuelCapacityKg: fuelCapacity,
             ExitAltMeters: exitAlt,
             Passengers: load.Passengers,
-            CargoAltMeters: type.CargoDoorSillHeightMeters,
+            CargoAltMeters: cargoAlt,
             CargoDoorWidthMeters: type.CargoDoorWidthMeters,
             UldCode: type.UldCode);
     }
 
-    private static string[] CandidatesFor(
+    private string[] CandidatesFor(
         AircraftManager m, GroundVehicleRole role)
     {
-        // Callsign prefixes are flight numbers/operators, not a
-        // trustworthy livery ICAO. Use the actual profile field only
-        // when it is already a three-character ICAO code.
-        var airlineValue = m.Profile.Type.Airline?.Trim();
+        // Test 171: ground-service livery follows the reserved
+        // identity airline (same prefix as the callsign/logo),
+        // not the generic profile. Profile field only as a
+        // fallback when it is already a 3-char ICAO code.
+        var airlineValue = m.Identity?.AirlineIcao ??
+            m.Profile.Type.Airline?.Trim();
         var airline = airlineValue is { Length: 3 } &&
             airlineValue.All(char.IsLetterOrDigit)
                 ? airlineValue.ToUpperInvariant() : null;
@@ -289,8 +321,34 @@ public sealed partial class GroundHandlingManager
                 ExitAltMeters = ctx.CargoAltMeters,
                 CargoAltMeters = ctx.CargoAltMeters
             };
-        return GroundVehicleCatalog.Shared.Candidates(role,
-            airline, cargo: ctx.Cargo, context: ctx);
+        var candidates = GroundVehicleCatalog.Shared.Candidates(
+            role, airline, cargo: ctx.Cargo, context: ctx);
+        // Test 171: say WHY a native title leads when it does
+        // (Capability() was dead code). Once per role; the
+        // catalog scan is async, so early calls may still see
+        // native-first while GSX is being scanned.
+        if (candidates.Length > 0 &&
+            GroundVehicleCatalog.Shared.ModelFor(
+                candidates[0])?.Source != "GSX" &&
+            role is GroundVehicleRole.Catering or
+                GroundVehicleRole.BoardingStairs or
+                GroundVehicleRole.UldLoader or
+                GroundVehicleRole.FuelTruck or
+                GroundVehicleRole.CleaningTruck or
+                GroundVehicleRole.LavatoryTruck or
+                GroundVehicleRole.PotableWaterTruck or
+                GroundVehicleRole.DeicingTruck or
+                GroundVehicleRole.Cobus &&
+            _nativeFirstLogged.Add(role))
+        {
+            var (_, reason) = GroundVehicleCatalog.Shared
+                .Capability(role, ctx);
+            _logger.LogWarning(
+                "🧰 {Role}: primer candidato nativo " +
+                "'{Title}' (sin animación cfg); motivo: {Reason}",
+                role, candidates[0], reason);
+        }
+        return candidates;
     }
 
     /// Snapshot for the flight card; null when no turnaround.
@@ -372,7 +430,7 @@ public sealed partial class GroundHandlingManager
 
     /// Test 150 FULL TURNAROUND button: ordered GSX/native
     /// sequence at the gate ending in pushback. Test 153 rules:
-    /// deicing at <=3 C or snow (holdover, immediately before
+    /// deicing at <=-4 C or snow near freezing (holdover, immediately before
     /// pushback), ACU/PCA at >=28 C, ULD loader for span >=45 m
     /// or cargo, ASU on a 5% APU-inop roll. Null temperature =
     /// sim environment not received yet: no weather service is
@@ -404,7 +462,7 @@ public sealed partial class GroundHandlingManager
         }
         var snow = (precipState & 4) != 0;
         var deice = outsideTempC.HasValue &&
-            (outsideTempC.Value <= 3 || snow);
+            (outsideTempC.Value <= -4 || (snow && outsideTempC.Value <= 1));
         var acu = outsideTempC is >= 28;
         var t = BuildTurnaround(key, m, jetway, full: true,
             deicing: deice, acu: acu);
@@ -499,7 +557,7 @@ public sealed partial class GroundHandlingManager
                 var snow = (precipState & 4) != 0;
                 t = BuildTurnaround(key, m, hasJetway(m),
                     deicing: outsideTempC.HasValue &&
-                        (outsideTempC.Value <= 3 || snow),
+                        (outsideTempC.Value <= -4 || (snow && outsideTempC.Value <= 1)),
                     acu: outsideTempC is >= 28);
                 _active[key] = t;
                 _logger.LogInformation(
@@ -1608,10 +1666,18 @@ public sealed partial class GroundHandlingManager
             : GroundVehicleRole.BaggageLoader;
         var loaderName = uld ? "ULD" : "equipaje";
         // Phase 1: passengers disembark before service trucks enter.
+        // Test 171: invisible flow counts 1 pax / 1.2 s, so the
+        // nominal duration must cover 1.2 s/pax even after the
+        // Add() size*jitter scaling (jitter min 0.88): the old
+        // 90+0.55/pax capped ElapsedSec at ~177 s for 158 pax,
+        // PeopleDone froze at 147/158 and the strict 168 sequence
+        // deadlocked the whole turnaround. Tick() also no longer
+        // caps ElapsedSec for people services (the real guard);
+        // WorkDone still requires every person counted.
         Add(1, "Desembarque", $"{load.Passengers} pax",
-            90 + load.Passengers * 0.55);
+            30 + load.Passengers * 1.25);
         t.Services[^1].PeopleTarget = load.Passengers;
-        Add(3, $"Descarga {loaderName}",
+        Add(2, $"Descarga {loaderName}",
             $"{load.BaggageKg:F0} kg equipaje · " +
             $"{load.CargoKg:F0} kg carga",
             120 + load.BaggageKg / 16.0, loaderRole);
@@ -1621,12 +1687,12 @@ public sealed partial class GroundHandlingManager
             // Serial service lanes: catering -> baggage -> fuel ->
             // lavatory -> potable water -> cabin cleaning. Each phase
             // waits for the previous vehicle to be physically gone.
-            Add(2, "Catering", $"{load.CateringKg:F0} kg",
+            Add(3, "Catering", $"{load.CateringKg:F0} kg",
                 120 + load.CateringKg / 4.0,
                 GroundVehicleRole.Catering);
             if (type.WingspanMeters >= 45 ||
                 load.Passengers >= 280)
-                Add(2, "Catering delantero",
+                Add(3, "Catering delantero",
                     "segunda unidad, puerta delantera der.",
                     120 + load.CateringKg / 6.0,
                     GroundVehicleRole.Catering,
@@ -1651,8 +1717,10 @@ public sealed partial class GroundHandlingManager
             $"{load.CargoKg:F0} kg carga",
             120 + load.BaggageKg / 16.0, loaderRole);
         // Phases 8-10: load after cleaning; then boarding and crew.
+        // Same 171 math as disembarkation (boarding a touch
+        // slower): old 120+0.8/pax deadlocked above ~300 pax.
         Add(9, "Embarque", $"{load.Passengers} pax",
-            120 + load.Passengers * 0.8);
+            45 + load.Passengers * 1.3);
         t.Services[^1].PeopleTarget = load.Passengers;
         Add(10, "Crew van", "cambio de tripulación", 75,
             GroundVehicleRole.CrewVan);
@@ -1675,7 +1743,7 @@ public sealed partial class GroundHandlingManager
     }
 
     /// Weather can arrive/change after the turnaround was
-    /// built: add deicing (<=3 C or snow) / ACU (>=28 C) when
+    /// built: add deicing (<=-4 C or snow near freezing) / ACU (>=28 C) when
     /// they become required, drop them while still pending if
     /// the weather clears. Never touches a running service.
     private void EnsureWeatherServices(Turnaround t,
@@ -1684,7 +1752,7 @@ public sealed partial class GroundHandlingManager
         if (outsideTempC == null || t.DeparturePrepStarted)
             return;
         var snow = (precipState & 4) != 0;
-        var deice = outsideTempC.Value <= 3 || snow;
+        var deice = outsideTempC.Value <= -4 || (snow && outsideTempC.Value <= 1);
         var acu = outsideTempC.Value >= 28;
         var size = Math.Clamp(
             t.Aircraft.Profile.Type.LengthMeters / 37.6,
@@ -2310,8 +2378,17 @@ public sealed partial class GroundHandlingManager
                 // in their phase. No percentage: elapsed only
                 // paces the invisible flow; visible passengers
                 // finish by walking (TickPeople).
-                s.ElapsedSec = Math.Min(s.DurationSec,
-                    s.ElapsedSec + dt);
+                // Test 171: people services are NOT capped at
+                // DurationSec. Capping froze the invisible
+                // 1.2 s/pax count below PeopleTarget whenever
+                // duration*jitter < 1.2 s/pax (158 pax: 147/158
+                // forever). Uncapped elapsed only paces counting;
+                // WorkDone still needs PeopleDone >= target, so
+                // nothing completes without people counted.
+                s.ElapsedSec = s.PeopleTarget > 0
+                    ? s.ElapsedSec + dt
+                    : Math.Min(s.DurationSec,
+                        s.ElapsedSec + dt);
                 if (s.WorkDone && !s.Jetway &&
                     s.PeopleTarget == 0)
                     s.Completed = true;
@@ -2637,14 +2714,50 @@ public sealed partial class GroundHandlingManager
         v.AgeSec += dt;
         if (v.Spawned && _sim.GroundVehicleAssemblyFailed(v.Key))
         {
+            // Test 171: one re-dispatch, then blocked for real.
+            // A failed root exhausted its candidates and a
+            // failed companion (trailer/driver/belt) has a
+            // single title, so either way the whole assembly
+            // is removed and re-created once from staging with
+            // a fresh candidate list. Only while DrivingIn:
+            // the vehicle is held at staging until the assembly
+            // exists (VisualSettled), so nothing visible pops.
+            // Service completion rules are untouched: if the
+            // retry also fails, the service stays blocked with
+            // the diagnostic below, never invisibly done.
+            if (v.AssemblyRetries < 1 &&
+                v.Phase == VehiclePhase.DrivingIn)
+            {
+                v.AssemblyRetries++;
+                _logger.LogWarning(
+                    "🧰 SERVICE RETRY {Service} role={Role}: " +
+                    "assembly create failed, re-dispatching " +
+                    "once from staging; diagnostic: {Diagnostic}",
+                    s?.Name ?? v.Role.ToString(), v.Role,
+                    _sim.GroundVehicleDiagnostic(v.Key));
+                _sim.RemoveGroundVehicle(v.Key);
+                _sim.SpawnGroundVehicle(v.Key,
+                    CandidatesFor(t.Aircraft, v.Role),
+                    v.Lat, v.Lon,
+                    t.Aircraft.GroundAltitudeFt, v.HeadingDeg);
+                v.Anim01 = 0;
+                v.SpeedMps = 0;
+                v.GateWaitSec = 0;
+                v.GateTimeoutLogged = false;
+                v.SpawnDiagnosticLogged = false;
+                v.SpawnFailureLogged = false;
+                return;
+            }
             if (!v.SpawnFailureLogged)
             {
                 v.SpawnFailureLogged = true;
                 _logger.LogError(
                     "🧰 SERVICE BLOCKED {Service} role={Role}: " +
-                    "assembly create failed; candidates/title/objectId: {Diagnostic}. " +
+                    "assembly create failed after {Retries} " +
+                    "retry; candidates/title/objectId: {Diagnostic}. " +
                     "No invisible completion or forced drive-off.",
                     s?.Name ?? v.Role.ToString(), v.Role,
+                    v.AssemblyRetries,
                     _sim.GroundVehicleDiagnostic(v.Key));
             }
             v.SpeedMps = 0;

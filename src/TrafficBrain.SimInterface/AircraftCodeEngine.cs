@@ -26,6 +26,12 @@ public sealed class AircraftCodeEngine
     private readonly HashSet<string> _registrations = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<int> _squawks = new();
     private readonly Random _random;
+    // Test 171: rotation cursor for generic profiles, so the
+    // fleet flies under real airline prefixes (logo in the
+    // timetable/flight card, matching GSX livery) instead of
+    // every aircraft being TBR with the logo board vanishing
+    // as soon as a real flight spawned.
+    private int _rotation;
 
     public AircraftCodeEngine(int? seed = null) =>
         _random = seed.HasValue ? new Random(seed.Value) : new Random();
@@ -33,14 +39,20 @@ public sealed class AircraftCodeEngine
     public int LiveCount { get { lock (_sync) return _callsigns.Count; } }
 
     /// Reserve a full identity for a type profile. Airline comes
-    /// from the profile when it names a real carrier; generic
-    /// profiles fly as TrafficBrain (TBR) until fleet wiring
-    /// assigns real airlines.
+    /// from the profile when it names a real carrier. Generic
+    /// profiles (the whole fleet today: A320Neo "Generic")
+    /// rotate through real carriers from the table below
+    /// (Test 171) so callsign prefix, timetable logo and GSX
+    /// ground-service livery agree. The sim aircraft title is
+    /// a fixed candidate list in AircraftManager and does not
+    /// depend on this airline, so spawn/livery title cannot
+    /// break; the model itself stays the generic A20N title
+    /// until fleet wiring assigns real liveries.
     public AircraftIdentity Reserve(AircraftTypeProfile type)
     {
         lock (_sync)
         {
-            var airline = AirlineFor(type.Airline);
+            var airline = AirlineFor(type, _rotation++);
             string callsign, flight;
             do
             {
@@ -95,14 +107,16 @@ public sealed class AircraftCodeEngine
 
     // Squawk: 4 octal digits, never reserved codes
     // (7500 hijack, 7600 radio fail, 7700 emergency, 7000 VFR,
-    // 2000 IFR entry, 1200 VFR US).
+    // 2000 IFR entry, 1200 VFR US, 0000/7777 military
+    // intercept, 7400 lost-link UAS).
     private int Squawk()
     {
         while (true)
         {
             var code = _random.Next(0, 8) * 1000 + _random.Next(0, 8) * 100
                      + _random.Next(0, 8) * 10 + _random.Next(0, 8);
-            if (code is not (7500 or 7600 or 7700 or 7000 or 2000 or 1200))
+            if (code is not (7500 or 7600 or 7700 or 7000 or 2000
+                    or 1200 or 0000 or 7777 or 7400))
                 return code;
         }
     }
@@ -126,7 +140,10 @@ public sealed class AircraftCodeEngine
             "CH" => "HB-" + Letters(3),
             "AT" => "OE-" + Letters(3),
             "BE" => "OO-" + Letters(3),
-            "DK" or "NO" or "SE" => "LN-" + Letters(3),
+            "DK" => "OY-" + Letters(3),
+            "NO" => "LN-" + Letters(3),
+            "SE" => "SE-" + Letters(3),
+            "LU" => "LX-" + Letters(3),
             "FI" => "OH-" + Letters(3),
             "PL" => "SP-" + Letters(3),
             "TR" => "TC-J" + Letters(2),
@@ -202,8 +219,42 @@ public sealed class AircraftCodeEngine
         ["CLX"] = new("CLX", "CV", "Cargolux", "CARGOLUX", "LU"),
     };
 
-    private static Airline AirlineFor(string profileAirline) =>
-        Airlines.TryGetValue(profileAirline?.Trim() ?? "", out var a)
-            ? a
-            : new Airline("TBR", "TB", "TrafficBrain", "TRAFFICBRAIN", "ES");
+    // Rotation pools for generic profiles (Test 171). Airbus
+    // narrowbody types rotate through A320-family operators in
+    // the table; other passenger types through every passenger
+    // carrier; freighters through the cargo carriers. TBR is
+    // gone from live identities: it hid every real logo.
+    private static readonly string[] AirbusNarrowRotation =
+    {
+        "IBE", "VLG", "AEA", "EZY", "BAW", "DLH", "AFR", "SWR",
+        "AUA", "BEL", "TAP", "ITY", "SAS", "FIN", "LOT", "THY",
+        "ACA"
+    };
+    private static readonly string[] PassengerRotation =
+    {
+        "IBE", "VLG", "AEA", "RYR", "EZY", "BAW", "DLH", "AFR",
+        "KLM", "SWR", "AUA", "BEL", "TAP", "ITY", "SAS", "FIN",
+        "LOT", "THY", "UAE", "QTR", "AAL", "DAL", "UAL", "ACA"
+    };
+    private static readonly string[] CargoRotation =
+    {
+        "UPS", "FDX", "GTI", "CLX"
+    };
+
+    private static Airline AirlineFor(AircraftTypeProfile type,
+        int rotation)
+    {
+        if (Airlines.TryGetValue(type.Airline?.Trim() ?? "",
+                out var named))
+            return named;
+        var narrowAirbus = type.IcaoType.ToUpperInvariant() is
+            "A318" or "A319" or "A320" or "A321" or "A20N" or
+            "A21N";
+        var pool = type.Role == AircraftRole.CargoAirliner
+            ? CargoRotation
+            : narrowAirbus
+                ? AirbusNarrowRotation
+                : PassengerRotation;
+        return Airlines[pool[Math.Abs(rotation) % pool.Length]];
+    }
 }

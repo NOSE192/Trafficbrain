@@ -11,6 +11,9 @@ namespace TrafficBrain.Core;
 // stand, progress along the plan and the turnaround checklist.
 internal sealed record ShellFlightCard(
     string Callsign, string Model, string TypeCode,
+    // Test 171: registration + squawk from the reserved
+    // identity, visible next to the airline logo/callsign.
+    string Registration, int Squawk,
     string Status, bool StatusOk,
     string From, string To, string Stand,
     string Departure, string Arrival,
@@ -74,6 +77,10 @@ internal sealed class ShellFlightCardView
             font: ShellTheme.Display));
         titles.Children.Add(ShellTheme.Label(
             $"{c.Model} · {c.TypeCode}", 12, ShellTheme.Ink2));
+        if (c.Registration.Length > 0)
+            titles.Children.Add(ShellTheme.Label(
+                $"Matrícula {c.Registration} · " +
+                $"squawk {c.Squawk:0000}", 12, ShellTheme.Ink2));
         header.Children.Add(titles);
         _body.Children.Add(header);
 

@@ -46,6 +46,8 @@ public class SimConnectClient : IDisposable
         FrameTick = 1,
         ObjectInfo = 2,
         Traffic = 3,
+        // Test 173: GSX Pro public L: variables, read-only.
+        GsxState = 4,
         FacilityAirport = 100
     }
 
@@ -55,6 +57,7 @@ public class SimConnectClient : IDisposable
         FrameTick = 1,
         ObjectInfo = 2,
         Traffic = 3,
+        GsxState = 4,
         FacilityAirport = 100,
         AirportList = 101,
         // Test 145: second Facility channel for flight-plan
@@ -216,6 +219,27 @@ public class SimConnectClient : IDisposable
         public double PrecipState;     // mask: 2 rain, 4 snow
     }
 
+    // Test 173: order MUST match the GsxState definition below.
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct GsxStateData
+    {
+        public double PassengerTarget;
+        public double BoardingCurrent;
+        public double DeboardingCurrent;
+        public double BoardingTotal;
+        public double DeboardingTotal;
+        public double DeboardingState;
+        public double CateringState;
+        public double RefuelingState;
+        public double BoardingState;
+        public double DepartureState;
+        public double DeicingState;
+        public double BoardingCargoActive;
+        public double DeboardingCargoActive;
+        public double BoardingCargoPercent;
+        public double DeboardingCargoPercent;
+    }
+
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
     private struct FrameTickData
     {
@@ -225,6 +249,8 @@ public class SimConnectClient : IDisposable
     public event EventHandler? Connected;
     public event EventHandler? Disconnected;
     public event EventHandler<UserPositionEventArgs>? UserPositionReceived;
+    /// Test 173: GSX LVars of the USER aircraft, read-only.
+    public event Action<GsxServiceSnapshot>? GsxStateReceived;
     public event Action<uint, double, double>? TrafficPositionReceived;
 
     /// Full surveillance picture of one sim aircraft (Test 134):
@@ -382,12 +408,18 @@ public class SimConnectClient : IDisposable
     private double _lastTruckSimTime = -1;
     private bool _truckDefsRegistered;
 
+    // Test 173 (ChatGPT diff, real bug): the old shared
+    // TruckPositionData had SIX doubles (an Altitude nobody
+    // wrote) but definitions 1910 (fire truck) and 1960 (tug)
+    // define FIVE fields, so every write was shifted one field:
+    // pitch got 0-altitude, heading got pitch(0) and the water /
+    // wheel-speed field got the heading in degrees. Split into
+    // exact 5-field structs per definition.
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct TruckPositionData
+    private struct FireTruckPositionData
     {
         public double Latitude;
         public double Longitude;
-        public double Altitude;           // feet (stairs climb)
         public double Pitch;
         public double Heading;
         // Own water VFX command (package still pending, honest):
@@ -395,6 +427,16 @@ public class SimConnectClient : IDisposable
         // fire, aimed at the engines; no visual jet until Jon
         // creates the VFX in DevMode and pastes its FX_GUID.
         public double WaterCommand;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct TugPositionData
+    {
+        public double Latitude;
+        public double Longitude;
+        public double Pitch;
+        public double Heading;
+        public double VelocityBodyZ; // metres/second
     }
 
     /// Current truck positions for minimap markers / siren.
@@ -458,7 +500,7 @@ public class SimConnectClient : IDisposable
                     "L:TRAFFICBRAIN_AGUA", "bool",
                     SIMCONNECT_DATATYPE.FLOAT64, 0.0f,
                     SimConnect.SIMCONNECT_UNUSED);
-                sc.RegisterDataDefineStruct<TruckPositionData>(
+                sc.RegisterDataDefineStruct<FireTruckPositionData>(
                     (DataDefinition)1910);
                 sc.MapClientEventToSimEvent(TruckEvent.FreezeLatLon,
                     "FREEZE_LATITUDE_LONGITUDE_SET");
@@ -681,7 +723,7 @@ public class SimConnectClient : IDisposable
         public double Longitude;
         public double Pitch;
         public double Heading;
-        public double VelocityBodyZ;      // feet/second
+        public double VelocityBodyZ;      // metres/second (Test 173)
     }
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
@@ -692,7 +734,7 @@ public class SimConnectClient : IDisposable
         public double Altitude;           // feet (stairs climb)
         public double Pitch;
         public double Heading;
-        public double VelocityBodyZ;      // feet/second
+        public double VelocityBodyZ;      // metres/second (Test 173)
     }
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
@@ -811,6 +853,13 @@ public class SimConnectClient : IDisposable
     public void SpawnGroundVehicle(string key, string[] titles,
         double lat, double lon, double altFt, double heading)
     {
+        // Test 173: drop blank/duplicate candidates so a repeated
+        // title never burns a create retry. Empty stays empty:
+        // registration below still runs and Create marks it
+        // Failed, so callers see the failure instead of hanging.
+        titles = (titles ?? Array.Empty<string>())
+            .Where(x => !string.IsNullOrWhiteSpace(x))
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         // Register synchronously, create asynchronously: from
         // this instant Ready/Failed/Remove see this exact
         // vehicle. Before, the entry only appeared when the
@@ -851,7 +900,7 @@ public class SimConnectClient : IDisposable
         Add("PLANE LONGITUDE", "degrees");
         Add("PLANE PITCH DEGREES", "degrees");
         Add("PLANE HEADING DEGREES TRUE", "degrees");
-        Add("VELOCITY BODY Z", "feet per second");
+        Add("VELOCITY BODY Z", "meters per second"); // Test 173: native unit m/s
         sc.RegisterDataDefineStruct<GroundVehicleData>(
             (DataDefinition)2190);
         // People only (2192): altitude written so they climb
@@ -865,7 +914,7 @@ public class SimConnectClient : IDisposable
         AddAlt("PLANE ALTITUDE", "feet");
         AddAlt("PLANE PITCH DEGREES", "degrees");
         AddAlt("PLANE HEADING DEGREES TRUE", "degrees");
-        AddAlt("VELOCITY BODY Z", "feet per second");
+        AddAlt("VELOCITY BODY Z", "meters per second"); // Test 173
         sc.RegisterDataDefineStruct<GroundVehicleAltData>(
             (DataDefinition)2192);
         sc.AddToDataDefinition((DataDefinition)2191,
@@ -941,6 +990,11 @@ public class SimConnectClient : IDisposable
         new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _channelProbed =
         new(StringComparer.OrdinalIgnoreCase);
+    // Test 171: channels whose cfg has no recognised deploy
+    // segment (cleaning crew walk/idle/action/pivot/turn180)
+    // count as deployed once Anim01 reaches 1; log once each.
+    private readonly HashSet<string> _channelFallbackLogged =
+        new(StringComparer.OrdinalIgnoreCase);
 
     private static string ChannelKey(GroundVehicleState state,
         string simVar)
@@ -956,8 +1010,12 @@ public class SimConnectClient : IDisposable
         if (_avarDefs.TryGetValue(name, out var id)) return id;
         id = _nextAVarDef++;
         _avarDefs[name] = id;
+        // Test 173: body-velocity channels are m/s (Y vertical,
+        // Z longitudinal); frame numbers are plain numbers.
         var unit = name.Equals("VELOCITY BODY Y",
-            StringComparison.OrdinalIgnoreCase)
+                StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("VELOCITY BODY Z",
+                StringComparison.OrdinalIgnoreCase)
             ? "meters per second" : "number";
         sc.AddToDataDefinition((DataDefinition)id, name, unit,
             SIMCONNECT_DATATYPE.FLOAT64, 0f,
@@ -971,6 +1029,9 @@ public class SimConnectClient : IDisposable
         GroundVehicleState v)
     {
         if (v.Cancelled) return;
+        while (v.TitleIndex < v.Titles.Length &&
+               string.IsNullOrWhiteSpace(v.Titles[v.TitleIndex]))
+            v.TitleIndex++;
         if (v.TitleIndex >= v.Titles.Length)
         {
             v.Failed = true;
@@ -1059,6 +1120,25 @@ public class SimConnectClient : IDisposable
         seg.Name is "unload" or "load"
             ? Math.Min(seg.From, seg.To) : seg.From;
 
+    // Segment names PickSegment knows how to deploy. A channel
+    // with non-loop segments outside this list (cleaning crew
+    // pivot/turn180, unknown cobus/deice/lavatory/water/fuel
+    // poses) used to sit in its idle loop with
+    // ChannelDeployed=false forever: service time never
+    // counted and the phase never finished (Test 171 audit).
+    private static readonly string[] DeploySegmentNames =
+    {
+        "mantoposition", "unload", "load", "lift", "extend",
+        "up", "open", "openclose", "raiselower", "close",
+        "closearms", "right", "adjust", "towbarclose"
+    };
+
+    private static bool HasRecognisedDeploySegment(
+        GroundAnimChannel ch) =>
+        ch.Segments.Any(x => !x.Loop &&
+            DeploySegmentNames.Contains(x.Name,
+                StringComparer.OrdinalIgnoreCase));
+
     private static (GroundAnimSegment? Seg, double Target)
         PickSegment(GroundAnimChannel ch, double speed,
             double deploy, double frame, string current)
@@ -1141,6 +1221,13 @@ public class SimConnectClient : IDisposable
             "adjust", "towbarclose" })
             if (Named(n) is { Loop: false } d)
                 return (d, d.To);
+        // Test 171: no recognised deploy segment (cleaning
+        // crew and friends) still parks in its idle loop here;
+        // the deployed gate is satisfied by the Anim01>=1
+        // fallback in UpdateGroundVehicle, with a log line.
+        // Playing an authored action loop is deliberately not
+        // done yet: entering/leaving it would scrub frames
+        // across unrelated segment ranges on withdraw.
         var idle = Loop("idle");
         return (idle, idle?.To ?? ch.Initial);
     }
@@ -1290,7 +1377,7 @@ public class SimConnectClient : IDisposable
                     Latitude = lat, Longitude = lon,
                     Altitude = v.AltFt, Pitch = 0,
                     Heading = heading,
-                    VelocityBodyZ = speedMps * 3.28084
+                    VelocityBodyZ = speedMps // m/s (Test 173)
                 });
         else
             _simConnect.SetDataOnSimObject(
@@ -1300,7 +1387,7 @@ public class SimConnectClient : IDisposable
                 {
                     Latitude = lat, Longitude = lon, Pitch = 0,
                     Heading = heading,
-                    VelocityBodyZ = speedMps * 3.28084
+                    VelocityBodyZ = speedMps // m/s (Test 173)
                 });
         var poseSendId = LastSentPacketId(_simConnect);
         if (poseSendId.HasValue)
@@ -1360,6 +1447,42 @@ public class SimConnectClient : IDisposable
                     v.SpeedMps, deploy01, curFrame, curSeg);
                 frame = AdvanceChannel(v, i, ch, seg, target,
                     channelDt);
+                // Test 171 deploy fallback: docked (speed ~0),
+                // Anim01 fully deployed, but this channel has
+                // non-loop segments PickSegment does not know
+                // (cleaning crew pivot/turn180; same mechanism
+                // would wedge cobus/deicing/lavatory/water/fuel
+                // variants with unknown pose names). Count the
+                // channel deployed so service time can run; the
+                // vehicle still has to finish its duration and
+                // physically drive away before Done. Channels
+                // with a recognised deploy segment (belt
+                // loader mantoposition/unload, catering lift...)
+                // are untouched. Stow already worked: these
+                // channels sit in idle/action loops, which count
+                // as stowed on withdraw.
+                if (deploy01 >= 0.99 && v.SpeedMps <= 0.1 &&
+                    i < v.ChannelDeployed.Length &&
+                    !v.ChannelDeployed[i] &&
+                    ch.Segments.Any(x => !x.Loop) &&
+                    !HasRecognisedDeploySegment(ch))
+                {
+                    v.ChannelDeployed[i] = true;
+                    var fbKey = ChannelKey(v, ch.SimVar);
+                    if (_channelFallbackLogged.Add(fbKey))
+                        _logger.LogWarning(
+                            "🧰 Canal sin segmento de despliegue " +
+                            "reconocible {Var} title={Title} " +
+                            "segmentos=[{Segments}]: cuenta " +
+                            "desplegado con Anim>=1 (fallback 171)",
+                            ch.SimVar,
+                            v.Titles.Length > v.TitleIndex &&
+                            v.TitleIndex >= 0
+                                ? v.Titles[v.TitleIndex]
+                                : "(unknown-title)",
+                            string.Join(",", ch.Segments
+                                .Select(x => x.Name)));
+                }
                 // Baggage wagon luggage visibility (synthetic
                 // channel, Test 165): always full in service.
                 if (ch.Name == "luggage")
@@ -1585,6 +1708,7 @@ public class SimConnectClient : IDisposable
         public double WithdrawLat, WithdrawLon;
         public bool HasWithdrawTarget;
         public int ApproachSeg;
+        public bool TimeoutLogged;
     }
 
     private readonly ConcurrentDictionary<string, TugState> _tugs =
@@ -1722,15 +1846,14 @@ public class SimConnectClient : IDisposable
             sc.AddToDataDefinition((DataDefinition)1960, name,
                 "degrees", SIMCONNECT_DATATYPE.FLOAT64, 0.0f,
                 SimConnect.SIMCONNECT_UNUSED);
-        // TruckPositionData has FIVE doubles; Test 154 defined
-        // only four here, so every tug write was rejected with
-        // INVALID_DATA_SIZE and the tug never drove. The fifth
-        // field carries wheel speed for the tug.
+        // TugPositionData: five doubles matching this definition
+        // (Test 173 split). VELOCITY BODY Z in metres/second,
+        // its native unit; values written are SpeedMps as-is.
         sc.AddToDataDefinition((DataDefinition)1960,
-            "VELOCITY BODY Z", "feet per second",
+            "VELOCITY BODY Z", "meters per second",
             SIMCONNECT_DATATYPE.FLOAT64, 0.0f,
             SimConnect.SIMCONNECT_UNUSED);
-        sc.RegisterDataDefineStruct<TruckPositionData>(
+        sc.RegisterDataDefineStruct<TugPositionData>(
             (DataDefinition)1960);
         // Lights: intensity simvars + landing/strobe events,
         // written only on transitions (DATA_ERROR lesson).
@@ -1764,6 +1887,17 @@ public class SimConnectClient : IDisposable
     private void CreateTugLocked(SimConnect sc, string key,
         TugState tug)
     {
+        while (tug.TitleIndex < tug.Titles.Length &&
+               string.IsNullOrWhiteSpace(tug.Titles[tug.TitleIndex]))
+            tug.TitleIndex++;
+        if (tug.TitleIndex >= tug.Titles.Length)
+        {
+            tug.Failed = true;
+            _logger.LogError(
+                "🚜 No tug title for {Key}; pushback blocked, " +
+                "no invisible tug", key);
+            return;
+        }
         var request = _nextTugRequest++;
         if (_nextTugRequest > 1959) _nextTugRequest = 1950;
         _tugRequestKeys[request] = key;
@@ -1985,6 +2119,7 @@ public class SimConnectClient : IDisposable
         string key, string why)
     {
         tug.Phase = phase;
+        tug.TimeoutLogged = false;
         tug.PhaseSinceUtc = DateTime.UtcNow;
         _logger.LogInformation("🚜 Tug {Key}: {Phase} ({Why})",
             key, phase, why);
@@ -2015,12 +2150,10 @@ public class SimConnectClient : IDisposable
                 else
                 {
                     tug.Failed = true;
-                    tug.Coupled = true;
-                    tug.Clear = true;
-                    _logger.LogWarning(
+            _logger.LogError(
                         "🚜 No tug title in this sim " +
-                        "(no GSX/native title); pushback continues " +
-                        "with invisible tug for {Key}", key);
+                        "(GSX/native exhausted); pushback blocked " +
+                        "for {Key}, no invisible tug", key);
                 }
                 continue;
             }
@@ -2063,9 +2196,15 @@ public class SimConnectClient : IDisposable
                             "aligned ahead of gear, reversing " +
                             "cradle on");
                     else if ((DateTime.UtcNow - tug.PhaseSinceUtc)
-                                 .TotalSeconds > 60)
-                        SetTugPhase(tug, TugPhase.Coupling, key,
-                            "approach timeout, coupling anyway");
+                                 .TotalSeconds > 60 &&
+                                 !tug.TimeoutLogged)
+                    {
+                        tug.TimeoutLogged = true;
+                        _logger.LogWarning(
+                            "🚜 Tug approach timeout {Key}; still " +
+                            "driving to alignment, not coupling " +
+                            "without geometry", key);
+                    }
                     break;
                 }
                 case TugPhase.Coupling:
@@ -2110,15 +2249,14 @@ public class SimConnectClient : IDisposable
                             $"{right:F2} m");
                     }
                     else if ((DateTime.UtcNow - tug.PhaseSinceUtc)
-                                 .TotalSeconds > 40)
+                                 .TotalSeconds > 40 &&
+                                 !tug.TimeoutLogged)
                     {
-                        // Never wedge the aircraft: accept the
-                        // coupling and let the rigid phase snap
-                        // the last metres (logged, honest).
-                        tug.Coupled = true;
-                        tug.HasLastGear = false;
-                        SetTugPhase(tug, TugPhase.Coupled, key,
-                            "coupling timeout, accepting");
+                        tug.TimeoutLogged = true;
+                        _logger.LogWarning(
+                            "🚜 Tug coupling timeout {Key}; still " +
+                            "reversing to gear, not coupled " +
+                            "without geometry", key);
                     }
                     break;
                 }
@@ -2169,11 +2307,13 @@ public class SimConnectClient : IDisposable
                             key, "gear clear of cradle");
                     }
                     else if ((DateTime.UtcNow - tug.PhaseSinceUtc)
-                                 .TotalSeconds > 25)
+                                 .TotalSeconds > 25 &&
+                                 !tug.TimeoutLogged)
                     {
-                        tug.Clear = true;
-                        SetTugPhase(tug, TugPhase.Withdrawing,
-                            key, "unhitch timeout");
+                        tug.TimeoutLogged = true;
+                        _logger.LogWarning(
+                            "🚜 Tug unhitch timeout {Key}; still " +
+                            "driving clear, not clear yet", key);
                     }
                     break;
                 }
@@ -2207,12 +2347,14 @@ public class SimConnectClient : IDisposable
                             "clear and driving off");
                     }
                     else if ((DateTime.UtcNow - tug.PhaseSinceUtc)
-                                 .TotalSeconds > 40)
+                                 .TotalSeconds > 40 &&
+                                 !tug.TimeoutLogged)
                     {
-                        tug.Clear = true;
-                        SetTugLights(tug, false);
-                        SetTugPhase(tug, TugPhase.Done, key,
-                            "withdrawal timeout");
+                        tug.TimeoutLogged = true;
+                        _logger.LogWarning(
+                            "🚜 Tug withdrawal timeout {Key}; still " +
+                            "driving away, not despawning in place",
+                            key);
                     }
                     break;
                 }
@@ -2230,13 +2372,12 @@ public class SimConnectClient : IDisposable
             if (tug.ObjectId == 0) continue;
             _simConnect.SetDataOnSimObject((DataDefinition)1960,
                 tug.ObjectId, SIMCONNECT_DATA_SET_FLAG.DEFAULT,
-                new TruckPositionData
+                new TugPositionData
                 {
                     Latitude = tug.Lat, Longitude = tug.Lon,
                     Pitch = 0, Heading = tug.HeadingDeg,
-                    // Fifth field = VELOCITY BODY Z for the tug
-                    // definition (wheel spin while driving).
-                    WaterCommand = tug.SpeedMps * 3.28084
+                    // VELOCITY BODY Z in m/s (wheel spin).
+                    VelocityBodyZ = tug.SpeedMps
                 });
         }
     }
@@ -2271,7 +2412,7 @@ public class SimConnectClient : IDisposable
                 _simConnect.SetDataOnSimObject(
                     (DataDefinition)1910, t.ObjectId,
                     SIMCONNECT_DATA_SET_FLAG.DEFAULT,
-                    new TruckPositionData
+                    new FireTruckPositionData
                     {
                         Latitude = t.Lat, Longitude = t.Lon,
                         Pitch = 0, Heading = t.HeadingDeg,
@@ -2297,7 +2438,7 @@ public class SimConnectClient : IDisposable
                 / (111320.0 * Math.Cos(t.Lat * Math.PI / 180.0));
             _simConnect.SetDataOnSimObject((DataDefinition)1910,
                 t.ObjectId, SIMCONNECT_DATA_SET_FLAG.DEFAULT,
-                new TruckPositionData
+                new FireTruckPositionData
                 {
                     Latitude = t.Lat, Longitude = t.Lon,
                     Pitch = 0, Heading = t.HeadingDeg,
@@ -2663,6 +2804,35 @@ public class SimConnectClient : IDisposable
             SimConnect.SIMCONNECT_OBJECT_ID_USER, SIMCONNECT_PERIOD.SECOND,
             SIMCONNECT_DATA_REQUEST_FLAG.DEFAULT, 0, 0, 0);
 
+        // Test 173: GSX Pro public LVars, READ-ONLY, on the USER
+        // aircraft only (passenger target/counters, service
+        // states, cargo %). Never written: GSX creates/moves its
+        // own passengers for Jon's aircraft; TrafficBrain AI
+        // aircraft keep their own visible turnaround.
+        void GsxField(string name) => _simConnect!.AddToDataDefinition(
+            DataDefinition.GsxState, "L:FSDT_GSX_" + name, "number",
+            SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+        GsxField("NUMPASSENGERS");
+        GsxField("NUMPASSENGERS_BOARDING");
+        GsxField("NUMPASSENGERS_DEBOARDING");
+        GsxField("NUMPASSENGERS_BOARDING_TOTAL");
+        GsxField("NUMPASSENGERS_DEBOARDING_TOTAL");
+        GsxField("DEBOARDING_STATE");
+        GsxField("CATERING_STATE");
+        GsxField("REFUELING_STATE");
+        GsxField("BOARDING_STATE");
+        GsxField("DEPARTURE_STATE");
+        GsxField("DEICING_STATE");
+        GsxField("BOARDING_CARGO");
+        GsxField("DEBOARDING_CARGO");
+        GsxField("BOARDING_CARGO_PERCENT");
+        GsxField("DEBOARDING_CARGO_PERCENT");
+        _simConnect.RegisterDataDefineStruct<GsxStateData>(DataDefinition.GsxState);
+        _simConnect.RequestDataOnSimObject(DataRequest.GsxState,
+            DataDefinition.GsxState, SimConnect.SIMCONNECT_OBJECT_ID_USER,
+            SIMCONNECT_PERIOD.SECOND, SIMCONNECT_DATA_REQUEST_FLAG.DEFAULT,
+            0, 0, 0);
+
         // Frame tick: the heartbeat for kinematic updates.
         _simConnect.AddToDataDefinition(DataDefinition.FrameTick, "SIMULATION TIME", "seconds",
             SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
@@ -3025,12 +3195,10 @@ public class SimConnectClient : IDisposable
         else
         {
             tug.Failed = true;
-            tug.Coupled = true;
-            tug.Clear = true;
-            _logger.LogWarning(
-                "🚜 No tug title in this sim " +
-                "(no GSX/native title); pushback continues " +
-                "with invisible tug for {Key}", key);
+            _logger.LogError(
+                        "🚜 No tug title in this sim " +
+                        "(GSX/native exhausted); pushback blocked " +
+                        "for {Key}, no invisible tug", key);
         }
     }
 
@@ -3244,7 +3412,7 @@ public class SimConnectClient : IDisposable
                 {
                     Latitude = gv.Lat, Longitude = gv.Lon,
                     Pitch = 0, Heading = gv.HeadingDeg,
-                    VelocityBodyZ = gv.SpeedMps * 3.28084
+                    VelocityBodyZ = gv.SpeedMps // m/s (Test 173)
                 });
             ApplyGroundVehicleLightsLocked(sender, gv);
             return;
@@ -3623,6 +3791,40 @@ public class SimConnectClient : IDisposable
                 t.VerticalSpeedFpm, t.SimOnGround != 0,
                 DecodeSquawk(t.TransponderCode),
                 (t.AtcId ?? "").Trim(), (t.Title ?? "").Trim()));
+            return;
+        }
+
+        if (data.dwRequestID == (uint)DataRequest.GsxState)
+        {
+            try
+            {
+                var g = (GsxStateData)data.dwData[0];
+                static int Count(double value) =>
+                    double.IsFinite(value) ? Math.Max(0, (int)Math.Round(value)) : 0;
+                static double Percent(double value) =>
+                    double.IsFinite(value) ? Math.Clamp(value, 0, 100) : 0;
+                GsxStateReceived?.Invoke(new GsxServiceSnapshot(
+                    Count(g.PassengerTarget),
+                    Count(g.BoardingCurrent),
+                    Count(g.DeboardingCurrent),
+                    Count(g.BoardingTotal),
+                    Count(g.DeboardingTotal),
+                    Count(g.DeboardingState),
+                    Count(g.CateringState),
+                    Count(g.RefuelingState),
+                    Count(g.BoardingState),
+                    Count(g.DepartureState),
+                    Count(g.DeicingState),
+                    g.BoardingCargoActive >= 0.5,
+                    g.DeboardingCargoActive >= 0.5,
+                    Percent(g.BoardingCargoPercent),
+                    Percent(g.DeboardingCargoPercent),
+                    DateTime.UtcNow));
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "GSX state packet dropped");
+            }
             return;
         }
 

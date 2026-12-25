@@ -874,7 +874,9 @@ public partial class ProgramH4
                 $"{(int)t.TotalHours} h {t.Minutes:00} min";
             return new ShellFlightCard(
                 m.Callsign, m.Profile.Type.Model,
-                m.Profile.Type.IcaoType, status,
+                m.Profile.Type.IcaoType,
+                m.Identity?.Registration ?? "",
+                m.Identity?.Squawk ?? 0, status,
                 state != "GoAround",
                 m.RouteFrom, m.RouteTo, m.OriginStand,
                 m.DepartureTime?.ToString("HH:mm") ?? "--:--",
