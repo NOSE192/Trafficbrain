@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 173;
+    private const int TestNumber = 174;
 
     private static SimConnectClient? _simConnect;
     // Test 173: last read-only GSX snapshot of the USER aircraft
@@ -53,6 +53,10 @@ public partial class ProgramH4
     internal static bool _flightCardVisible;
     private static readonly List<AircraftManager> _fleet = new();
     private static readonly AircraftCodeEngine _codeEngine = new();
+    // Test 174 Rush Hour: profile queued for the next GATE/LANDING
+    // spawn, and a generation counter so Reset cancels the wave.
+    private static AircraftInstance? _rushProfile;
+    private static int _rushGeneration;
     private static int _selectedAircraft;
     private static int _nextRequestOffset;
     private static (double Lat, double Lon)? _userPosition;
@@ -260,7 +264,7 @@ public partial class ProgramH4
                         AppDomain.CurrentDomain.BaseDirectory,
                         // v153: new roles (ACU/ASU/cobus/ULD/
                         // chocks) force a fresh GSX scan.
-                        "ground-vehicles-cache-v173.json")));
+                        "ground-vehicles-cache-v174.json")));
             var firstManager = new AircraftManager(
                 loggerFactory.CreateLogger<AircraftManager>(), _simConnect, _nextRequestOffset);
             _nextRequestOffset += 10;
@@ -545,6 +549,13 @@ public partial class ProgramH4
             phaseRow.Children.Add(sit1Button);
             phaseRow.Children.Add(sit2Button);
             phaseRow.Children.Add(sit3Button);
+            var rushNoAtcButton = MakeButton("🔥 RUSH HOUR sin ATC");
+            rushNoAtcButton.Width = 150;
+            var rushAtcButton = MakeButton("🔥 RUSH HOUR con ATC");
+            rushAtcButton.Width = 150;
+            rushNoAtcButton.IsEnabled = rushAtcButton.IsEnabled = false;
+            phaseRow.Children.Add(rushNoAtcButton);
+            phaseRow.Children.Add(rushAtcButton);
             var rtoButton = MakeButton("🛑 RTO (abortar)");
             rtoButton.Click += (s, e) =>
                 _aircraftManager?.RequestRejectedTakeoff();
@@ -1260,6 +1271,8 @@ public partial class ProgramH4
                 spawnStandButton.IsEnabled = true;
                 spawnTaxiwayButton.IsEnabled = true;
                 spawnRunwayButton.IsEnabled = true;
+                rushNoAtcButton.IsEnabled = true;
+                rushAtcButton.IsEnabled = true;
             }
 
             void EnsureDefinitionsRegistered()
@@ -1342,6 +1355,8 @@ public partial class ProgramH4
                         m.OnConnectionLost();
                     _groundHandling?.ClearAll();
                     _pendingStarts.Clear();
+                    _rushGeneration++;
+                    _rushProfile = null;
                     _completionAt = null;
                     _phaseRunning = false;
                     _phase = Phase.None;
@@ -1574,6 +1589,11 @@ public partial class ProgramH4
                     loggerFactory.CreateLogger<AircraftManager>(), _simConnect,
                     _nextRequestOffset);
                 _nextRequestOffset += 10;
+                if (_rushProfile != null)
+                {
+                    manager.Profile = _rushProfile;
+                    _rushProfile = null;
+                }
                 manager.Identity = _codeEngine.Reserve(manager.Profile.Type);
                 manager.Callsign = manager.Identity.Callsign;
                 Log.Information("🪪 Identidad {Identity}", manager.Identity.Summary);
@@ -1698,12 +1718,172 @@ public partial class ProgramH4
                 Click(patternButton);
                 ScheduleStart(() => Click(patternButton), 45);
             };
+            void StartRushHour(bool withAtc)
+            {
+                if (_taxiGraph == null || _parkings == null ||
+                    _runwayEnds.Count == 0)
+                {
+                    statusText.Text += "\n\nRUSH HOUR: espera al layout del aeropuerto.";
+                    return;
+                }
+                var usable = _parkings.Count(pk =>
+                    StandAllocator.Classify(pk.Type) is
+                        StandAllocator.StandKind.GateSmall or
+                        StandAllocator.StandKind.GateMedium or
+                        StandAllocator.StandKind.GateHeavy or
+                        StandAllocator.StandKind.GateExtra);
+                var runwayLength = _runwayEnds.Max(r => r.Length);
+                var (target, slots) = RushHourEngine.Plan(
+                    usable, _occupiedParkingIds.Count,
+                    runwayLength, withAtc);
+                var generation = ++_rushGeneration;
+                Log.Information(
+                    "🔥 RUSH HOUR {Mode}: {Usable} stands útiles, objetivo 70%={Target} (tope {Cap}), {Slots} aviones en oleada",
+                    withAtc ? "con ATC" : "sin ATC", usable, target,
+                    RushHourEngine.MaxAircraft, slots.Count);
+                statusText.Text +=
+                    $"\n\n🔥 RUSH HOUR {(withAtc ? "con ATC" : "sin ATC")}: " +
+                    $"{slots.Count} aviones a destiempo (pushback cercano, " +
+                    $"embarque, turnaround, retrasados, llegadas), " +
+                    $"objetivo {target}/{usable} stands (70%).";
+                // Each Rush aircraft lives on its own timetable
+                // clock: scheduled time, delay and phase differ
+                // per aircraft and show on the board.
+                var rushPlaces = (_nearbyAirports ?? new())
+                    .Select(a => a.Ident)
+                    .Where(i => i != _airportIdent).ToList();
+                var rushPlaceIndex = 0;
+                void ApplyRushSchedule(AircraftManager m, RushSlot slot)
+                {
+                    var now = DateTime.Now;
+                    var place = rushPlaces.Count > 0
+                        ? rushPlaces[rushPlaceIndex++ % rushPlaces.Count]
+                        : "CIRCUITO LOCAL";
+                    var flight = TimeSpan.FromMinutes(
+                        65 + Math.Abs(m.Callsign.GetHashCode()) % 150);
+                    m.ScheduleNote = slot.Label;
+                    if (slot.Kind == RushKind.Arrival)
+                    {
+                        m.RouteFrom = place;
+                        m.RouteTo = _airportIdent;
+                        m.ArrivalTime = now.AddMinutes(
+                            slot.ScheduleOffsetMinutes);
+                        m.DepartureTime = m.ArrivalTime - flight;
+                    }
+                    else
+                    {
+                        m.RouteFrom = _airportIdent;
+                        m.RouteTo = place;
+                        m.DepartureTime = now.AddMinutes(
+                            slot.ScheduleOffsetMinutes);
+                        m.ArrivalTime = m.DepartureTime + flight;
+                    }
+                    Log.Information(
+                        "🔥 Rush horario {Callsign}: {Label}, " +
+                        "programado {When:HH:mm}, retraso {Delay} min, " +
+                        "turnaround {Progress:P0}",
+                        m.Callsign, slot.Label,
+                        slot.Kind == RushKind.Arrival
+                            ? m.ArrivalTime : m.DepartureTime,
+                        slot.DelayMinutes, slot.TurnaroundProgress);
+                }
+                void StartRushTurnaround(AircraftManager m,
+                    RushSlot slot, int attempt)
+                {
+                    if (generation != _rushGeneration ||
+                        _groundHandling == null) return;
+                    var ok = _groundHandling.StartFullTurnaround(m,
+                        StandHasJetway(m),
+                        _simEnvReceived ? _simTemperatureC : null,
+                        _simPrecipState);
+                    if (ok)
+                    {
+                        Log.Information(
+                            "🔥 Rush turnaround {Callsign} ({Label})",
+                            m.Callsign, slot.Label);
+                        return;
+                    }
+                    // Object may not exist in the sim yet: retry
+                    // for ~40 s instead of dropping the phase.
+                    if (attempt < 10)
+                        ScheduleStart(() => StartRushTurnaround(
+                            m, slot, attempt + 1), 4, m);
+                }
+                foreach (var slot in slots)
+                {
+                    var captured = slot;
+                    ScheduleStart(() =>
+                    {
+                        if (generation != _rushGeneration) return;
+                        _rushProfile = captured.Aircraft;
+                        Log.Information(
+                            "🔥 Rush {Kind} {Label}: {Type} {Airline} en +{Delay:F0}s",
+                            captured.Kind, captured.Label,
+                            captured.Aircraft.Type.IcaoType,
+                            captured.Aircraft.Type.Airline,
+                            captured.DelaySeconds);
+                        if (captured.Kind != RushKind.Parked)
+                        {
+                            var before = _fleet.Count;
+                            Click(captured.Kind == RushKind.Departure
+                                ? patternButton : landingGateButton);
+                            foreach (var m in _fleet.Skip(before))
+                                ApplyRushSchedule(m, captured);
+                        }
+                        else
+                        {
+                            // Parked: smallest sufficient free stand.
+                            var stand = StandAllocator.RankedStands(
+                                    _parkings, captured.Aircraft,
+                                    _occupiedParkingIds)
+                                .FirstOrDefault();
+                            var node = stand == null ? null
+                                : _taxiGraph.Nodes.FirstOrDefault(
+                                    n => n.ParkingId == stand.ParkingId);
+                            if (stand == null || node == null)
+                            {
+                                _rushProfile = null;
+                                Log.Warning("🔥 Rush parked sin stand compatible para {Type}",
+                                    captured.Aircraft.Type.IcaoType);
+                                return;
+                            }
+                            var spawned = SpawnStatic(node.Latitude,
+                                node.Longitude, stand.Heading,
+                                $"rush stand {StandAllocator.Describe(stand)}");
+                            if (spawned != null)
+                            {
+                                ReserveStand(spawned, stand, true);
+                                spawned.OriginStand =
+                                    StandAllocator.Describe(stand);
+                                ApplyRushSchedule(spawned, captured);
+                                // Active phases get real services,
+                                // staggered per aircraft; a long
+                                // layover just sits on its clock.
+                                if (captured.TurnaroundStartSeconds >= 0)
+                                    ScheduleStart(() =>
+                                        StartRushTurnaround(spawned,
+                                            captured, 0),
+                                        captured.TurnaroundStartSeconds,
+                                        spawned);
+                            }
+                        }
+                        _rushProfile = null;
+                    }, captured.DelaySeconds);
+                }
+            }
+            rushNoAtcButton.Click += (s, e) => StartRushHour(false);
+            rushAtcButton.Click += (s, e) => StartRushHour(true);
             AircraftManager NewFleetManager()
             {
                 var manager = new AircraftManager(
                     loggerFactory.CreateLogger<AircraftManager>(),
                     _simConnect, _nextRequestOffset);
                 _nextRequestOffset += 10;
+                if (_rushProfile != null)
+                {
+                    manager.Profile = _rushProfile;
+                    _rushProfile = null;
+                }
                 manager.Identity = _codeEngine.Reserve(manager.Profile.Type);
                 manager.Callsign = manager.Identity.Callsign;
                 Log.Information("🪪 Identidad {Identity}", manager.Identity.Summary);
@@ -1732,7 +1912,7 @@ public partial class ProgramH4
                 // This flight's aircraft and load: every GATE->GATE
                 // weighs different, so VR, VAPP, acceleration, climb
                 // and gust response differ too.
-                var aircraft = new AircraftInstance(
+                var aircraft = _rushProfile ?? new AircraftInstance(
                     AircraftTypeProfile.A320Neo,
                     FlightLoad.Random(AircraftTypeProfile.A320Neo,
                                       new Random(), sectorKm: 300));
@@ -2093,7 +2273,7 @@ public partial class ProgramH4
                     statusText.Text += "\n\nNo runways from MSFS yet; wait for the facility layout.";
                     return;
                 }
-                var aircraft = new AircraftInstance(
+                var aircraft = _rushProfile ?? new AircraftInstance(
                     AircraftTypeProfile.A320Neo,
                     FlightLoad.Random(AircraftTypeProfile.A320Neo,
                                       new Random(), 800));
@@ -2169,6 +2349,8 @@ public partial class ProgramH4
                 _phase = Phase.None;
                 _paused = false;
                 _pendingStarts.Clear();
+                _rushGeneration++;
+                _rushProfile = null;
                 _completionAt = null;
                 ClearRoute();
                 CentreMapOn(_originLat, _originLon, pixelsPerMeter: 0.05);

@@ -53,6 +53,10 @@ public class AircraftManager
     public string RouteTo { get; set; } = "LEBL";
     public DateTime? DepartureTime { get; set; }
     public DateTime? ArrivalTime { get; set; }
+    /// Test 174 Rush Hour: this flight's own timetable state
+    /// (pushback in X, boarding, delayed...), shown on the board
+    /// instead of a generic parked label. Null outside Rush Hour.
+    public string? ScheduleNote { get; set; }
 
     // Flight plan (FlightPlanEngine). When set, Climb/Cruise follow the
     // plan legs with fly-by sequencing and hand over to the existing
@@ -497,13 +501,23 @@ public class AircraftManager
     // spawn (despawn + respawn, same attempt index) must not
     // burn the new spawn's title.
     private int _spawnGeneration;
-    private readonly string[] AIRCRAFT_TITLES = new[]
+    // Test 174: FSLTL title follows the actual type + airline of
+    // this aircraft (Rush Hour variety), with generic and legacy
+    // fallbacks so a missing livery never blocks the spawn.
+    private string[] AircraftTitles()
     {
-        "FSLTL_A20N_ZZZZ",
-        "FSLTL_A20N_AFL",
-        "FSLTL_A20N_BAW",
-        "Asobo_Generic_Airliner_TwinEngines"
-    };
+        var type = Profile.Type.IcaoType;
+        var airline = Identity?.AirlineIcao ?? Profile.Type.Airline;
+        var titles = new List<string>();
+        if (!string.IsNullOrWhiteSpace(airline) &&
+            airline.Length == 3)
+            titles.Add($"FSLTL_{type}_{airline.ToUpperInvariant()}");
+        titles.Add($"FSLTL_{type}_ZZZZ");
+        titles.Add("FSLTL_A20N_ZZZZ");
+        titles.Add("FSLTL_A20N_BAW");
+        titles.Add("Asobo_Generic_Airliner_TwinEngines");
+        return titles.Distinct().ToArray();
+    }
     
     // Flight parameters
     private const double TAXI_SPEED_KTS = 10.0;
@@ -984,7 +998,8 @@ public class AircraftManager
 
             attempt = _spawnAttemptIndex;
             generation = ++_spawnGeneration;
-            title = AIRCRAFT_TITLES[Math.Min(attempt, AIRCRAFT_TITLES.Length - 1)];
+            var titles = AircraftTitles();
+            title = titles[Math.Min(attempt, titles.Length - 1)];
             _lastSpawn = (lat, lon, heading, altitudeFt, onGround, speedKts);
             _spawnPending = !UseLiveTrafficBridge;
             _spawnOnGround = onGround;
@@ -1134,10 +1149,10 @@ public class AircraftManager
             if (generation >= 0 && generation != _spawnGeneration)
                 return;
             if (!_spawnPending || _aircraftObjectId.HasValue) return;
-            if (_spawnAttemptIndex + 1 >= AIRCRAFT_TITLES.Length)
+            if (_spawnAttemptIndex + 1 >= AircraftTitles().Length)
             {
                 _spawnPending = false;
-                _logger.LogError("Spawn failed with all {Count} titles", AIRCRAFT_TITLES.Length);
+                _logger.LogError("Spawn failed with all {Count} titles", AircraftTitles().Length);
                 return;
             }
             _spawnAttemptIndex++;
@@ -1145,7 +1160,7 @@ public class AircraftManager
         }
 
         _logger.LogWarning("Spawn attempt failed, retrying with {Title}...",
-                           AIRCRAFT_TITLES[_spawnAttemptIndex]);
+                           AircraftTitles()[_spawnAttemptIndex]);
         if (retry.HasValue)
         {
             var r = retry.Value;
