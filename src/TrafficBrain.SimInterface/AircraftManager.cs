@@ -57,10 +57,11 @@ public class AircraftManager
     public DateTime AtcCustomLandingUntilUtc { get; set; }
     public double? AtcSpeedCapKt { get; set; }
     public string AtcReason { get; set; } = "";
-    /// DA/DH for the current approach (Test 189), set by
-    /// Program from visibility/procedure; local minima until
-    /// Facility publishes per-procedure DA/MDA.
-    public double AtcDecisionHeightFt { get; set; } = 200;
+    /// SIMULATED_DECISION_HEIGHT (Test 191): a simulation
+    /// minima height, NOT a published DA/DH and NOT derived
+    /// from visibility. Visual reference is separate.
+    public double AtcSimulatedDecisionHeightFt { get; set; } = 200;
+    public bool AtcVisualReferenceAcquired { get; set; } = true;
     // Physical custom-request overrides (surprise round):
     // approved climb/descend/heading/speed/direct/priority/
     // emergency now fly the aircraft, not only the strip.
@@ -568,29 +569,99 @@ public class AircraftManager
     /// threshold-to-far-end slope, else airport reference.
     private double RunwayGroundElevFt(double alongM)
     {
-        if (_runwayProfileBins.Count >= 2)
-        {
-            var bin = (int)Math.Floor(Math.Clamp(alongM, 0,
-                _runwayLengthM) / 100.0);
-            for (var d = 0; d <= 40; d++)
-            {
-                if (_runwayProfileBins.TryGetValue(bin - d, out var lo) &&
-                    _runwayProfileBins.TryGetValue(bin + d, out var hi))
-                    return (lo.Sum / lo.Count + hi.Sum / hi.Count) / 2.0;
-                if (_runwayProfileBins.TryGetValue(bin - d, out lo) && d > 3)
-                    return lo.Sum / lo.Count;
-                if (_runwayProfileBins.TryGetValue(bin + d, out hi) && d > 3)
-                    return hi.Sum / hi.Count;
-            }
-        }
+        // Linear threshold->far-end profile is the pavement
+        // (Test 192). Sampled GROUND ALTITUDE bins are only a
+        // bounded correction: raw bins at EGLL read 74.9 ft on
+        // a 78 ft runway (terrain mesh under the pavement) and
+        // the bin-average search stepped 78->75->79 ft during
+        // the roll, sinking then jacking the aircraft. Now:
+        // correction clamped to +/-1.5 ft, interpolated
+        // between bin centres, only from bins with >=3 samples.
+        double linear;
         if (_thresholdElevFt.HasValue && _farEndElevFt.HasValue)
         {
             var t = Math.Clamp(alongM / Math.Max(1.0, _runwayLengthM),
                                0.0, 1.0);
-            return _thresholdElevFt.Value +
+            linear = _thresholdElevFt.Value +
                    (_farEndElevFt.Value - _thresholdElevFt.Value) * t;
         }
-        return _thresholdElevFt ?? _groundAltitudeFt;
+        else linear = _thresholdElevFt ?? _groundAltitudeFt;
+        if (_runwayProfileBins.Count < 2) return linear;
+        double CorrectionAt(int bin)
+        {
+            if (!_runwayProfileBins.TryGetValue(bin, out var v) ||
+                v.Count < 3) return double.NaN;
+            var centreM = bin * 100.0 + 50.0;
+            var t = Math.Clamp(centreM /
+                Math.Max(1.0, _runwayLengthM), 0.0, 1.0);
+            var linAtBin = _thresholdElevFt.HasValue &&
+                    _farEndElevFt.HasValue
+                ? _thresholdElevFt.Value +
+                  (_farEndElevFt.Value - _thresholdElevFt.Value) * t
+                : linear;
+            return Math.Clamp(v.Sum / v.Count - linAtBin,
+                -1.5, 1.5);
+        }
+        var pos = Math.Clamp(alongM, 0, _runwayLengthM) / 100.0 - 0.5;
+        var b0 = (int)Math.Floor(pos);
+        var frac = pos - b0;
+        var c0 = CorrectionAt(b0);
+        var c1 = CorrectionAt(b0 + 1);
+        if (double.IsNaN(c0) && double.IsNaN(c1)) return linear;
+        if (double.IsNaN(c0)) c0 = c1;
+        if (double.IsNaN(c1)) c1 = c0;
+        return linear + c0 + (c1 - c0) * frac;
+    }
+
+    // ---- Oleo suspension, pure maths (Test 192) ----
+    // FSLTL models are optimised statics: gear compression is
+    // not simulated for a frozen SimObject, so TrafficBrain
+    // integrates it. Spring-damper per type/weight: static
+    // compression by weight fraction, extension as lift
+    // builds on the roll, compression + damped oscillation
+    // (and a real bounce when light/fast-sinking) at
+    // touchdown, derotation thump in the rollout.
+    private double _oleoCompressionM;
+    private double _oleoVelMs;
+    private double? _groundElevSmoothedFt;
+    private int _bounceCount;
+    private double StaticCompressionM(double weightKg)
+    {
+        var frac = Math.Clamp(weightKg /
+            Math.Max(1.0, Profile.Type.MaxTakeoffWeightKg), 0.3, 1.0);
+        var size = Math.Sqrt(Math.Max(8.0,
+            Profile.Type.LengthMeters) / 37.6);
+        return Math.Clamp((0.16 + 0.34 * frac) * size, 0.15, 0.75);
+    }
+    private void OleoStep(double dt, double targetCompressionM)
+    {
+        // Natural frequency drops with size (heavy gear is
+        // slower); damping ratio ~0.35 = one visible settle
+        // oscillation, not a pogo stick.
+        var freqHz = Math.Clamp(1.15 * Math.Sqrt(37.6 /
+            Math.Max(8.0, Profile.Type.LengthMeters)), 0.55, 1.6);
+        var omega = 2 * Math.PI * freqHz;
+        var accel = omega * omega *
+                (targetCompressionM - _oleoCompressionM) -
+            2 * 0.35 * omega * _oleoVelMs;
+        _oleoVelMs += accel * dt;
+        _oleoCompressionM = Math.Clamp(
+            _oleoCompressionM + _oleoVelMs * dt, 0.0, 0.95);
+    }
+    /// Ground elevation with a physical rate limit: pavement
+    /// can only rise/fall at gradient x groundspeed, never
+    /// step. This is the "100% on the ground" lock.
+    private double SmoothedRunwayGroundFt(double dt)
+    {
+        var target = RunwayGroundElevFt(AlongTrackFromThreshold());
+        if (!_groundElevSmoothedFt.HasValue)
+            _groundElevSmoothedFt = target;
+        var maxRateFtS = Math.Abs(RunwayGradient) *
+                _currentSpeedKts * 0.514444 * 3.28084 + 0.6;
+        var delta = Math.Clamp(target - _groundElevSmoothedFt.Value,
+            -maxRateFtS * dt, maxRateFtS * dt);
+        _groundElevSmoothedFt += delta;
+        return _groundElevSmoothedFt.Value;
     }
     private void SampleRunwayProfile()
     {
@@ -1229,6 +1300,10 @@ public class AircraftManager
             _unstableTimer = 0; _turbulence.Reset();
             _lastSurfacesWriteUtc = DateTime.MinValue;
             _liftoffSent = false;
+            _oleoCompressionM = StaticCompressionM(
+                Profile.TakeoffWeightKg);
+            _oleoVelMs = 0; _bounceCount = 0;
+            _groundElevSmoothedFt = null;
             _pendingLiftoffInit = false;
             _pendingTouchdownInit = false;
             _state = AircraftState.NotSpawned;
@@ -3130,7 +3205,7 @@ public class AircraftManager
             _currentPitch = Math.Min(11.0, _currentPitch + _pitchRateDegPerSec * dt);
         }
 
-        if (!_liftoffSent && effectiveIasKt >= Profile.LiftoffSpeedKts && _currentPitch >= 9.5)
+        if (!_liftoffSent && effectiveIasKt >= Profile.LiftoffSpeedKts && _currentPitch >= 8.5)
         {
             // Break the ground lock with INITPOSITION, at the altitude the
             // aircraft visually already has (reference point above the
@@ -3151,23 +3226,43 @@ public class AircraftManager
             // Smooth climb build-up: VS eases in over several seconds
             // instead of jumping, pitch follows slowly.
             // Gusts balloon/sink the climb: VS follows gust state.
+            // VS builds at ~0.1 g vertical accel: liftoff is
+            // the wing taking the weight, not a catapult.
             _verticalSpeedFpm = Approach(_verticalSpeedFpm,
                 1700.0 * Profile.ClimbFactor * DensityRatio + _turbulence.VerticalFpm,
-                280.0 * dt);
+                200.0 * dt);
             _currentAlt += _verticalSpeedFpm / 60.0 * dt;
-            // Never sink back below liftoff altitude in this state.
-            if (_currentAlt < _liftoffAltFt) _currentAlt = _liftoffAltFt;
+            // Floor is the pavement itself (gear extended),
+            // not a frozen liftoff altitude that could hold
+            // the aircraft up then drop it.
+            var floorFt = SmoothedRunwayGroundFt(dt) +
+                _gearHeightFt;
+            if (_currentAlt < floorFt) _currentAlt = floorFt;
             _currentPitch = Approach(_currentPitch, 13.0, 0.8 * dt);
         }
         else
         {
-            // Rotating about the main gear: the reference point rises
-            // with pitch (about 12 ft lever), so the aircraft eases
-            // off the ground instead of jumping at liftoff.
-            _groundAltitudeFt =
-                RunwayGroundElevFt(AlongTrackFromThreshold());
+            // Ground lock (192): smoothed pavement + oleo
+            // compression that extends as lift unloads the
+            // gear ((V/VR)^2 of weight carried by the wing),
+            // rotating about the mains with a lever scaled
+            // by fuselage length. No sink, no jack-up step.
+            _groundAltitudeFt = SmoothedRunwayGroundFt(dt);
+            var liftFrac = Math.Clamp(Math.Pow(
+                effectiveIasKt / Math.Max(1.0,
+                    Profile.RotationSpeedKts), 2), 0, 1);
+            OleoStep(dt, StaticCompressionM(
+                Profile.TakeoffWeightKg) * (1.0 - 0.85 * liftFrac));
+            var leverFt = Math.Clamp(
+                Profile.Type.LengthMeters * 0.32, 6.0, 26.0) *
+                3.28084;
+            // Offset is relative to static compression: the
+            // model's rest pose already includes it.
             _currentAlt = GroundPlaneAltitudeFt +
-                          Math.Sin(Math.Max(0.0, _currentPitch) * Math.PI / 180.0) * 12.0;
+                (StaticCompressionM(Profile.TakeoffWeightKg) -
+                 _oleoCompressionM) * 3.28084 +
+                Math.Sin(Math.Max(0.0, _currentPitch) *
+                    Math.PI / 180.0) * leverFt;
             _verticalSpeedFpm = 0;
         }
 
@@ -3697,16 +3792,23 @@ public class AircraftManager
             StartGoAround("runway occupied");
             return;
         }
-        // DA/DH gate (Test 189): no clearance at decision
-        // height = missed approach. Height, not a fixed ETA;
-        // the 6 s floor only guards a missing height signal.
-        if (AtcControlled && !landingCleared &&
-            (heightAglFt <= Math.Max(50, AtcDecisionHeightFt) ||
-             secondsToThreshold <= 6))
+        // Three separate conditions at the simulated
+        // decision height (Test 191): approach minima
+        // (visual reference), ATC clearance, runway safety
+        // (handled above). Neither is renamed DA/DH/MAPt.
+        if (AtcControlled &&
+            heightAglFt <= Math.Max(50,
+                AtcSimulatedDecisionHeightFt) &&
+            (!AtcVisualReferenceAcquired || !landingCleared))
         {
-            StartGoAround(
-                $"no landing clearance at DA/DH " +
-                $"{AtcDecisionHeightFt:F0} ft");
+            StartGoAround(!AtcVisualReferenceAcquired
+                ? "approach minima not met at " +
+                  "SIMULATED_DECISION_HEIGHT " +
+                  $"{AtcSimulatedDecisionHeightFt:F0} ft: " +
+                  "no visual reference"
+                : "no landing clearance at " +
+                  "SIMULATED_DECISION_HEIGHT " +
+                  $"{AtcSimulatedDecisionHeightFt:F0} ft");
             return;
         }
         _windshearTimer = windshearLossKt > 14
@@ -3780,28 +3882,45 @@ public class AircraftManager
 
         // Sink schedule scaled to this type: touchdown sink at
         // 0 ft RA rising to glide sink at flare height.
-        var tdSink = Profile.Type.TouchdownSinkFpm;
+        // Heavier at landing weight touches firmer; light
+        // floats and bounces (192 suspension maths).
+        var landFrac = Math.Clamp(Profile.LandingWeightKg /
+            Math.Max(1.0, Profile.Type.MaxLandingWeightKg),
+            0.5, 1.0);
+        var tdSink = Profile.Type.TouchdownSinkFpm *
+            (0.82 + 0.33 * landFrac);
         var flareSinkFpm = Math.Clamp(
             -Math.Max(tdSink, tdSink + heightAglFt *
                 (Profile.Type.StabilizedSinkLimitFpm / 1.35 - tdSink) /
                 Math.Max(10.0, Profile.Type.FlareHeightFt)) +
             _turbulence.VerticalFpm * 0.7,
             -850.0, -60.0);
-        _verticalSpeedFpm = Approach(_verticalSpeedFpm, flareSinkFpm, 500.0 * dt);
+        _verticalSpeedFpm = Approach(_verticalSpeedFpm, flareSinkFpm, 340.0 * dt);
         _currentAlt += _verticalSpeedFpm / 60.0 * dt;
 
         if (_currentAlt <= touchdownGroundFt + _gearHeightFt)
         {
-            _currentAlt = touchdownGroundFt + _gearHeightFt;
-            _groundAltitudeFt = touchdownGroundFt;
-            _verticalSpeedFpm = 0;
+            var sinkFpm = Math.Abs(_verticalSpeedFpm);
+            _groundAltitudeFt = SmoothedRunwayGroundFt(dt);
+            // Gear arrives extended, then compresses under
+            // the sink: body motion is the oleo ODE in the
+            // rollout, not an instant VS=0 clamp (192).
+            _oleoCompressionM = StaticCompressionM(
+                Profile.LandingWeightKg) * 0.25;
+            _oleoVelMs = sinkFpm / 196.85 * 0.65;
+            _currentAlt = _groundAltitudeFt + _gearHeightFt +
+                (StaticCompressionM(Profile.LandingWeightKg) -
+                 _oleoCompressionM) * 3.28084;
             _exitRouteRequested = false;
             var tdDist = AlongTrackFromThreshold();
             _logger.LogInformation(
                 "🛬 Touchdown {Dist:F0} m past threshold at {Speed:F0} kt, " +
-                "bank {Bank:F1}°, drift {Drift:F0} m, vgust {Vgust:F0} fpm",
-                tdDist, _currentSpeedKts, _currentBank + _windBankDeg,
-                _lateralDriftM, _turbulence.VerticalFpm);
+                "sink {Sink:F0} fpm, bank {Bank:F1}°, drift {Drift:F0} m, " +
+                "vgust {Vgust:F0} fpm, oleo {Oleo:F2} m",
+                tdDist, _currentSpeedKts, sinkFpm,
+                _currentBank + _windBankDeg,
+                _lateralDriftM, _turbulence.VerticalFpm,
+                _oleoCompressionM);
             // Long touchdown / cannot stop in remaining runway:
             // go around from the runway instead of overrunning.
             // Decided before spoilers/reverse deploy. Stopping
@@ -3824,6 +3943,41 @@ public class AircraftManager
                     "🛫 GO AROUND from runway: touchdown {Dist:F0} m, " +
                     "remaining {Rem:F0} m, stopping needs {Stop:F0} m",
                     tdDist, remainingM, stoppingM);
+            }
+            else if (_bounceCount < 2 && sinkFpm > 320 &&
+                     _currentSpeedKts >
+                         Profile.ApproachSpeedKts - 18)
+            {
+                // Bounce (192): restitution falls with weight
+                // fraction and sink. Light + firm = airborne
+                // again briefly; heavy = planted, deep oleo.
+                var restitution = Math.Clamp(
+                    0.58 - 0.45 * landFrac - sinkFpm / 1600.0,
+                    0.06, 0.38);
+                var reboundFpm = sinkFpm * restitution;
+                if (reboundFpm > 170)
+                {
+                    _bounceCount++;
+                    _verticalSpeedFpm = reboundFpm;
+                    _currentAlt += 0.5;
+                    _logger.LogInformation(
+                        "🛬 Bounce {N}: sink {Sink:F0} fpm, " +
+                        "rebound {Reb:F0} fpm (LW {Lw:F0} kg)",
+                        _bounceCount, sinkFpm, reboundFpm,
+                        Profile.LandingWeightKg);
+                    return;
+                }
+                _state = AircraftState.Rollout;
+                _stateEntryTime = DateTime.UtcNow;
+                _rolloutSystemsSent = false;
+                var neededMs2B = remainingM > 0
+                    ? speedMs * speedMs / (2 * remainingM * 0.9)
+                    : 3.0;
+                _rolloutDecelKtS = Math.Clamp(
+                    Math.Max(1.8, neededMs2B) / 0.514444, 3.5, 6.0);
+                SetSpoilers(2);
+                if (!_reverseOn) ToggleReverseThrust();
+                _verticalSpeedFpm = 0;
             }
             else
             {
@@ -4014,15 +4168,28 @@ public class AircraftManager
         // integrating the touchdown heading off the side (190).
         SteerToRunwayCentreline(dt,
             maxYawRate: _currentSpeedKts > 80 ? 1.2 : 2.5);
-        // Follow the runway slope through the rollout.
-        _groundAltitudeFt = RunwayGroundElevFt(AlongTrackFromThreshold());
-        _currentAlt = GroundPlaneAltitudeFt;
-        _verticalSpeedFpm = 0;
-        // Aerodynamic braking: hold the nose up after mains touchdown,
-        // then lower the nose gear gently below about 100 kt.
+        // Rollout on the oleo (192): smoothed pavement,
+        // compression settling with one damped oscillation,
+        // derotation rate scaled by fuselage length (long
+        // aircraft lower the nose slower), nose-gear thump
+        // absorbed by the same spring.
+        _groundAltitudeFt = SmoothedRunwayGroundFt(dt);
+        OleoStep(dt, StaticCompressionM(
+            Profile.LandingWeightKg));
         var rolloutSeconds = (DateTime.UtcNow - _stateEntryTime).TotalSeconds;
         var targetPitch = (_currentSpeedKts > 100.0 && rolloutSeconds < 5.0) ? 5.0 : 0.0;
-        _currentPitch = Approach(_currentPitch, targetPitch, 1.5 * dt);
+        var derotateRate = Math.Clamp(1.6 * 37.6 /
+            Math.Max(8.0, Profile.Type.LengthMeters), 0.6, 2.4);
+        _currentPitch = Approach(_currentPitch, targetPitch,
+            derotateRate * dt);
+        _currentAlt = GroundPlaneAltitudeFt +
+            (StaticCompressionM(Profile.LandingWeightKg) -
+             _oleoCompressionM) * 3.28084 +
+            Math.Sin(Math.Max(0.0, _currentPitch) *
+                Math.PI / 180.0) *
+            Math.Clamp(Profile.Type.LengthMeters * 0.16,
+                3.0, 13.0) * 3.28084;
+        _verticalSpeedFpm = -_oleoVelMs * 196.85;
         var distMeters = _currentSpeedKts * 0.514444 * dt;
         
         var dLat = (distMeters / 111320.0) * Math.Cos(_currentHeading * Math.PI / 180.0);

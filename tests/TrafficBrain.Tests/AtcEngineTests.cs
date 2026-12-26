@@ -55,6 +55,30 @@ public class AtcEngineTests
     }
 
     [Fact]
+    public void EmptyRunway_ShortFinal_NoGhostGoAround()
+    {
+        // Log 130241: cleared to land, then go-around
+        // "runway occupied" with nobody on the runway.
+        var atc = Engine();
+        var now = DateTime.UtcNow;
+        var far = Flight("VLG1",
+            AircraftManager.AircraftState.FinalApproach, 60) with
+            { HeightAboveThresholdFt = 900 };
+        Assert.True(atc.Tick(now, new[] { far }).Decisions
+            .Single().LandingCleared);
+        var shortFinal = far with
+        {
+            EtaThresholdSec = 4,
+            DistanceToThresholdM = 300,
+            HeightAboveThresholdFt = 113
+        };
+        var d = atc.Tick(now.AddSeconds(56),
+            new[] { shortFinal }).Decisions.Single();
+        Assert.True(d.LandingCleared);
+        Assert.False(d.GoAroundOrdered);
+    }
+
+    [Fact]
     public void DepartureGap_MustFitBeforeArrival()
     {
         var atc = Engine();
@@ -228,8 +252,8 @@ public class AtcEngineTests
         var arr = Flight("IBE2",
             AircraftManager.AircraftState.FinalApproach, 30) with
         {
-            HeightAboveThresholdFt = 190, DecisionHeightFt = 200,
-            MissedApproachPointDistanceM = 900,
+            HeightAboveThresholdFt = 190,
+            SimulatedDecisionHeightFt = 200,
             ApproachName = "ILS 24R",
             MissedApproachLegs = new[] { "MAP01", "XWIND" }
         };
@@ -302,5 +326,85 @@ public class AtcEngineTests
         Assert.Equal(AtcAirportScale.Small, Engine(12, 2).Scale);
         Assert.Equal(AtcAirportScale.InternationalHub,
             Engine(240, 6).Scale);
+    }
+
+    [Fact]
+    public void Minima_NoVisualReferenceGoesAroundEvenCleared()
+    {
+        var atc = Engine();
+        var arr = Flight("IBE2",
+            AircraftManager.AircraftState.FinalApproach, 30) with
+        {
+            HeightAboveThresholdFt = 190,
+            SimulatedDecisionHeightFt = 200,
+            VisualReferenceAcquired = false
+        };
+        var result = atc.Tick(DateTime.UtcNow, new[] { arr });
+        var d = result.Decisions.Single();
+        Assert.True(d.GoAroundOrdered);
+        Assert.False(d.LandingCleared);
+        Assert.Contains("SIMULATED_DECISION_HEIGHT", d.Reason);
+        Assert.Contains("minima", d.Reason);
+    }
+
+    [Fact]
+    public void Readback_WrongRunwayRejected()
+    {
+        var atc = Engine();
+        Assert.False(atc.ValidateReadback(
+            "runway two seven left, cleared to land",
+            "Cleared to land runway zero seven left"));
+        Assert.True(atc.ValidateReadback(
+            "runway two seven left, cleared to land",
+            "Cleared to land runway two seven left"));
+    }
+
+    [Fact]
+    public void ConfigChange_CommittedFinalKeepsLandingClearance()
+    {
+        var atc = Engine();
+        var arr = Flight("IBE2",
+            AircraftManager.AircraftState.FinalApproach, 60)
+            with { AssignedRunway = "24R" };
+        var first = atc.Tick(DateTime.UtcNow, new[] { arr });
+        Assert.True(first.Decisions.Single().LandingCleared);
+        // Flip configuration under the committed final.
+        atc.ConfigureAirport(new AtcAirportSnapshot(
+            "LEBL", "Test", "06R", 2, 20, 500, 60, 8, 1013,
+            10000, 18, ArrivalRunway: "06R",
+            DepartureRunway: "06R"));
+        var second = atc.Tick(DateTime.UtcNow.AddSeconds(1),
+            new[] { arr });
+        Assert.DoesNotContain(second.Transmissions,
+            t => t.Text.Contains("landing clearance cancelled"));
+        Assert.Contains(second.Strips,
+            s => s.Clearance.Contains("Landing:Readback") ||
+                 s.Clearance.Contains("Landing:Executing"));
+    }
+
+    [Fact]
+    public void Wake_BounceRestartsClockForDeparture()
+    {
+        var atc = Engine();
+        var now = DateTime.UtcNow;
+        var heavy = Flight("H1",
+            AircraftManager.AircraftState.Rollout, null, 'H')
+            with { SpeedKt = 80 };
+        var dep = Flight("M1",
+            AircraftManager.AircraftState.HoldingShort);
+        atc.Tick(now, new[] { heavy, dep });
+        // Bounce: back to Landing, then rollout again later.
+        atc.Tick(now.AddSeconds(30), new[]
+        {
+            heavy with { State =
+                AircraftManager.AircraftState.Landing },
+            dep
+        });
+        // Heavy vacated and gone; only its wake clock remains.
+        var result = atc.Tick(now.AddSeconds(35), new[] { dep });
+        // Arrival->departure wake for H->M still running
+        // from the bounce touchdown, departure held.
+        Assert.False(result.Decisions
+            .Single(d => d.Key == "M1").LineUpCleared);
     }
 }

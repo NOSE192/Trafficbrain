@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 190;
+    private const int TestNumber = 192;
 
     private static SimConnectClient? _simConnect;
     // Test 173: last read-only GSX snapshot of the USER aircraft
@@ -311,7 +311,7 @@ public partial class ProgramH4
             FsltlCatalog.LoadIndex(communityRoots,
                 System.IO.Path.Combine(
                     AppDomain.CurrentDomain.BaseDirectory,
-                    "fsltl-titles-cache-v190.json"));
+                    "fsltl-titles-cache-v192.json"));
             _ = System.Threading.Tasks.Task.Run(() =>
                 GsxAircraftProfiles.Load(communityRoots));
             // Test 181: door/cargo stations from the FSLTL
@@ -330,7 +330,7 @@ public partial class ProgramH4
                         AppDomain.CurrentDomain.BaseDirectory,
                         // v153: new roles (ACU/ASU/cobus/ULD/
                         // chocks) force a fresh GSX scan.
-                        "ground-vehicles-cache-v190.json")));
+                        "ground-vehicles-cache-v192.json")));
             var firstManager = new AircraftManager(
                 loggerFactory.CreateLogger<AircraftManager>(), _simConnect, _nextRequestOffset);
             _nextRequestOffset += 10;
@@ -3353,11 +3353,35 @@ public partial class ProgramH4
                         DateTime Seen)> external;
                     lock (_simTraffic)
                         external = _simTraffic.Values.ToList();
+                    var fleetObjectIds = _fleet
+                        .Where(m => m.ObjectId.HasValue)
+                        .Select(m => m.ObjectId!.Value)
+                        .ToHashSet();
                     foreach (var (info, seen) in external)
                     {
+                        // Dedupe by ObjectId and by position
+                        // (192): NonATC fleet aircraft come back
+                        // through surveillance with empty/other
+                        // ATC id, and a duplicate of the arrival
+                        // itself became its own wake leader /
+                        // runway occupant (ghost go-around).
+                        var isOwnDuplicate =
+                            fleetObjectIds.Contains(info.ObjectId) ||
+                            _fleet.Any(m =>
+                            {
+                                var fp = m.GetCurrentPosition();
+                                return fp.HasValue &&
+                                    PreparedTaxiGraph.DistanceMeters(
+                                        fp.Value.Lat, fp.Value.Lon,
+                                        info.Latitude,
+                                        info.Longitude) < 150 &&
+                                    Math.Abs(m.GetAltitudeFt() -
+                                        info.AltitudeFt) < 300;
+                            });
                         if ((DateTime.UtcNow - seen)
                                 .TotalSeconds > 15 ||
-                            fleetCalls.Contains(info.Callsign))
+                            fleetCalls.Contains(info.Callsign) ||
+                            isOwnDuplicate)
                             continue;
                         var extRwy = NearestActiveRunway(
                             info.Latitude, info.Longitude);
@@ -3371,10 +3395,25 @@ public partial class ProgramH4
                         // a 0-35 kt (antes Parked/TaxiOut y no
                         // protegía separación). Caja sobre el
                         // eje de la cabecera activa.
+                        // Occupant only inside a real runway
+                        // box, checked on BOTH active ends and
+                        // assigned to that runway (192): nearest
+                        // threshold mis-assigned parallels, and
+                        // any ground traffic >35 kt anywhere
+                        // (taxiway!) used to be a Rollout
+                        // occupant. Airborne = final only when
+                        // aligned with the axis, not merely
+                        // within 14 km (pattern/downwind traffic
+                        // was a phantom arrival leader).
                         var onRunway = false;
-                        if (info.OnGround && extRwy.HasValue)
+                        var alignedFinal = false;
+                        foreach (var ar in new[]
+                            { _arrivalRunway, _departureRunway }
+                            .Where(r => r.HasValue)
+                            .Select(r => r!.Value)
+                            .GroupBy(r => RunwayDesignator(r))
+                            .Select(g => g.First()))
                         {
-                            var ar = extRwy.Value;
                             var east = (info.Longitude - ar.Lon) *
                                 111320.0 * Math.Cos(
                                     ar.Lat * Math.PI / 180.0);
@@ -3387,19 +3426,36 @@ public partial class ProgramH4
                                         north * Math.Sin(hr);
                             var lenM = ar.Length > 6000
                                 ? ar.Length * 0.3048 : ar.Length;
-                            onRunway = along > -100 &&
+                            if (info.OnGround && along > -100 &&
                                 along < lenM + 100 &&
-                                Math.Abs(cross) < 45;
+                                Math.Abs(cross) < 45)
+                            {
+                                onRunway = true;
+                                extRwy = ar;
+                                dist = PreparedTaxiGraph
+                                    .DistanceMeters(info.Latitude,
+                                        info.Longitude, ar.Lat, ar.Lon);
+                            }
+                            var hdgErr = Math.Abs(
+                                ((info.HeadingDeg - ar.Heading +
+                                  540) % 360) - 180);
+                            if (!info.OnGround && along < 0 &&
+                                along > -14000 &&
+                                Math.Abs(cross) < 350 &&
+                                hdgErr < 30)
+                            {
+                                alignedFinal = true;
+                                extRwy = ar;
+                                dist = Math.Abs(along);
+                            }
                         }
                         var extState = onRunway
                             ? AircraftManager.AircraftState.Rollout
                             : info.OnGround
-                            ? info.GroundSpeedKt > 35
-                                ? AircraftManager.AircraftState.Rollout
-                                : info.GroundSpeedKt > 3
-                                    ? AircraftManager.AircraftState.TaxiOut
-                                    : AircraftManager.AircraftState.Parked
-                            : dist < 14000
+                            ? info.GroundSpeedKt > 3
+                                ? AircraftManager.AircraftState.TaxiOut
+                                : AircraftManager.AircraftState.Parked
+                            : alignedFinal
                                 ? AircraftManager.AircraftState.FinalApproach
                                 : AircraftManager.AircraftState.Cruise;
                         var type = info.Title.Split(
@@ -3431,11 +3487,21 @@ public partial class ProgramH4
                             AssignedRunway: extRwy.HasValue
                                 ? RunwayDesignator(extRwy.Value) : ""));
                     }
+                    // User occupant only inside an actual
+                    // runway box (192), assigned to THAT
+                    // runway, not the nearest threshold.
                     var userRwy = _userPosition.HasValue
-                        ? NearestActiveRunway(_userPosition.Value.Lat,
-                            _userPosition.Value.Lon) : null;
-                    if (_userPosition.HasValue && userRwy.HasValue &&
-                        UserOnRunway(userRwy.Value))
+                        ? new[] { _arrivalRunway, _departureRunway }
+                            .Where(r => r.HasValue)
+                            .Select(r => r!.Value)
+                            .GroupBy(r => RunwayDesignator(r))
+                            .Select(g => g.First())
+                            .Where(r => UserOnRunway(r))
+                            .Select(r => ((string,double,double,
+                                double,double,double,double)?)r)
+                            .FirstOrDefault()
+                        : null;
+                    if (_userPosition.HasValue && userRwy.HasValue)
                         snapshots.Add(new AtcFlightSnapshot(
                             "USER|JON", "JON", "Jon", "", "USER",
                             'M',
@@ -5384,13 +5450,15 @@ public partial class ProgramH4
         var blocks = m.GetAtcGroundBlocks();
         double? heightAboveThr = pos.HasValue && rwy.Name != null
             ? m.HeightAboveThresholdFt : null;
-        // Local approach minima until Facility publishes DA/MDA
-        // per procedure: 200 ft DH in good vis, higher as vis
-        // drops. Labelled local, never claimed published.
-        var decisionHeight = !_simEnvReceived ||
-                _simVisibilityMeters >= 3000 ? 200.0
-            : _simVisibilityMeters >= 1500 ? 250.0 : 300.0;
-        m.AtcDecisionHeightFt = decisionHeight;
+        // SIMULATED_DECISION_HEIGHT (Test 191): fixed
+        // simulation minima, not published DA/DH and not a
+        // function of visibility. Visual reference is the
+        // separate condition visibility actually drives.
+        const double simulatedDecisionHeight = 200.0;
+        var visualReference = !_simEnvReceived ||
+            _simVisibilityMeters >= 550;
+        m.AtcSimulatedDecisionHeightFt = simulatedDecisionHeight;
+        m.AtcVisualReferenceAcquired = visualReference;
         var wake = AircraftProfileCatalog
             .GetOrDefault(m.Profile.Type.IcaoType).WakeCategory;
         return new AtcFlightSnapshot(
@@ -5410,11 +5478,12 @@ public partial class ProgramH4
             AssignedRunway: m.AssignedRunway ?? "",
             HeightAboveThresholdFt: heightAboveThr,
             VerticalSpeedFpm: m.GetVerticalSpeedFpm(),
-            DecisionHeightFt: decisionHeight,
-            MissedApproachPointDistanceM:
-                state is AircraftManager.AircraftState.FinalApproach
-                    or AircraftManager.AircraftState.Final
-                    ? -m.AlongTrackMeters() : null,
+            SimulatedDecisionHeightFt: simulatedDecisionHeight,
+            VisualReferenceAcquired: visualReference,
+            // No published MAPt is extracted yet; threshold
+            // distance must not masquerade as one.
+            MissedApproachPointDistanceM: null,
+            MissedApproachPointIsPublished: false,
             ApproachName: m.CurrentFlightPlan
                 ?.ArrivalProcedureName ?? "",
             MissedApproachLegs: m.CurrentFlightPlan
@@ -6530,7 +6599,7 @@ public partial class ProgramH4
         var hdgRad = rwy.Heading * Math.PI / 180.0;
         var along = east * Math.Sin(hdgRad) + north * Math.Cos(hdgRad);
         var cross = east * Math.Cos(hdgRad) - north * Math.Sin(hdgRad);
-        return along > -100 && along < 4000 && Math.Abs(cross) < 60;
+        return along > -100 && along < 4000 && Math.Abs(cross) < 45;
     }
 
     private static void CentreMapOn(double lat, double lon, double pixelsPerMeter)

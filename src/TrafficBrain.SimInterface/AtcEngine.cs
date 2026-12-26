@@ -6,7 +6,7 @@ using System.Text.RegularExpressions;
 namespace TrafficBrain.SimInterface;
 
 /// <summary>
-/// Test 189: universal, offline ATC brain (P1 audit 6/10).
+/// Test 191: universal, offline ATC brain (P1 audit 6/10).
 ///
 /// The engine is deliberately independent from SimConnect and WPF. Program
 /// publishes a fleet snapshot at 2 Hz and consumes decisions; AircraftManager
@@ -108,15 +108,18 @@ public sealed record AtcFlightSnapshot(
     bool Emergency = false, bool UserAircraft = false,
     string[]? PlanLegs = null, bool External = false,
     string AssignedRunway = "",
-    // Test 189 physical approach state: DA/DH and MAPt are
-    // procedure points, not an ETA guess. Height is above the
-    // assigned threshold; MAPt distance is metres before it
-    // (negative once passed). Missed legs come from the real
-    // flight plan when one exists.
+    // Test 191: three separate conditions, never conflated.
+    // (1) Approach minima: SIMULATED_DECISION_HEIGHT (not a
+    // published DA/DH) + visual reference acquired.
+    // (2) ATC landing clearance. (3) Runway safety (occupancy,
+    // wake, weather). MAPt distance only counts when a real
+    // published MAPt exists; threshold distance is NOT a MAPt.
     double? HeightAboveThresholdFt = null,
     double VerticalSpeedFpm = 0,
-    double DecisionHeightFt = 200,
+    double SimulatedDecisionHeightFt = 200,
+    bool VisualReferenceAcquired = true,
     double? MissedApproachPointDistanceM = null,
+    bool MissedApproachPointIsPublished = false,
     string ApproachName = "",
     string[]? MissedApproachLegs = null,
     double MaxCrosswindKt = 35, double MaxTailwindKt = 10);
@@ -194,6 +197,8 @@ public sealed class AtcEngine
         public required string Text;
         public required DateTime IssuedUtc;
         public int Version;
+        public string ReadbackText = "";
+        public bool ReadbackCorrect;
     }
 
     private sealed class Learning
@@ -215,7 +220,8 @@ public sealed class AtcEngine
     // departure-departure and arrival-departure separation
     // after the leader has already vacated.
     private readonly Dictionary<string,
-        (char Wake, DateTime AtUtc, bool Departure, string Key)>
+        (char Wake, DateTime AtUtc, bool Departure, string Key,
+         string Runway)>
         _lastWakeEvent = new(StringComparer.OrdinalIgnoreCase);
 
     public bool Enabled { get; set; } = true;
@@ -324,22 +330,44 @@ public sealed class AtcEngine
             airport.ArrivalRunway + "|" + airport.DepartureRunway;
         if (_configKey.Length > 0 && newConfigKey != _configKey)
         {
-            // Configuration transition (P1): authorizations tied
-            // to the old runway picture die explicitly instead
-            // of silently following the aircraft to a new runway.
-            // Committed finals are protected by Program (legal
-            // change waits / unsafe change goes around); here we
-            // cancel line-up/take-off/landing clearances so the
-            // next tick re-issues against the new configuration.
+            // Configuration transition by PHASE (Test 191):
+            // future authorizations die and re-issue against
+            // the new picture, but a committed final keeps its
+            // landing clearance and a rolling departure keeps
+            // its take-off clearance: cancelling those silently
+            // would strand an aircraft mid-manoeuvre. Program
+            // decides go-around/re-route; ATC never just erases.
             foreach (var mem in _flights.Values)
             {
-                CancelAuthorization(mem, AtcClearanceKind.LineUp);
-                CancelAuthorization(mem, AtcClearanceKind.Takeoff);
-                CancelAuthorization(mem, AtcClearanceKind.Landing);
-                mem.LandingClearanceIssued = false;
-                mem.TakeoffClearanceIssued = false;
+                var st = mem.Last.State;
+                var committedArrival = st is
+                    AircraftManager.AircraftState.Final or
+                    AircraftManager.AircraftState.FinalApproach or
+                    AircraftManager.AircraftState.Landing or
+                    AircraftManager.AircraftState.Rollout or
+                    AircraftManager.AircraftState.RunwayExit;
+                var rollingDeparture = st is
+                    AircraftManager.AircraftState.Takeoff or
+                    AircraftManager.AircraftState.TakingOff or
+                    AircraftManager.AircraftState.RejectedTakeoff;
+                if (!committedArrival)
+                {
+                    CancelAuthorization(mem, AtcClearanceKind.Landing);
+                    mem.LandingClearanceIssued = false;
+                }
+                if (!rollingDeparture)
+                {
+                    // Line-up has not started rolling: cancel
+                    // line-up + any take-off clearance.
+                    CancelAuthorization(mem, AtcClearanceKind.LineUp);
+                    CancelAuthorization(mem, AtcClearanceKind.Takeoff);
+                    mem.TakeoffClearanceIssued = false;
+                }
                 mem.LastTransmissionKey = "";
             }
+            // Wake events survive a configuration change: the
+            // vortices do not care which end is now active.
+            // WakeWaitSec matches dependent/opposite ends.
         }
         _configKey = newConfigKey;
         _airport = airport;
@@ -357,19 +385,53 @@ public sealed class AtcEngine
     }
 
 
-    private double WakeWaitSec(AtcFlightSnapshot f, DateTime now)
+    private static bool SamePhysicalRunway(string a, string b)
     {
-        // Departure-departure / arrival-departure wake after
-        // the leader vacated (occupancy already handled).
-        if (!_lastWakeEvent.TryGetValue(RunwayFor(f), out var ev) ||
-            ev.Key == f.Key)
-            return 0;
-        var need = WakeSeparationSec(ev.Departure
-                ? AtcWakeOperation.DepartureDeparture
-                : AtcWakeOperation.ArrivalDeparture,
-            ev.Wake, f.WakeCategory, f.SpeedKt);
-        return Math.Max(0,
-            need - (now - ev.AtUtc).TotalSeconds);
+        // 24R <-> 06L, 09 <-> 27: opposite ends, same pavement.
+        static (int Num, char Suffix) Parse(string r)
+        {
+            r = r.Trim().ToUpperInvariant();
+            var digits = new string(r.TakeWhile(char.IsDigit).ToArray());
+            var suffix = r.Length > digits.Length ? r[^1] : '\0';
+            return (int.TryParse(digits, out var n) ? n : -1, suffix);
+        }
+        var (na, sa) = Parse(a); var (nb, sb) = Parse(b);
+        if (na < 0 || nb < 0) return false;
+        var mirrored = (sa, sb) switch
+        {
+            ('L', 'R') or ('R', 'L') or ('C', 'C') => true,
+            ('\0', '\0') => true,
+            _ => false
+        };
+        return mirrored && Math.Abs(na - nb) == 18;
+    }
+
+    private double WakeWaitSec(AtcFlightSnapshot f, DateTime now,
+        bool followerArrival = false)
+    {
+        // Wake after the leader vacated (occupancy handled
+        // separately). Events survive configuration changes
+        // and apply across dependent / opposite ends.
+        var runway = RunwayFor(f);
+        var wait = 0.0;
+        foreach (var ev in _lastWakeEvent.Values)
+        {
+            if (ev.Key == f.Key) continue;
+            if (!RunwaysDependent(ev.Runway, runway) &&
+                !SamePhysicalRunway(ev.Runway, runway)) continue;
+            var op = (ev.Departure, followerArrival) switch
+            {
+                (true, true) => AtcWakeOperation.DepartureArrival,
+                (true, false) => AtcWakeOperation.DepartureDeparture,
+                (false, true) => AtcWakeOperation.ArrivalArrival,
+                _ => AtcWakeOperation.ArrivalDeparture
+            };
+            var need = WakeSeparationSec(op, ev.Wake,
+                f.WakeCategory, f.SpeedKt);
+            wait = Math.Max(wait,
+                need - (now - ev.AtUtc).TotalSeconds);
+        }
+        return Math.Max(0, wait);
     }
 
     // ---- Authorization state machine (P1) ----
@@ -412,9 +474,10 @@ public sealed class AtcEngine
         mem.Authorizations[kind] = new Authorization
         {
             Kind = kind,
-            State = readbackExpected
-                ? AtcAuthorizationState.Readback
-                : AtcAuthorizationState.Issued,
+            // Issued is not read back: Readback is only
+            // reached when Transmit validates the pilot's
+            // actual (simulated) readback, Test 191.
+            State = AtcAuthorizationState.Issued,
             Runway = runway, Text = text, IssuedUtc = now,
             Version = (old?.Version ?? 0) + 1
         };
@@ -527,20 +590,38 @@ public sealed class AtcEngine
                         ga.State = AtcAuthorizationState.Executing;
                 }
             }
-            if (!mem.WakeEventRecorded && f.State is
-                    AircraftManager.AircraftState.TakingOff or
+            // Wake events (Test 191 cases): liftoff, touchdown,
+            // bounce (Rollout->Landing re-touches: clock
+            // restarts), balked landing / go-around from final
+            // (vortices were generated on approach), and RTO
+            // (no liftoff wake; occupancy blocks instead).
+            var prevState = mem.Last.State;
+            void RecordWake(bool departure) =>
+                _lastWakeEvent[RunwayFor(f)] = (f.WakeCategory,
+                    nowUtc, departure, f.Key, RunwayFor(f));
+            if (f.State == AircraftManager.AircraftState.TakingOff &&
+                !mem.WakeEventRecorded)
+            { mem.WakeEventRecorded = true; RecordWake(true); }
+            if (f.State == AircraftManager.AircraftState.Rollout &&
+                prevState != AircraftManager.AircraftState.Rollout)
+            { mem.WakeEventRecorded = true; RecordWake(false); }
+            if (f.State == AircraftManager.AircraftState.Landing &&
+                prevState == AircraftManager.AircraftState.Rollout)
+                RecordWake(false); // bounce: fresh touchdown
+            if (f.State == AircraftManager.AircraftState.GoAround &&
+                prevState is AircraftManager.AircraftState.Final or
+                    AircraftManager.AircraftState.FinalApproach or
+                    AircraftManager.AircraftState.Landing or
                     AircraftManager.AircraftState.Rollout)
-            {
-                mem.WakeEventRecorded = true;
-                _lastWakeEvent[RunwayFor(f)] = (
-                    f.WakeCategory, nowUtc,
-                    f.State == AircraftManager.AircraftState.TakingOff,
-                    f.Key);
-            }
+                RecordWake(false); // balked / touch-and-go wake
+            if (f.State ==
+                    AircraftManager.AircraftState.RejectedTakeoff &&
+                _lastWakeEvent.TryGetValue(RunwayFor(f), out var rtoEv) &&
+                rtoEv.Key == f.Key && rtoEv.Departure)
+                _lastWakeEvent.Remove(RunwayFor(f)); // never lifted off
             if (f.State is AircraftManager.AircraftState.Parked or
                     AircraftManager.AircraftState.Complete or
                     AircraftManager.AircraftState.HoldingShort or
-                    AircraftManager.AircraftState.GoAround or
                     AircraftManager.AircraftState.FinalApproach)
                 mem.WakeEventRecorded = false;
             mem.Last = f;
@@ -559,9 +640,12 @@ public sealed class AtcEngine
         // Emergencia/prioridad mandan en la secuencia, no solo
         // en el strip (auditoría 185). ETA desconocido/no
         // finito = obstáculo: ordena primero y bloquea.
+        // Unknown ETA sorts LAST (Test 192): -1 made an
+        // ETA-less strip the phantom leader of every final
+        // and cancelled real landing clearances.
         static double EtaKey(AtcFlightSnapshot f) =>
             f.EtaThresholdSec is { } e && double.IsFinite(e)
-                ? e : -1;
+                ? e : double.MaxValue;
         // Physical sequence (P1): an emergency behind another
         // arrival cannot land first by reordering a list. Order
         // is ETA/distance on the same timeline; emergency and
@@ -633,8 +717,8 @@ public sealed class AtcEngine
                     PredictedRunwayClearSec(o, nowUtc));
             var firstArrivalEta = relArrivals.Count == 0
                 ? (double?)null
-                : EtaKey(relArrivals[0]) < 0
-                    ? 0 : EtaKey(relArrivals[0]);
+                : EtaKey(relArrivals[0]) == double.MaxValue
+                    ? (double?)null : EtaKey(relArrivals[0]);
 
             if (groundHold)
                 reason = why!;
@@ -818,19 +902,52 @@ public sealed class AtcEngine
                     o.State != AircraftManager.AircraftState.LineUp ||
                     eta > PredictedDepartureOccupancySec(o) +
                           SafetyBufferSec());
+                // Wake clock of a leader who already vacated
+                // (departed, touched down, bounced, balked):
+                // follower threshold ETA must outlast it.
+                var wakeWaitArrival = WakeWaitSec(f, nowUtc,
+                    followerArrival: true);
+                // Anticipated-separation margin only exists
+                // when something must clear (Test 192): with
+                // an empty runway, 0 <= eta-5 failed inside
+                // ~5 s to threshold and tower ordered a
+                // go-around for a runway nobody occupied
+                // (log 130241, EGLL 27L).
+                var mustClearSec = Math.Max(
+                    relClearSec + wakeAfterOccupant,
+                    wakeWaitArrival);
                 var clearByThreshold = lineUpWillDepart &&
-                    relClearSec + wakeAfterOccupant <=
-                    eta - AnticipatedSeparationMarginSec();
+                    (mustClearSec <= 0 ||
+                     mustClearSec <= eta -
+                         AnticipatedSeparationMarginSec());
                 var wxArr = RunwayWeatherRestriction(f, true);
-                landing = wxArr == null && etaKnown && wakeOk &&
+                landing = wxArr == null && wakeOk &&
                           clearByThreshold &&
+                          (etaKnown ||
+                           f.HeightAboveThresholdFt.HasValue) &&
                           relArrivals.FirstOrDefault()?.Key == f.Key;
+                // Clearance latch on short final (192): once
+                // cleared and below 600 ft, only a physical
+                // occupant or weather cancels it. Wake/
+                // sequence/ETA bookkeeping flipping late
+                // must not manufacture a DA go-around over
+                // an empty runway.
+                var clearanceLatched = !landing &&
+                    mem.LandingClearanceIssued && wxArr == null &&
+                    relOccupants.Count == 0 &&
+                    f.HeightAboveThresholdFt is { } hLatch &&
+                    hLatch <= 600;
+                if (clearanceLatched) landing = true;
                 // Anticipated separation, stated in the reason so
                 // Jon can see why a landing clearance exists while
                 // another aircraft is still physically on the
                 // runway vacating.
                 reason = landing
-                    ? relOccupants.Count == 0
+                    ? clearanceLatched
+                        ? "runway clear · clearance latched " +
+                          $"(occupants 0, wakeOk {wakeOk}, " +
+                          $"eta {(etaKnown ? eta.ToString("F0") : "?")} s)"
+                        : relOccupants.Count == 0
                         ? "runway clear"
                         : $"anticipated separation · runway clear " +
                           $"in {relClearSec:F0} s, " +
@@ -877,34 +994,57 @@ public sealed class AtcEngine
                         $"{SpokenRunway(runway)}, " +
                         $"{SpokenCallsign(f)}.");
                 }
-                // DA/DH + MAPt (P1): the decision point is a
-                // procedure point (height above threshold /
-                // MAPt distance), not ETA alone. Earlier only
-                // when landing is already impossible (runway
-                // cannot clear, wake cannot be made, weather
-                // restriction) so the missed approach is flown
-                // with height. Unknown height falls back to a
-                // conservative ETA gate for external traffic.
-                var atDecisionPoint =
+                // Three separate conditions (Test 191):
+                // approach minima (SIMULATED_DECISION_HEIGHT +
+                // visual reference), ATC clearance, runway
+                // safety. MAPt only if published; threshold
+                // distance is not a MAPt. Unknown height keeps
+                // a conservative ETA floor for external traffic.
+                var atSimulatedDecisionHeight =
                     (f.State is AircraftManager.AircraftState.FinalApproach
                         or AircraftManager.AircraftState.Final) &&
                     ((f.HeightAboveThresholdFt.HasValue &&
                      f.HeightAboveThresholdFt.Value <=
-                         Math.Max(50, f.DecisionHeightFt)) ||
-                    (f.MissedApproachPointDistanceM.HasValue &&
-                     f.MissedApproachPointDistanceM.Value <= 0) ||
+                         Math.Max(50, f.SimulatedDecisionHeightFt)) ||
                     (!f.HeightAboveThresholdFt.HasValue &&
                      etaKnown && eta <= 18));
-                var impossible = wxArr != null || !wakeOk ||
-                    !clearByThreshold;
+                var atPublishedMapt =
+                    f.MissedApproachPointIsPublished &&
+                    f.MissedApproachPointDistanceM.HasValue &&
+                    f.MissedApproachPointDistanceM.Value <= 0 &&
+                    f.State is AircraftManager.AircraftState.FinalApproach
+                        or AircraftManager.AircraftState.Final;
+                var approachMinimaOk = f.VisualReferenceAcquired;
+                var runwaySafetyOk = wxArr == null && wakeOk &&
+                    clearByThreshold;
+                var impossible = !runwaySafetyOk;
                 var earlyGate = etaKnown && eta <= Math.Max(18,
                     12 + SafetyBufferSec());
-                if (!landing && !mem.GoAroundIssued &&
-                    (atDecisionPoint ||
-                     (impossible && earlyGate &&
+                var decisionFailure =
+                    atSimulatedDecisionHeight && !approachMinimaOk
+                        ? $"approach minima not met at " +
+                          $"SIMULATED_DECISION_HEIGHT " +
+                          $"{f.SimulatedDecisionHeightFt:F0} ft · " +
+                          "no visual reference"
+                    : atPublishedMapt && !approachMinimaOk
+                        ? "approach minima not met at published MAPt"
+                    : (atSimulatedDecisionHeight || atPublishedMapt) &&
+                      !landing
+                        ? $"no landing clearance at " +
+                          (atPublishedMapt ? "published MAPt"
+                              : $"SIMULATED_DECISION_HEIGHT " +
+                                $"{f.SimulatedDecisionHeightFt:F0} ft") +
+                          $" · height {f.HeightAboveThresholdFt:F0} ft, " +
+                          $"VS {f.VerticalSpeedFpm:F0} fpm"
+                    : null;
+                if (!mem.GoAroundIssued &&
+                    (decisionFailure != null ||
+                     (!landing && impossible && earlyGate &&
                       f.State == AircraftManager.AircraftState.FinalApproach)))
                 {
                     goAround = true;
+                    landing = false;
+                    mem.LandingClearanceIssued = false;
                     mem.GoAroundIssued = true;
                     mem.Clearance = "go around";
                     IssueAuthorization(mem,
@@ -912,19 +1052,39 @@ public sealed class AtcEngine
                         mem.Clearance, nowUtc);
                     reason = wxArr != null
                         ? wxArr + " on final"
-                        : atDecisionPoint
-                            ? $"no landing clearance at DA/DH " +
-                              $"{f.DecisionHeightFt:F0} ft / MAPt · " +
-                              $"height {f.HeightAboveThresholdFt:F0} ft, " +
-                              $"VS {f.VerticalSpeedFpm:F0} fpm"
-                            : $"runway not predicted clear · " +
-                                 $"clear {relClearSec:F0} s " +
-                                 $"vs threshold {eta:F0} s";
+                        : decisionFailure ??
+                          $"runway safety · clear {relClearSec:F0} s " +
+                          $"vs threshold {eta:F0} s";
+                    // Phrase names the real blocker (192):
+                    // "runway occupied" was spoken for wake,
+                    // sequence and ETA failures too, which
+                    // sent Jon hunting a ghost occupant.
+                    var gaCause = wxArr != null
+                        ? "windshear reported on final. "
+                        : decisionFailure != null &&
+                          !approachMinimaOk
+                            ? "approach minima not met. "
+                            : relOccupants.Count > 0
+                                ? $"runway occupied by " +
+                                  $"{relOccupants[0].Callsign}. "
+                                : !wakeOk && leader != null
+                                    ? $"wake turbulence behind " +
+                                      $"{leader.Callsign}. "
+                                    : wakeWaitArrival > 0
+                                        ? "wake turbulence separation. "
+                                        : "traffic separation. ";
+                    reason += $" · occupants [" +
+                        string.Join(",", relOccupants.Select(o =>
+                            $"{o.Callsign}:{o.State}:" +
+                            $"{RunwayFor(o)}")) +
+                        $"] leader {leader?.Callsign ?? "-"} " +
+                        $"wakeOk {wakeOk} wakeWait " +
+                        $"{wakeWaitArrival:F0} clear " +
+                        $"{relClearSec:F0} eta " +
+                        $"{(etaKnown ? eta.ToString("F0") : "?")}";
                     Transmit(nowUtc, f, AtcPosition.Tower,
                         $"{SpokenCallsign(f)}, go around, " +
-                        (wxArr != null
-                            ? "windshear reported on final. "
-                            : "runway occupied. ") +
+                        gaCause +
                         MissedApproachPhrase(f) + ", contact " +
                         $"Approach {SpokenFrequency(Frequency(AtcPosition.Approach))}.",
                         false, 100,
@@ -1328,14 +1488,77 @@ public sealed class AtcEngine
 
     public bool ValidateReadback(string clearance, string readback)
     {
-        var critical = new[]
-        {
-            "runway", "cleared", "hold short", "line up",
-            "squawk", "flight level", "heading"
-        };
+        // Test 191: values, not just keywords. "Runway zero
+        // seven" does not read back "runway two seven".
         var c = Normalize(clearance);
         var r = Normalize(readback);
-        return critical.Where(c.Contains).All(r.Contains);
+        var critical = new[]
+        {
+            "cleared", "hold short", "line up", "go around",
+            "squawk", "flight level", "heading"
+        };
+        if (!critical.Where(c.Contains).All(r.Contains))
+            return false;
+        static string? After(string text, string marker)
+        {
+            var i = text.IndexOf(marker, StringComparison.Ordinal);
+            if (i < 0) return null;
+            var rest = text[(i + marker.Length)..]
+                .TrimStart(' ', ',', '.');
+            var tokens = rest.Split(' ',
+                StringSplitOptions.RemoveEmptyEntries);
+            var spoken = new HashSet<string>
+            {
+                "zero","one","two","tree","three","fower","four",
+                "fife","five","six","seven","eight","niner","nine",
+                "left","right","center","centre"
+            };
+            var taken = tokens.TakeWhile(t =>
+                spoken.Contains(t.Trim(',', '.')) ||
+                t.All(char.IsDigit)).Select(t => t.Trim(',', '.'));
+            var joined = string.Join(" ", taken);
+            return joined.Length == 0 ? null : joined;
+        }
+        foreach (var marker in new[]
+                 { "runway", "squawk", "flight level", "heading" })
+        {
+            var expected = After(c, marker);
+            if (expected != null && After(r, marker) != expected)
+                return false;
+        }
+        return true;
+    }
+
+    // Deterministic occasional incorrect readback (human
+    // error budget), always caught and corrected on freq.
+    private bool InjectReadbackError(DateTime now,
+        AtcFlightSnapshot f, string text)
+    {
+        var rate = double.IsFinite(HumanErrorRate)
+            ? Math.Clamp(HumanErrorRate, 0, 1) : 0;
+        if (rate <= 0 || !Normalize(text).Contains("runway"))
+            return false;
+        var seedText = f.Key + "|readback|" + text + "|" +
+            now.ToString("yyyyMMddHH", CultureInfo.InvariantCulture);
+        var seed = 23;
+        foreach (var ch in seedText) seed = seed * 31 + ch;
+        return new Random(seed).NextDouble() < rate;
+    }
+
+    private static string CorruptRunwayReadback(string readback)
+    {
+        // Flip left/right or first spoken digit: a classic
+        // wrong-runway readback the controller must catch.
+        if (readback.Contains(" left"))
+            return readback.Replace(" left", " right");
+        if (readback.Contains(" right"))
+            return readback.Replace(" right", " left");
+        foreach (var (a, b) in new[]
+                 { ("two", "tree"), ("tree", "two"),
+                   ("one", "two"), ("fower", "fife") })
+            if (readback.Contains(a))
+                return readback.Replace(a, b);
+        return readback;
     }
 
     public string ExportLearningJson() =>
@@ -1694,11 +1917,63 @@ public sealed class AtcEngine
             text, pilot,
             pilot ? PilotVoice(f) : ControllerVoice(position),
             priority, now.AddSeconds(45)));
-        if (readback != null)
-            _pending.Add(new AtcTransmission(now.AddSeconds(2),
-                position, Frequency(position), f.Callsign, readback,
-                true, PilotVoice(f), priority - 1,
+        if (readback == null) return;
+        // Readback is validated, never assumed (Test 191).
+        // Authorization stays Issued until a correct readback;
+        // an incorrect one gets "negative" + correction and
+        // only the corrected readback moves it to Readback.
+        var spoken = InjectReadbackError(now, f, text)
+            ? CorruptRunwayReadback(readback) : readback;
+        var correct = ValidateReadback(text, spoken);
+        _pending.Add(new AtcTransmission(now.AddSeconds(2),
+            position, Frequency(position), f.Callsign, spoken,
+            true, PilotVoice(f), priority - 1,
+            now.AddSeconds(45)));
+        if (!correct)
+        {
+            _pending.Add(new AtcTransmission(now.AddSeconds(4),
+                position, Frequency(position),
+                $"{_airport.Ident} {position}",
+                $"{SpokenCallsign(f)}, negative, readback " +
+                $"incorrect. {text}", false,
+                ControllerVoice(position), priority,
                 now.AddSeconds(45)));
+            _pending.Add(new AtcTransmission(now.AddSeconds(6),
+                position, Frequency(position), f.Callsign,
+                readback, true, PilotVoice(f), priority - 1,
+                now.AddSeconds(45)));
+        }
+        if (_flights.TryGetValue(f.Key, out var mem))
+        {
+            var spokenText = Normalize(text);
+            bool KindMatches(AtcClearanceKind k) => k switch
+            {
+                AtcClearanceKind.Landing =>
+                    spokenText.Contains("cleared to land"),
+                AtcClearanceKind.Takeoff =>
+                    spokenText.Contains("cleared for take-off") ||
+                    spokenText.Contains("cleared for takeoff"),
+                AtcClearanceKind.LineUp =>
+                    spokenText.Contains("line up"),
+                AtcClearanceKind.GoAround =>
+                    spokenText.Contains("go around"),
+                AtcClearanceKind.Hold =>
+                    spokenText.Contains("hold"),
+                _ => true
+            };
+            var auth = mem.Authorizations.Values
+                .Where(a => a.State ==
+                    AtcAuthorizationState.Issued &&
+                    KindMatches(a.Kind))
+                .OrderByDescending(a => a.IssuedUtc)
+                .FirstOrDefault();
+            if (auth != null)
+            {
+                auth.ReadbackText = readback;
+                auth.ReadbackCorrect = true;
+                auth.State = AtcAuthorizationState.Readback;
+            }
+        }
     }
 
     public AtcVoiceProfile ControllerVoice(AtcPosition position)
