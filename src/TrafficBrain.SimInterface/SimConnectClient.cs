@@ -217,8 +217,7 @@ public class SimConnectClient : IDisposable
         public double QnhHpa;          // SEA LEVEL PRESSURE, millibars = hPa
         public double VisibilityMeters;
         public double PrecipState;     // mask: 2 none, 4 rain, 8 snow
-        public double PrecipRate;      // enum 0 very low .. 4 very high
-        public double WindGustKt;
+        public double PrecipRate;      // millimeters of water
         public double ZuluTimeSeconds;
         public double ZuluDay; public double ZuluMonth; public double ZuluYear;
         public double LocalDay; public double LocalMonth; public double LocalYear;
@@ -2869,8 +2868,14 @@ public class SimConnectClient : IDisposable
         _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "AMBIENT PRECIP STATE", "mask", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
         // Test 186 sync: date/Zulu/gust/precip-rate/magvar in the
         // same 1 Hz packet; order must match UserPositionData.
-        _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "AMBIENT PRECIP RATE", "enum", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
-        _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "AMBIENT WIND GUST", "knots", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+        _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "AMBIENT PRECIP RATE", "millimeters of water", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+        // Test 190: AMBIENT WIND GUST does not exist as a SimVar.
+        // Registering it made SimConnect omit the field and shift
+        // every later field one slot: gust read ZULU TIME seconds
+        // (~42000 "kt"), which poisoned turbulence, windshear,
+        // storm suspension and lateral drift (Jon logs 2026-12-26:
+        // wind 42442 kt, go-around headwind loss 7116 kt). Gust is
+        // now derived in Program from wind-velocity variation.
         _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "ZULU TIME", "seconds", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
         _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "ZULU DAY OF MONTH", "number", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
         _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "ZULU MONTH OF YEAR", "number", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
@@ -4018,7 +4023,7 @@ public class SimConnectClient : IDisposable
                 VisibilityMeters = position.VisibilityMeters,
                 PrecipState = (int)position.PrecipState,
                 PrecipRate = position.PrecipRate,
-                WindGustKt = position.WindGustKt,
+                WindGustKt = 0, // derived in Program (Test 190)
                 ZuluTimeSeconds = position.ZuluTimeSeconds,
                 ZuluDay = (int)position.ZuluDay,
                 ZuluMonth = (int)position.ZuluMonth,

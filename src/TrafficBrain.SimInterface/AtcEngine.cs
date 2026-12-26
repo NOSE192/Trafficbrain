@@ -539,7 +539,9 @@ public sealed class AtcEngine
             }
             if (f.State is AircraftManager.AircraftState.Parked or
                     AircraftManager.AircraftState.Complete or
-                    AircraftManager.AircraftState.HoldingShort)
+                    AircraftManager.AircraftState.HoldingShort or
+                    AircraftManager.AircraftState.GoAround or
+                    AircraftManager.AircraftState.FinalApproach)
                 mem.WakeEventRecorded = false;
             mem.Last = f;
             mem.Position = PositionFor(f.State);
@@ -884,13 +886,15 @@ public sealed class AtcEngine
                 // with height. Unknown height falls back to a
                 // conservative ETA gate for external traffic.
                 var atDecisionPoint =
-                    (f.HeightAboveThresholdFt.HasValue &&
+                    (f.State is AircraftManager.AircraftState.FinalApproach
+                        or AircraftManager.AircraftState.Final) &&
+                    ((f.HeightAboveThresholdFt.HasValue &&
                      f.HeightAboveThresholdFt.Value <=
                          Math.Max(50, f.DecisionHeightFt)) ||
                     (f.MissedApproachPointDistanceM.HasValue &&
                      f.MissedApproachPointDistanceM.Value <= 0) ||
                     (!f.HeightAboveThresholdFt.HasValue &&
-                     etaKnown && eta <= 18);
+                     etaKnown && eta <= 18));
                 var impossible = wxArr != null || !wakeOk ||
                     !clearByThreshold;
                 var earlyGate = etaKnown && eta <= Math.Max(18,

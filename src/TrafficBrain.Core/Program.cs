@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 189;
+    private const int TestNumber = 190;
 
     private static SimConnectClient? _simConnect;
     // Test 173: last read-only GSX snapshot of the USER aircraft
@@ -117,6 +117,7 @@ public partial class ProgramH4
     private static int _simPrecipState;
     private static double _simPrecipRate;
     private static double _simWindGustKt;
+    private static double _simWindEmaKt;
     private static double _simZuluTimeSeconds;
     private static (int D,int M,int Y) _simZuluDate;
     private static (int D,int M,int Y) _simLocalDate;
@@ -259,6 +260,7 @@ public partial class ProgramH4
             Log.Logger = new LoggerConfiguration()
                 .MinimumLevel.Debug()
                 .WriteTo.File(_sessionLogPath, rollOnFileSizeLimit: false, retainedFileCountLimit: 30,
+                    buffered: true, flushToDiskInterval: TimeSpan.FromSeconds(1),
                     outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} [{Level:u3}] {Message:lj}{NewLine}{Exception}")
                 .CreateLogger();
 
@@ -309,7 +311,7 @@ public partial class ProgramH4
             FsltlCatalog.LoadIndex(communityRoots,
                 System.IO.Path.Combine(
                     AppDomain.CurrentDomain.BaseDirectory,
-                    "fsltl-titles-cache-v189.json"));
+                    "fsltl-titles-cache-v190.json"));
             _ = System.Threading.Tasks.Task.Run(() =>
                 GsxAircraftProfiles.Load(communityRoots));
             // Test 181: door/cargo stations from the FSLTL
@@ -328,7 +330,7 @@ public partial class ProgramH4
                         AppDomain.CurrentDomain.BaseDirectory,
                         // v153: new roles (ACU/ASU/cobus/ULD/
                         // chocks) force a fresh GSX scan.
-                        "ground-vehicles-cache-v189.json")));
+                        "ground-vehicles-cache-v190.json")));
             var firstManager = new AircraftManager(
                 loggerFactory.CreateLogger<AircraftManager>(), _simConnect, _nextRequestOffset);
             _nextRequestOffset += 10;
@@ -384,7 +386,9 @@ public partial class ProgramH4
                             .TrafficSnapshot(pos.Lat, pos.Lon,
                                 fleet[i].GetState(),
                                 fleet[i].GetSpeedKts(),
-                                fleet[i].GetHeading(), i);
+                                fleet[i].GetHeading(), i,
+                                fleet[i].Profile.Type.LengthMeters,
+                                fleet[i].Profile.Type.WingspanMeters);
                     }
                     for (var i = 0; i < fleet.Length; i++)
                     {
@@ -469,15 +473,35 @@ public partial class ProgramH4
                 _userLat = e.Latitude; _userLon = e.Longitude;
                 // Sync wind/temperature/time from the sim: runway in
                 // use and aircraft behaviour follow sim weather.
-                _simWindDirectionDeg = e.WindDirectionDeg;
-                _simWindVelocityKt = e.WindVelocityKt;
-                _simTemperatureC = e.TemperatureC;
+                // Test 190 sanity gate: every env field is
+                // range-checked before it can poison wind,
+                // runway choice or ATC storm logic. Gust has
+                // no SimVar; it is derived from the variation
+                // of the 1 Hz wind velocity (EMA deviation).
+                static double Sane(double v, double lo, double hi,
+                    double fallback) => double.IsFinite(v) &&
+                    v >= lo && v <= hi ? v : fallback;
+                _simWindDirectionDeg = Sane(e.WindDirectionDeg,
+                    0, 360, _simWindDirectionDeg);
+                _simWindVelocityKt = Sane(e.WindVelocityKt,
+                    0, 80, _simWindVelocityKt);
+                if (_simWindEmaKt <= 0) _simWindEmaKt =
+                    _simWindVelocityKt;
+                var gustIncKt = Math.Clamp(
+                    Math.Abs(_simWindVelocityKt - _simWindEmaKt)
+                    * 2.0, 0, 20);
+                _simWindEmaKt += (_simWindVelocityKt -
+                    _simWindEmaKt) * 0.08;
+                _simWindGustKt = _simWindVelocityKt + gustIncKt;
+                _simTemperatureC = Sane(e.TemperatureC,
+                    -70, 60, _simTemperatureC);
                 _simLocalTimeSeconds = e.LocalTimeSeconds;
-                _simQnhHpa = e.QnhHpa;
-                _simVisibilityMeters = e.VisibilityMeters;
-                _simPrecipState = e.PrecipState;
-                _simPrecipRate = e.PrecipRate;
-                _simWindGustKt = e.WindGustKt;
+                _simQnhHpa = Sane(e.QnhHpa, 850, 1100, _simQnhHpa);
+                _simVisibilityMeters = Sane(e.VisibilityMeters,
+                    0, 200000, _simVisibilityMeters);
+                _simPrecipState = e.PrecipState is 2 or 4 or 8
+                    ? e.PrecipState : 2;
+                _simPrecipRate = Sane(e.PrecipRate, 0, 100, 0);
                 _simZuluTimeSeconds = e.ZuluTimeSeconds;
                 _simZuluDate = (e.ZuluDay, e.ZuluMonth, e.ZuluYear);
                 _simLocalDate = (e.LocalDay, e.LocalMonth, e.LocalYear);
@@ -491,8 +515,10 @@ public partial class ProgramH4
                 {
                     _simEnvLogKey = envKey;
                     Log.Information("🌦 Sim env: QNH {Qnh:F0} hPa, visibilidad {Vis:F0} m, {Precip}, viento {WindDir:F0}°/{WindKt:F0} kt, {Temp:F0} °C",
-                        e.QnhHpa, e.VisibilityMeters, PrecipText(e.PrecipState),
-                        e.WindDirectionDeg, e.WindVelocityKt, e.TemperatureC);
+                        _simQnhHpa, _simVisibilityMeters,
+                        PrecipText(_simPrecipState),
+                        _simWindDirectionDeg, _simWindVelocityKt,
+                        _simTemperatureC);
                 }
                 if (_runwayEnds.Count > 0 && (DateTime.UtcNow-_runwayEvalAt).TotalSeconds>5)
                 { _runwayEvalAt=DateTime.UtcNow; SelectRunwayInUse(new AircraftInstance(AircraftTypeProfile.A320Neo, FlightLoad.Random(AircraftTypeProfile.A320Neo,new Random(),300))); }
@@ -501,7 +527,7 @@ public partial class ProgramH4
                     m.WindDirectionDeg = e.WindDirectionDeg;
                     m.WindSpeedKt = e.WindVelocityKt;
                     m.WindGustKt = Math.Max(0,
-                        e.WindGustKt - e.WindVelocityKt);
+                        _simWindGustKt - _simWindVelocityKt);
                     // Test 146: OAT+QNH feed density/performance.
                     m.OutsideAirTempC = e.TemperatureC;
                     m.QnhHpa = e.QnhHpa;
@@ -1989,23 +2015,69 @@ public partial class ProgramH4
                     start, manager));
             }
 
-            // Arrivals already coming: final/rollout states plus
-            // just-spawned ones still NotSpawned/Airborne (rapid
-            // clicks stacked them on the same point before the
-            // first one's state became FinalApproach).
-            int ArrivalsAhead() => _fleet.Count(o =>
-                o.GetState() is
-                    AircraftManager.AircraftState.FinalApproach or
-                    AircraftManager.AircraftState.Final or
-                    AircraftManager.AircraftState.Base or
-                    AircraftManager.AircraftState.Downwind or
-                    AircraftManager.AircraftState.GoAround or
-                    AircraftManager.AircraftState.Landing or
-                    AircraftManager.AircraftState.Rollout or
-                    AircraftManager.AircraftState.RunwayExit ||
-                (o.GetState() is AircraftManager.AircraftState.NotSpawned
-                    or AircraftManager.AircraftState.Airborne) &&
-                o.GetAltitudeFt() > _groundAltitudeFt + 500);
+            // Test 190 landing slot: spawn distance from ETA +
+            // wake separation, not a 2.5 km counter increment
+            // that put every follower inside wake minima and
+            // manufactured go-arounds for all but the leader.
+            double LandingSlotDistanceM(
+                (string Name,double Lat,double Lon,double Heading,double Length,double ThrElevFt,double FarElevFt) rwy,
+                AircraftInstance aircraft, double baseM)
+            {
+                static double WakeNm(char l, char fo) => (l, fo) switch
+                {
+                    ('J','H') => 6, ('J','M') => 7, ('J',_) => 8,
+                    ('H','M') => 5, ('H','L') => 6, ('M','L') => 5,
+                    _ => 3
+                };
+                var speedMs = Math.Max(55,
+                    aircraft.ApproachSpeedKts + 12) * 0.514444;
+                var requiredEtaSec = baseM / speedMs;
+                var myWake = AircraftProfileCatalog
+                    .GetOrDefault(aircraft.Type.IcaoType).WakeCategory;
+                foreach (var o in _fleet)
+                {
+                    var st = o.GetState();
+                    var pos = o.GetPosition();
+                    var distM = PreparedTaxiGraph.DistanceMeters(
+                        pos.Lat, pos.Lon, rwy.Lat, rwy.Lon);
+                    var oWake = AircraftProfileCatalog
+                        .GetOrDefault(o.Profile.Type.IcaoType)
+                        .WakeCategory;
+                    if (st is AircraftManager.AircraftState.FinalApproach
+                            or AircraftManager.AircraftState.Final
+                            or AircraftManager.AircraftState.Base
+                            or AircraftManager.AircraftState.Downwind
+                            or AircraftManager.AircraftState.GoAround
+                            or AircraftManager.AircraftState.Landing
+                            or AircraftManager.AircraftState.Rollout
+                            or AircraftManager.AircraftState.RunwayExit)
+                    {
+                        var pathM = distM + st switch
+                        {
+                            AircraftManager.AircraftState.Downwind => 9000,
+                            AircraftManager.AircraftState.Base => 4500,
+                            AircraftManager.AircraftState.GoAround => 12000,
+                            _ => 0
+                        };
+                        var leaderEta = pathM / Math.Max(55,
+                            o.GetSpeedKts()) / 0.514444;
+                        var wakeSec = WakeNm(oWake, myWake) * 1852.0
+                            / speedMs;
+                        requiredEtaSec = Math.Max(requiredEtaSec,
+                            leaderEta + wakeSec + 10);
+                    }
+                    else if (st is AircraftManager.AircraftState.LineUp
+                            or AircraftManager.AircraftState.Takeoff
+                            or AircraftManager.AircraftState.TakingOff)
+                    {
+                        // Do not teleport into a protected
+                        // departure gap (deadlock in Jon's log).
+                        requiredEtaSec = Math.Max(requiredEtaSec,
+                            115 + WakeNm(oWake, myWake) * 10);
+                    }
+                }
+                return requiredEtaSec * speedMs;
+            }
 
             void ReserveStand(AircraftManager owner, Parking? stand,
                 bool atStand)
@@ -2879,8 +2951,14 @@ public partial class ProgramH4
                 if (choice == null) return;
                 var aircraft = choice.Instance;
                 var rwy = SelectRunwayInUse(aircraft, arrival: true);
-                var arrivalsAhead = ArrivalsAhead();
-                var finalDistanceM = 5000 + arrivalsAhead * 2500.0;
+                var finalDistanceM = LandingSlotDistanceM(
+                    rwy, aircraft, 5000);
+                if (finalDistanceM > 22000)
+                {
+                    statusText.Text += "\n\nLANDING queued: no wake slot yet.";
+                    ScheduleStart(() => Click(landingButton), 5);
+                    return;
+                }
                 var (spawnLat, spawnLon) = OffsetMeters(rwy.Lat, rwy.Lon, rwy.Heading, -finalDistanceM);
                 var spawnAltFt = rwy.ThrElevFt + aircraft.Type.WheelThresholdCrossingHeightFt +
                                  finalDistanceM * Math.Tan(3.0 * Math.PI / 180.0) * 3.28084;
@@ -2919,8 +2997,17 @@ public partial class ProgramH4
                 var rwy = SelectRunwayInUse(aircraft, arrival: true);
                 // Queue behind arrivals already on final instead of
                 // spawning stacked on the same point.
-                var arrivalsAhead = ArrivalsAhead();
-                var finalDistanceM = 8000 + arrivalsAhead * 2500.0;
+                var finalDistanceM = LandingSlotDistanceM(
+                    rwy, aircraft, 8000);
+                if (finalDistanceM > 22000)
+                {
+                    statusText.Text += "\n\nLANDING→GATE queued: no wake slot yet.";
+                    ScheduleStart(() => Click(landingGateButton), 5);
+                    return;
+                }
+                Log.Information(
+                    "🛬 Landing slot {Callsign}: final {Km:F1} km (wake-spaced)",
+                    aircraft.Type.IcaoType, finalDistanceM / 1000.0);
                 var (spawnLat, spawnLon) = OffsetMeters(
                     rwy.Lat, rwy.Lon, rwy.Heading, -finalDistanceM);
                 var spawnAltFt = rwy.ThrElevFt + aircraft.Type.WheelThresholdCrossingHeightFt +
@@ -5296,7 +5383,7 @@ public partial class ProgramH4
         }
         var blocks = m.GetAtcGroundBlocks();
         double? heightAboveThr = pos.HasValue && rwy.Name != null
-            ? m.GetAltitudeFt() - rwy.ThrElevFt : null;
+            ? m.HeightAboveThresholdFt : null;
         // Local approach minima until Facility publishes DA/MDA
         // per procedure: 200 ft DH in good vis, higher as vis
         // drops. Labelled local, never claimed published.
@@ -5324,7 +5411,10 @@ public partial class ProgramH4
             HeightAboveThresholdFt: heightAboveThr,
             VerticalSpeedFpm: m.GetVerticalSpeedFpm(),
             DecisionHeightFt: decisionHeight,
-            MissedApproachPointDistanceM: distance,
+            MissedApproachPointDistanceM:
+                state is AircraftManager.AircraftState.FinalApproach
+                    or AircraftManager.AircraftState.Final
+                    ? -m.AlongTrackMeters() : null,
             ApproachName: m.CurrentFlightPlan
                 ?.ArrivalProcedureName ?? "",
             MissedApproachLegs: m.CurrentFlightPlan

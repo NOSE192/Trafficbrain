@@ -342,6 +342,7 @@ public class AircraftManager
     private double _verticalSpeedFpm = 0;
     private double _pitchRateDegPerSec = 0;
     private double _lastVelocityWrittenKts = -1;
+    private DateTime _lastSurfacesWriteUtc = DateTime.MinValue;
     private DateTime _lastVelocityWriteUtc = DateTime.MinValue;
     private double _liftoffAltFt = 0;
     private DateTime _lastTakeoffLogUtc = DateTime.MinValue;
@@ -349,9 +350,31 @@ public class AircraftManager
     // ---- Wind physics (all altitudes for now; later synced with sim)
     // Preset intervals set these; gusts are a stochastic process, so
     // every takeoff/landing comes out different, like real life.
-    public double WindDirectionDeg { get; set; } = 270; // from
-    public double WindSpeedKt { get; set; } = 0;
-    public double WindGustKt { get; set; } = 0;         // gust increment
+    // Test 190: wind inputs are sanity-clamped at the boundary.
+    // A shifted SimConnect env packet once fed ~42000 kt here and
+    // every arrival went around for impossible windshear while
+    // lateral drift slammed side to side across the runway.
+    private double _windDirectionDeg = 270;
+    private double _windSpeedKt;
+    private double _windGustKt;
+    public double WindDirectionDeg
+    {
+        get => _windDirectionDeg;
+        set => _windDirectionDeg = double.IsFinite(value)
+            ? ((value % 360) + 360) % 360 : 270;
+    }
+    public double WindSpeedKt
+    {
+        get => _windSpeedKt;
+        set => _windSpeedKt = double.IsFinite(value)
+            ? Math.Clamp(value, 0, 80) : 0;
+    }
+    public double WindGustKt
+    {
+        get => _windGustKt;
+        set => _windGustKt = double.IsFinite(value)
+            ? Math.Clamp(value, 0, 30) : 0; // gust increment
+    }
     // Sim environment for performance (Test 146): outside air
     // temperature and QNH feed air density, so a hot/high departure
     // (Madrid 40 C, Quito 2,850 m) accelerates and climbs worse
@@ -479,6 +502,17 @@ public class AircraftManager
     // across the field, so a fixed ground plane floats/sinks.
     private double? _localGroundAltitudeFt;
     private double GearHeightFt => _gearHeightFt;
+    /// Wheel height above the assigned threshold (DA/DH signal
+    /// shared with ATC so both decide at the same point, 190).
+    public double HeightAboveThresholdFt
+    {
+        get { lock (_sync) return _currentAlt - _gearHeightFt -
+            (_thresholdElevFt ?? _groundAltitudeFt); }
+    }
+    /// Signed along-track from threshold: negative on final,
+    /// positive past it. MAPt distance = -this (Test 190).
+    public double AlongTrackMeters()
+    { lock (_sync) return AlongTrackFromThreshold(); }
     private double GroundPlaneAltitudeFt => _groundAltitudeFt + _gearHeightFt;
     private bool _takenOver;
     private bool _objectInfoSubscribed;
@@ -1188,6 +1222,12 @@ public class AircraftManager
             _verticalSpeedFpm = 0;
             _pitchRateDegPerSec = 0;
             _yawRateDegSec = 0;
+            // No inherited lateral offset/crab/gust across spawns.
+            _lateralDriftM = 0; _crabDeg = 0; _windBankDeg = 0;
+            _windPitchDeg = 0; _gustDirState = 0;
+            _headwindSlowKt = 0; _windshearTimer = 0;
+            _unstableTimer = 0; _turbulence.Reset();
+            _lastSurfacesWriteUtc = DateTime.MinValue;
             _liftoffSent = false;
             _pendingLiftoffInit = false;
             _pendingTouchdownInit = false;
@@ -2102,6 +2142,7 @@ public class AircraftManager
         }
     }
 
+    private bool _tugNeverCoupledLogged;
     private string TugKey => Callsign + "-" + _requestOffset;
 
     private void DispatchTugLocked()
@@ -2111,6 +2152,7 @@ public class AircraftManager
         // (Test 148); if no tug title exists in this sim the
         // pushback still moves (invisible tug, logged).
         _tugWaitSinceUtc = DateTime.UtcNow;
+        _tugNeverCoupledLogged = false;
         _towWaitTugClear = false;
         _simConnect.DispatchTug(TugKey, _currentLat, _currentLon,
             _groundAltitudeFt, _currentHeading,
@@ -2145,9 +2187,16 @@ public class AircraftManager
         if ((DateTime.UtcNow - _tugWaitSinceUtc)
                 .TotalSeconds > 75)
         {
-            _logger.LogWarning(
-                "🚜 {Callsign}: tug never coupled, proceeding " +
-                "without it", Callsign);
+            // Once per pushback: this logged every tick
+            // (3151 lines in 44 s in Jon's log) and the file
+            // writes themselves caused the stutter (Test 190).
+            if (!_tugNeverCoupledLogged)
+            {
+                _tugNeverCoupledLogged = true;
+                _logger.LogWarning(
+                    "🚜 {Callsign}: tug never coupled, proceeding " +
+                    "without it", Callsign);
+            }
             return true;
         }
         return false;
@@ -2527,7 +2576,8 @@ public class AircraftManager
     // refreshed by Program every frame.
     public sealed record TrafficSnapshot(
         double Lat, double Lon, AircraftState State, double SpeedKts,
-        double Heading = 0, int Priority = 999);
+        double Heading = 0, int Priority = 999,
+        double LengthMeters = 37.6, double WingspanMeters = 35.8);
     private List<TrafficSnapshot> _traffic = new();
     public void SetTraffic(List<TrafficSnapshot> traffic)
     { lock (_sync) _traffic = traffic; }
@@ -3564,6 +3614,15 @@ public class AircraftManager
         // Escape is flown even below the 500 ft gate (but not in
         // the flare itself), unlike ordinary weather go-arounds.
         var windshearLossKt = _headwindSlowKt - HeadwindKt;
+        // Impossible loss = corrupt wind state, not weather:
+        // resync the slow mean instead of going around (190).
+        if (!double.IsFinite(windshearLossKt) ||
+            Math.Abs(windshearLossKt) > 60)
+        {
+            _headwindSlowKt = HeadwindKt;
+            windshearLossKt = 0;
+            _windshearTimer = 0;
+        }
         // Anticipated separation: ATC lets a departure go with an
         // arrival on final; the arrival only goes around when it is
         // ~30 s from the threshold and the runway is still not free.
@@ -3951,6 +4010,10 @@ public class AircraftManager
         }
         
         _currentSpeedKts = Approach(_currentSpeedKts, TAXI_SPEED_KTS, _rolloutDecelKtS * dt);
+        // Steer back to the centreline during rollout instead of
+        // integrating the touchdown heading off the side (190).
+        SteerToRunwayCentreline(dt,
+            maxYawRate: _currentSpeedKts > 80 ? 1.2 : 2.5);
         // Follow the runway slope through the rollout.
         _groundAltitudeFt = RunwayGroundElevFt(AlongTrackFromThreshold());
         _currentAlt = GroundPlaneAltitudeFt;
@@ -4332,26 +4395,55 @@ public class AircraftManager
                     (_followMeGapM - 50.0) * 0.25);
             speedKts = Math.Min(speedKts, cap);
         }
-        // Follow the aircraft ahead: keep ~80 m, stop if it stops.
+        // Follow the aircraft ahead with a physical nose-to-tail
+        // gap (Test 190). The old 60 m datum-to-datum stop left
+        // ~5 m behind an A320 for a widebody and overlapped two
+        // A380s; Jon's rule is 40-100 m of clear gap. Geometry is
+        // ahead/lateral in the follower frame so a leader in a
+        // queue curve is still seen (35 deg bearing cone missed it).
         if (onGround && _state is AircraftState.TaxiOut or
-            AircraftState.TaxiIn or AircraftState.RunwayExit)
+            AircraftState.TaxiIn or AircraftState.RunwayExit or
+            AircraftState.LineUp)
         {
             foreach (var t in _traffic)
             {
+                if (t.State is AircraftState.NotSpawned or
+                    AircraftState.Airborne or
+                    AircraftState.FinalApproach or
+                    AircraftState.Final or AircraftState.Base or
+                    AircraftState.Downwind or
+                    AircraftState.GoAround or AircraftState.Climb or
+                    AircraftState.Cruise or AircraftState.Landing)
+                    continue;
                 var d = Distance(_currentLat, _currentLon, t.Lat, t.Lon);
-                if (d > 120) continue;
-                // A yielding aircraft pulled into a bay (Test
-                // 147) must not stop the priority aircraft
-                // beside it; only a real proximity does.
+                if (d > 280) continue;
                 if (t.State is AircraftState.Pushback or
                         AircraftState.Towing && d >= 35)
                     continue;
                 var bearingTo = Bearing(_currentLat, _currentLon, t.Lat, t.Lon);
-                if (Math.Abs(WrapAngle(bearingTo - _currentHeading)) > 35)
+                var relDeg = WrapAngle(bearingTo - _currentHeading);
+                var aheadM = d * Math.Cos(relDeg * Math.PI / 180.0);
+                var lateralM = d * Math.Sin(relDeg * Math.PI / 180.0);
+                if (aheadM <= 0 || Math.Abs(lateralM) > 32) continue;
+                if (Math.Abs(WrapAngle(t.Heading - _currentHeading)) > 75 &&
+                    t.State != AircraftState.HoldingShort)
                     continue;
-                speedKts = d < 60 ? 0
-                    : Math.Min(speedKts, Math.Max(t.SpeedKts,
-                        (d - 60) / 10.0));
+                var heavy = Profile.Type.LengthMeters > 55 ||
+                            t.LengthMeters > 55;
+                var desiredGapM = heavy ? 65.0 : 50.0;
+                var gapM = aheadM
+                    - 0.48 * Profile.Type.LengthMeters
+                    - 0.52 * t.LengthMeters;
+                var excessM = gapM - desiredGapM;
+                // Closing allowance vanishes at the desired gap
+                // and goes negative inside it, so a moving leader
+                // reopens the gap instead of being tailgated at
+                // its own speed; a stopped leader = full stop.
+                var closingKt = Math.Sign(excessM) * Math.Min(6.0,
+                    Math.Sqrt(2 * 0.25 * Math.Abs(excessM)) / 0.514444);
+                var capKt = Math.Max(0, t.SpeedKts + closingKt);
+                if (excessM < 0 && t.SpeedKts < 1) capKt = 0;
+                speedKts = Math.Min(speedKts, capKt);
             }
         }
         // Test 151: ground speed changes are progressive
@@ -4505,7 +4597,8 @@ public class AircraftManager
             if (_state == AircraftState.Landing)
                 crabTarget *= Math.Clamp((_currentAlt - GroundPlaneAltitudeFt) / 50.0, 0, 1);
         }
-        _crabDeg = Approach(_crabDeg, crabTarget, 1.5 * _lastDt);
+        _crabDeg = Approach(_crabDeg, crabTarget,
+            (_state == AircraftState.Landing ? 4.0 : 1.5) * _lastDt);
         // No visual bank on the ground: aileron into wind is a control
         // surface, not a wing dip. Parked/taxi/static stay level.
         var heightAgl = Math.Max(0.0, _currentAlt - GroundPlaneAltitudeFt);
@@ -4545,14 +4638,25 @@ public class AircraftManager
                 Profile.RollResponseFactor) * 0.514444;
             _lateralDriftM += driftRateMs * _lastDt;
             _lateralDriftM *= Math.Exp(-_lastDt / 6.0);
-            _lateralDriftM = Math.Clamp(_lateralDriftM, -30, 30);
+            // Test 190: on final/flare the visual offset must
+            // stay well inside a 45 m runway (half-width 22.5 m);
+            // +-30 m put the centreline datum off the edge.
+            var driftCapM = _state is AircraftState.FinalApproach
+                    or AircraftState.Final or AircraftState.Landing
+                ? 8.0 : 18.0;
+            _lateralDriftM = Math.Clamp(_lateralDriftM,
+                -driftCapM, driftCapM);
         }
         else
         {
             // Never snap to zero at touchdown: that was a sideways
             // teleport of up to 60 m in one frame. Rollout steering
             // absorbs the offset over ~1.5 s instead.
-            _lateralDriftM *= Math.Exp(-_lastDt / 1.5);
+            // Rate-limited absorb (max 1.5 m/s sideways), never
+            // the old exponential snap that slid the aircraft
+            // across the runway in rollout (Test 190).
+            _lateralDriftM = Approach(_lateralDriftM, 0,
+                1.5 * _lastDt);
             if (Math.Abs(_lateralDriftM) < 0.05) _lateralDriftM = 0;
         }
         var driftHdg = (_currentHeading + 90) * Math.PI / 180.0;
@@ -4578,6 +4682,13 @@ public class AircraftManager
         // frozen object back to the ground after liftoff.
         // Ramp flap surfaces towards target and write them.
         _flapCurrent = Approach(_flapCurrent, _flapTarget, 0.25 * _lastDt); // real dt (Test 146), not fixed 16 ms
+        // Test 190: surfaces/axis events at most 10 Hz and only
+        // on change. Six SimConnect calls per aircraft per frame
+        // (also parked) saturated the pump and stuttered the sim.
+        var surfacesDue = (DateTime.UtcNow - _lastSurfacesWriteUtc)
+            .TotalSeconds >= 0.1;
+        if (surfacesDue)
+        {
         sc.SetDataOnSimObject(DataDefinition.FlapSurfaces, objectId,
             SIMCONNECT_DATA_SET_FLAG.DEFAULT, new FlapSurfacesData
             {
@@ -4631,6 +4742,8 @@ public class AircraftManager
         sc.TransmitClientEvent(objectId, ClientEvent.AxisRudder,
             Axis(rudderDeg, 25), EventGroup.Highest,
             SIMCONNECT_EVENT_FLAG.GROUPID_IS_PRIORITY);
+        _lastSurfacesWriteUtc = DateTime.UtcNow;
+        }
 
         // Test 7 isolation: no velocity writes at all. The ~1 s
         // teleport pattern matched the velocity-write cadence.

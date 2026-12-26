@@ -78,7 +78,10 @@ public sealed class TurbulenceEngine
     {
         if (dt <= 0) return;
         dt = Math.Min(dt, 0.1);
-        var gust = Math.Max(0.0, gustIncrementKt);
+        // Sanity clamp: a corrupt gust feed must never become
+        // thousands of kt of turbulence (Test 190).
+        var gust = double.IsFinite(gustIncrementKt)
+            ? Math.Clamp(gustIncrementKt, 0.0, 30.0) : 0.0;
         var h = Math.Max(0.0, heightAglFt);
         var speedMs = Math.Max(25.0, speedKts * 0.514444);
 
