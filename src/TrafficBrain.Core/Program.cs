@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 179;
+    private const int TestNumber = 180;
 
     private static SimConnectClient? _simConnect;
     // Test 173: last read-only GSX snapshot of the USER aircraft
@@ -261,7 +261,7 @@ public partial class ProgramH4
             FsltlCatalog.LoadIndex(communityRoots,
                 System.IO.Path.Combine(
                     AppDomain.CurrentDomain.BaseDirectory,
-                    "fsltl-titles-cache-v179.json"));
+                    "fsltl-titles-cache-v180.json"));
             _ = System.Threading.Tasks.Task.Run(() =>
                 GsxAircraftProfiles.Load(communityRoots));
             _ = System.Threading.Tasks.Task.Run(() =>
@@ -270,7 +270,7 @@ public partial class ProgramH4
                         AppDomain.CurrentDomain.BaseDirectory,
                         // v153: new roles (ACU/ASU/cobus/ULD/
                         // chocks) force a fresh GSX scan.
-                        "ground-vehicles-cache-v179b.json")));
+                        "ground-vehicles-cache-v180.json")));
             var firstManager = new AircraftManager(
                 loggerFactory.CreateLogger<AircraftManager>(), _simConnect, _nextRequestOffset);
             _nextRequestOffset += 10;
@@ -1001,9 +1001,12 @@ public partial class ProgramH4
                     $"{airline} · {name} — variantes FSLTL";
                 catalogVariantTitle.Visibility = Visibility.Visible;
                 catalogVariantScroll.Visibility = Visibility.Visible;
+                var airlineVariants = catalogAirlineMap
+                    .TryGetValue(airline, out var foundVariants)
+                    ? foundVariants
+                    : Array.Empty<(string Type, int Count)>();
                 foreach (var (type, count) in
-                         catalogAirlineMap[airline]
-                             .OrderBy(v => v.Type))
+                         airlineVariants.OrderBy(v => v.Type))
                 {
                     var capturedType = type;
                     var model = FsltlCatalog.TypeProfile(type).Model;
@@ -1025,8 +1028,9 @@ public partial class ProgramH4
             {
                 var captured = airline;
                 var name = ShellAirlineTiles.AirlineName(airline);
-                var variants = FsltlCatalog
-                    .AirlineVariants[airline].Length;
+                var variants = catalogAirlineMap
+                    .TryGetValue(airline, out var found)
+                    ? found.Length : 0;
                 var label = $"{airline} · {name}";
                 var b = CatalogButton(label, 168,
                     $"{label} {variants} variantes FSLTL");
