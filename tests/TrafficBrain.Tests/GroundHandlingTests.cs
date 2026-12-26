@@ -87,6 +87,23 @@ public class GroundHandlingTests
     }
 
     [Fact]
+    public void JetwayHelper_DerivedCfgKeepsHeadOneEntry()
+    {
+        var src = "[GENERAL]\r\nicao_type_designator=\"A20N\"\r\n" +
+            "[SERVICES]\r\nJETWAY=1\r\n" +
+            "[FLTSIM.0]\r\ntitle=\"FSLTL_A20N_ZZZZ\"\r\n" +
+            "[FLTSIM.1]\r\ntitle=\"OTRO\"\r\n";
+        var cfg = GroundLogic.JetwayHelperDerivedAircraftCfg(
+            src, "A20N");
+        Assert.Contains("JETWAY=1", cfg);
+        Assert.Contains(
+            "title=\"TrafficBrain Jetway Helper A20N\"", cfg);
+        Assert.DoesNotContain("FSLTL_A20N_ZZZZ", cfg);
+        Assert.DoesNotContain("[FLTSIM.1]", cfg);
+        Assert.Contains("atc_parking_types=\"GATE,RAMP\"", cfg);
+    }
+
+    [Fact]
     public void JetwayHelper_ManifestAndLayoutAreJson()
     {
         using var manifest = System.Text.Json.JsonDocument.Parse(

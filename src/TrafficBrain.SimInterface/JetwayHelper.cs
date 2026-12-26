@@ -114,8 +114,22 @@ public partial class SimConnectClient
                         "/" + rel.Replace('\\', '/'),
                         new FileInfo(path).Length));
                 }
-                Write("aircraft.cfg",
-                    GroundLogic.JetwayHelperAircraftCfg(
+                // Test 200: clone the type's FULL cfg set
+                // from its FSLTL base folder (local copy).
+                // 195 shipped aircraft+flight_model only and
+                // MSFS answered OBJECT_CONTAINER on the first
+                // placeholder (log 192126, after restart):
+                // the container was incomplete, not unloaded.
+                var baseDir = FindFsltlBaseFolder(root, type);
+                string? Src(string name) => baseDir == null
+                    ? null
+                    : File.Exists(Path.Combine(baseDir, name))
+                        ? Path.Combine(baseDir, name) : null;
+                var srcCfg = Src("aircraft.cfg");
+                Write("aircraft.cfg", srcCfg != null
+                    ? GroundLogic.JetwayHelperDerivedAircraftCfg(
+                        File.ReadAllText(srcCfg), type)
+                    : GroundLogic.JetwayHelperAircraftCfg(
                         type, span));
                 // Empty model: no LOD geometry = invisible.
                 Write("model/model.cfg",
@@ -125,30 +139,45 @@ public partial class SimConnectClient
                     "{\"asset\":{\"version\":\"2.0\"}," +
                     "\"scene\":0,\"scenes\":[{\"nodes\":[]}]," +
                     "\"nodes\":[]}");
-                // Door geometry: copy the type's own
-                // flight_model.cfg from FSLTL when present so
-                // interactive_point.0 is the real L1 door.
-                var src = FindFsltlFlightModel(root, type);
-                if (src != null)
+                foreach (var name in new[]
+                    { "ai.cfg", "engines.cfg", "systems.cfg",
+                      "flight_model.cfg", "cameras.cfg" })
                 {
-                    var dst = Path.Combine(dir,
-                        "flight_model.cfg");
-                    if (!File.Exists(dst) ||
-                        File.GetLastWriteTimeUtc(dst) <
-                        File.GetLastWriteTimeUtc(src))
-                        File.Copy(src, dst, overwrite: true);
-                    written.Add((
-                        "SimObjects/Airplanes/" +
-                        "TrafficBrainJetwayHelper_" + type +
-                        "/flight_model.cfg",
-                        new FileInfo(dst).Length));
+                    var src = Src(name);
+                    if (src != null)
+                    {
+                        var dst = Path.Combine(dir, name);
+                        if (!File.Exists(dst) ||
+                            File.ReadAllText(dst) !=
+                            File.ReadAllText(src))
+                            File.Copy(src, dst, overwrite: true);
+                        written.Add((
+                            "SimObjects/Airplanes/" +
+                            "TrafficBrainJetwayHelper_" + type +
+                            "/" + name,
+                            new FileInfo(dst).Length));
+                    }
+                    else if (name == "ai.cfg")
+                        Write(name,
+                            GroundLogic.JetwayHelperAiCfg());
+                }
+                // panel/soundai/texture folders the cfg set
+                // may reference; empty = silent/invisible.
+                foreach (var sub in new[]
+                    { "panel", "soundai", "texture" })
+                {
+                    Directory.CreateDirectory(
+                        Path.Combine(dir, sub));
+                    Write(sub + "/" + sub + ".cfg",
+                        "[VERSION]\r\nmajor=1\r\nminor=0\r\n");
                 }
             }
             File.WriteAllText(Path.Combine(pkg, "manifest.json"),
                 GroundLogic.JetwayHelperManifestJson());
             File.WriteAllText(Path.Combine(pkg, "layout.json"),
                 GroundLogic.JetwayHelperLayoutJson(written));
-            var isNew = _jetwayPackageRoot != pkg;
+            var isNew = _jetwayPackageRoot != pkg ||
+                written.Count > 0; // Test 200: cfg set changed
             _jetwayPackageRoot = pkg;
             var msg = $"paquete helper en {pkg} " +
                 $"({typeList.Count} tipos)" +
@@ -168,11 +197,12 @@ public partial class SimConnectClient
         }
     }
 
-    private static string? FindFsltlFlightModel(
+    private static string? FindFsltlBaseFolder(
         string communityRoot, string type)
     {
         try
         {
+            string? fallback = null;
             foreach (var pkg in Directory.EnumerateDirectories(
                          communityRoot, "fsltl*"))
             {
@@ -182,14 +212,18 @@ public partial class SimConnectClient
                 foreach (var dir in Directory
                              .EnumerateDirectories(airplanes))
                 {
-                    if (!Path.GetFileName(dir).Contains(type,
+                    var name = Path.GetFileName(dir);
+                    if (!File.Exists(Path.Combine(dir,
+                            "flight_model.cfg"))) continue;
+                    if (name.EndsWith("_" + type,
                             StringComparison.OrdinalIgnoreCase))
-                        continue;
-                    var cfg = Path.Combine(dir,
-                        "flight_model.cfg");
-                    if (File.Exists(cfg)) return cfg;
+                        return dir;
+                    if (fallback == null && name.Contains(type,
+                            StringComparison.OrdinalIgnoreCase))
+                        fallback = dir;
                 }
             }
+            return fallback;
         }
         catch { /* best effort */ }
         return null;

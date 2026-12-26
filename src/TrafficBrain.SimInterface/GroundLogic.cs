@@ -153,7 +153,7 @@ public static class GroundLogic
             title = "TrafficBrain Jetway Helper",
             manufacturer = "TrafficBrain",
             creator = "TrafficBrain",
-            package_version = "0.1.0",
+            package_version = "0.2.0",
             minimum_game_version = "1.0.0",
             release_notes = new
             {
@@ -195,6 +195,8 @@ public static class GroundLogic
             "icao_engine_type=\"Jet\"\r\n" +
             "icao_engine_count=2\r\n" +
             "icao_WTC=\"M\"\r\n\r\n" +
+            "[SERVICES]\r\nJETWAY=1\r\n" +
+            "BOARDING_RAMP=1\r\nPUSHBACK=1\r\n\r\n" +
             "[FLTSIM.0]\r\n" +
             "title=\"" + JetwayHelperTitle(type) + "\"\r\n" +
             "model=\"\"\r\npanel=\"\"\r\nsound=\"\"\r\n" +
@@ -208,13 +210,54 @@ public static class GroundLogic
             "ui_createdby=\"TrafficBrain\"\r\n" +
             "atc_id=\"TBJW\"\r\natc_airline=\"\"\r\n" +
             "atc_flight_number=\"\"\r\n" +
-            "isAirTraffic=1\r\nisUserSelectable=0\r\n\r\n" +
+            "isAirTraffic=1\r\nisUserSelectable=0\r\n" +
+            "atc_parking_types=\"GATE,RAMP\"\r\n\r\n" +
             "[aircraft_geometry]\r\n" +
             "wing_span=" +
             (wingSpanM * 3.28084).ToString("F1",
                 System.Globalization.CultureInfo.InvariantCulture) +
             "\r\n";
     }
+
+    /// Test 200: aircraft.cfg derived from the type's own
+    /// FSLTL base cfg (local copy on Jon's PC): keep its
+    /// [GENERAL]/[SERVICES] head (JETWAY=1, real category),
+    /// drop every [FLTSIM.n] livery, emit ONE helper entry
+    /// pointing at the empty model. The 195 package shipped
+    /// only aircraft.cfg+flight_model.cfg+empty glTF and
+    /// MSFS rejected the container (OBJECT_CONTAINER, log
+    /// 192126) even after a restart: a ParkedATC container
+    /// needs the full cfg set (ai/engines/systems/...).
+    public static string JetwayHelperDerivedAircraftCfg(
+        string sourceCfg, string icaoType)
+    {
+        var type = string.IsNullOrWhiteSpace(icaoType)
+            ? "A20N" : icaoType.Trim().ToUpperInvariant();
+        var head = sourceCfg ?? "";
+        var cut = head.IndexOf("[FLTSIM.",
+            StringComparison.OrdinalIgnoreCase);
+        if (cut >= 0) head = head[..cut];
+        if (!head.Contains("[GENERAL]",
+                StringComparison.OrdinalIgnoreCase))
+            return JetwayHelperAircraftCfg(type, 36);
+        if (!head.Contains("JETWAY",
+                StringComparison.OrdinalIgnoreCase))
+            head += "\r\n[SERVICES]\r\nJETWAY=1\r\n";
+        return head.TrimEnd() + "\r\n\r\n[FLTSIM.0]\r\n" +
+            "title=\"" + JetwayHelperTitle(type) + "\"\r\n" +
+            "model=\"\"\r\ntexture=\"\"\r\npanel=\"\"\r\n" +
+            "sound=\"\"\r\natc_airline=\"\"\r\n" +
+            "ui_manufacturer=\"TrafficBrain\"\r\n" +
+            "ui_type=\"Jetway Helper " + type + "\"\r\n" +
+            "ui_variation=\"Helper\"\r\n" +
+            "atc_parking_types=\"GATE,RAMP\"\r\n" +
+            "isAirTraffic=1\r\nisUserSelectable=0\r\n";
+    }
+
+    /// Minimal ai.cfg when no FSLTL base folder exists.
+    public static string JetwayHelperAiCfg() =>
+        "[VERSION]\r\nmajor=1\r\nminor=0\r\n\r\n" +
+        "[WAYPOINT]\r\nFrontRadiusMeters=17\r\n";
 
     /// Placeholder selection: the placeholder parked nearest the
     /// target stand (within tolerance) is the one holding it.
