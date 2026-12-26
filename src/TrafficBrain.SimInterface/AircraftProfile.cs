@@ -458,15 +458,71 @@ public sealed record AircraftInstance(
     /// Back-compat alias: existing callers meant vertical response.
     public double GustResponseFactor => VerticalGustFactor;
 
-    /// Rough required runway lengths at the actual weight; used to
-    /// judge whether a runway suits this flight, not just its type.
+    /// Required runway lengths at the actual weight; used to judge
+    /// whether a runway suits this flight, not just its type.
+    /// Test 194: per-type reference distance from the catalog
+    /// scaled by weight^2. The old span formula asked ~4,700 m of
+    /// an A380 and ~3,800 m of a 777 (span is not performance),
+    /// which made every heavy "not fit" a 3,900 m runway.
     public double RequiredTakeoffDistanceMeters =>
-        2100.0 * Math.Pow(TakeoffWeightKg / Type.ReferenceTakeoffWeightKg, 2)
-        * (Type.WingspanMeters / 35.8);
+        AircraftProfileCatalog.GetOrDefault(Type.IcaoType)
+            .RequiredTakeoffDistanceAtReferenceMeters *
+        Math.Pow(TakeoffWeightKg / Type.ReferenceTakeoffWeightKg, 2);
 
     public double RequiredLandingDistanceMeters =>
-        1550.0 * Math.Pow(LandingWeightKg / Type.ReferenceLandingWeightKg, 2)
-        * (Type.WingspanMeters / 35.8);
+        AircraftProfileCatalog.GetOrDefault(Type.IcaoType)
+            .RequiredLandingDistanceAtReferenceMeters *
+        Math.Pow(LandingWeightKg / Type.ReferenceLandingWeightKg, 2);
+
+    /// Test 194 (Jon, EGLL screenshot): the departure entry point
+    /// is not the same for every aircraft. A heavy at weight uses
+    /// the full length (holding at the runway end, backtrack if
+    /// the only entry joins past the threshold); a medium may
+    /// accept an intersection departure only when the runway
+    /// remaining from that entry still covers its required
+    /// distance at this weight plus planning margin and buffer.
+    public enum DepartureEntryKind { FullLength, Intersection }
+
+    public sealed record DepartureEntryRequirement(
+        DepartureEntryKind Kind,
+        double PlanningRequiredMeters,
+        double IntersectionBufferMeters,
+        double MaxJoinAlongMeters,
+        string Reason)
+    {
+        public bool FullLength =>
+            Kind == DepartureEntryKind.FullLength;
+    }
+
+    public DepartureEntryRequirement PlanDepartureEntry(
+        double runwayLengthMeters)
+    {
+        var planning = RequiredTakeoffDistanceMeters * 1.15;
+        // ICAO Heavy wake threshold is 136 t MTOW; code E/F span
+        // and a heavy actual TOW say the same operationally.
+        var heavy = Type.MaxTakeoffWeightKg >= 136000.0 ||
+                    TakeoffWeightKg >= 136000.0 ||
+                    Type.WingspanMeters >= 52.0;
+        var needsMostOfRunway = runwayLengthMeters > 0 &&
+            planning > 0.72 * runwayLengthMeters;
+        if (heavy || needsMostOfRunway)
+            return new DepartureEntryRequirement(
+                DepartureEntryKind.FullLength, planning, 0.0,
+                // Join at the threshold end: a few metres of
+                // line-up loss, never an intersection start.
+                150.0,
+                heavy
+                    ? $"heavy {TakeoffWeightKg / 1000.0:F0} t: " +
+                      "pista completa"
+                    : $"requiere {planning:F0} de " +
+                      $"{runwayLengthMeters:F0} m: pista completa");
+        var buffer = Math.Max(120.0, 0.07 * planning);
+        return new DepartureEntryRequirement(
+            DepartureEntryKind.Intersection, planning, buffer,
+            Math.Max(150.0,
+                runwayLengthMeters - planning - buffer),
+            $"intersección si quedan >= {planning + buffer:F0} m");
+    }
 
     public string LoadSheet() =>
         $"{Type.IcaoType} {Type.Model} ({Type.Airline}/{Type.CountryOfOrigin}) " +

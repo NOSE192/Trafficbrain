@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 193;
+    private const int TestNumber = 194;
 
     private static SimConnectClient? _simConnect;
     // Test 173: last read-only GSX snapshot of the USER aircraft
@@ -315,7 +315,7 @@ public partial class ProgramH4
             FsltlCatalog.LoadIndex(communityRoots,
                 System.IO.Path.Combine(
                     AppDomain.CurrentDomain.BaseDirectory,
-                    "fsltl-titles-cache-v193.json"));
+                    "fsltl-titles-cache-v194.json"));
             _ = System.Threading.Tasks.Task.Run(() =>
                 GsxAircraftProfiles.Load(communityRoots));
             // Test 181: door/cargo stations from the FSLTL
@@ -334,7 +334,7 @@ public partial class ProgramH4
                         AppDomain.CurrentDomain.BaseDirectory,
                         // v153: new roles (ACU/ASU/cobus/ULD/
                         // chocks) force a fresh GSX scan.
-                        "ground-vehicles-cache-v193.json")));
+                        "ground-vehicles-cache-v194.json")));
             var firstManager = new AircraftManager(
                 loggerFactory.CreateLogger<AircraftManager>(), _simConnect, _nextRequestOffset);
             _nextRequestOffset += 10;
@@ -2660,7 +2660,8 @@ public partial class ProgramH4
                 {
                     var candidateRoute = FindTestTaxiRoute(
                         _taxiGraph, aircraft, candidate.Lat,
-                        candidate.Lon, candidate.Heading);
+                        candidate.Lon, candidate.Heading,
+                        runwayLengthM: candidate.Length);
                     if (candidateRoute != null)
                     {
                         // Score the FULL route the aircraft will
@@ -2828,7 +2829,7 @@ public partial class ProgramH4
                 var aircraft = choice.Instance;
                 Log.Information("🧾 Load sheet: {Sheet}", aircraft.LoadSheet());
                 var taxiRwy = SelectRunwayInUse(aircraft);
-                var route = FindTestTaxiRoute(_taxiGraph, aircraft, taxiRwy.Lat, taxiRwy.Lon, taxiRwy.Heading);
+                var route = FindTestTaxiRoute(_taxiGraph, aircraft, taxiRwy.Lat, taxiRwy.Lon, taxiRwy.Heading, runwayLengthM: taxiRwy.Length);
                 if (route == null)
                 {
                     statusText.Text += "\n\nNo parking -> hold-short route found. " +
@@ -3281,13 +3282,26 @@ public partial class ProgramH4
                                         n.Latitude, n.Longitude))
                                 .FirstOrDefault();
                             var depRwy = _departureRunway!.Value;
+                            // Test 194: same entry plan as a
+                            // fresh departure (heavy = runway
+                            // end, medium = intersection if it
+                            // fits), not nearest-threshold for
+                            // everyone.
+                            var depEntry = m.Profile
+                                .PlanDepartureEntry(depRwy.Length);
+                            var depMaxAlong = depEntry.FullLength
+                                ? 500.0
+                                : Math.Min(depEntry.MaxJoinAlongMeters + 400.0,
+                                           depRwy.Length * 0.6);
                             var hold = _taxiGraph.Nodes
                                 .Where(n => n.NodeType == "HSND")
                                 .Select(n => (Node: n,
                                     Coords: RunwayCoords(n.Latitude, n.Longitude, depRwy)))
-                                .Where(x => x.Coords.Along > -300 && x.Coords.Along < 500 &&
+                                .Where(x => x.Coords.Along > -400 && x.Coords.Along < depMaxAlong &&
                                             Math.Abs(x.Coords.Cross) < 300)
-                                .OrderBy(x => Math.Abs(x.Coords.Along) + Math.Abs(x.Coords.Cross))
+                                .OrderBy(x => EntryHoldingPenalty(
+                                             m.Profile, depRwy, x.Node) +
+                                         Math.Abs(x.Coords.Cross))
                                 .Select(x => x.Node).FirstOrDefault();
                             if (start == null || hold == null)
                                 continue;
@@ -4088,7 +4102,8 @@ public partial class ProgramH4
                 "no está en el layout Facility de origen");
         var route = FindTestTaxiRoute(
             originGround.TaxiGraph, aircraft,
-            depEnd.Lat, depEnd.Lon, depEnd.Heading, originGround);
+            depEnd.Lat, depEnd.Lon, depEnd.Heading, originGround,
+            depEnd.Length);
         if (route == null)
             return (null, "sin ruta stand→holding coherente en " +
                 "origen para este tipo (stand compatible o " +
@@ -4309,31 +4324,71 @@ public partial class ProgramH4
             2.0 * r + 0.5 * t.LengthMeters);
     }
 
+    // Test 194: price of a holding point for this flight's
+    // entry plan (see PlanDepartureEntry). Full-length flights
+    // pay heavily past the threshold end; a medium pays 0.45 m
+    // of taxi per metre of runway sacrificed, and past its
+    // MaxJoin (needs backtrack) it is a last resort.
+    private static double EntryHoldingPenalty(
+        AircraftInstance ac,
+        (string Name, double Lat, double Lon, double Heading,
+            double Length, double ThrElevFt, double FarElevFt) rwy,
+        TaxiNode hold)
+    {
+        var plan = ac.PlanDepartureEntry(rwy.Length);
+        var (along, _) = RunwayCoords(
+            hold.Latitude, hold.Longitude, rwy);
+        var sacrificed = Math.Max(0.0, along);
+        return plan.FullLength
+            ? sacrificed <= plan.MaxJoinAlongMeters
+                ? sacrificed * 2.0
+                : 8000.0 + (sacrificed -
+                    plan.MaxJoinAlongMeters) * 20.0
+            : sacrificed <= plan.MaxJoinAlongMeters
+                ? sacrificed * 0.45
+                : 8000.0 + (sacrificed -
+                    plan.MaxJoinAlongMeters) * 10.0;
+    }
+
     private static LineUpDecision DecideLineUp(
         AircraftInstance ac, double runwayLengthM, double runwayWidthM,
         double joinAlongM, double turnForwardDeg)
     {
         var t = ac.Type;
-        var required = ac.RequiredTakeoffDistanceMeters * 1.15;
+        // Test 194: entry by size/weight/required runway. A
+        // heavy (or any flight needing most of this runway)
+        // starts at the threshold end: if its entry joins past
+        // it, backtrack for the full length instead of accepting
+        // the medium's intersection. A medium goes direct only
+        // with planning distance + buffer still ahead.
+        var entry = ac.PlanDepartureEntry(runwayLengthM);
+        var required = entry.PlanningRequiredMeters;
         var direct = runwayLengthM - Math.Max(joinAlongM, 0.0)
             - LineUpLossMeters(t, turnForwardDeg);
         var full = runwayLengthM - LineUpLossMeters(t, 180.0);
         var uTurnFits = runwayWidthM >= 2.0 * TurnRadiusMeters(t) + 4.0;
+        if (entry.FullLength &&
+            joinAlongM > entry.MaxJoinAlongMeters)
+            return new LineUpDecision(uTurnFits, required, direct,
+                full, uTurnFits
+                    ? $"{entry.Reason}: backtrack al origen"
+                    : $"{entry.Reason} y la vuelta en U no cabe: " +
+                      "hace falta holding en cabecera");
         if (full - direct < 60.0)
             return new LineUpDecision(false, required, direct, full,
                 "entrada junto al origen: backtrack no aporta");
-        if (direct < required)
+        if (direct < required + entry.IntersectionBufferMeters)
             return new LineUpDecision(true, required, direct, full,
                 uTurnFits ? "desde la entrada no llega: backtrack"
                     : "no llega y la vuelta en U no cabe: hace falta zona de giro");
         if (turnForwardDeg > 100.0 && uTurnFits)
             return new LineUpDecision(true, required, direct, full,
                 "entrada en ángulo obtuso: backtrack con arco, no pivote");
-        if (t.WingspanMeters >= 52.0 && uTurnFits)
-            return new LineUpDecision(true, required, direct, full,
-                "envergadura >= 52 m: pista completa");
         return new LineUpDecision(false, required, direct, full,
-            "desde la entrada llega con margen: directo");
+            entry.FullLength
+                ? $"{entry.Reason}: entrada en cabecera"
+                : $"intersección: quedan {direct:F0} m >= " +
+                  $"{required + entry.IntersectionBufferMeters:F0} m");
     }
 
     // Hold-short -> centreline node over real graph edges; without a
@@ -4388,8 +4443,14 @@ public partial class ProgramH4
                 if (plen > 4.0 * straight + 150.0) continue;
                 var (a1, c1) = RunwayCoords(
                     target.Latitude, target.Longitude, rwy);
+                // Test 194: a full-length flight pays heavily
+                // for every metre joined past the threshold, so
+                // its entry is the runway-end taxiway, not the
+                // intersection a medium would accept.
+                var entryPlan = ac.PlanDepartureEntry(rwy.Length);
+                var alongWeight = entryPlan.FullLength ? 6.0 : 0.5;
                 var cost = plen + RouteTurnPenaltyMeters(p) +
-                    0.5 * Math.Max(a1, 0.0) +
+                    alongWeight * Math.Max(a1, 0.0) +
                     2.0 * Math.Abs(c1);
                 if (cost < bestCost) { bestCost = cost; best = p; }
             }
@@ -4761,7 +4822,8 @@ public partial class ProgramH4
         PreparedTaxiGraph graph, AircraftInstance aircraft,
         double? nearLat = null, double? nearLon = null,
         double? runwayHeadingDeg = null,
-        AirportGround? ground = null)
+        AirportGround? ground = null,
+        double runwayLengthM = 0.0)
     {
         var parkings = ground?.Parkings ?? _parkings;
         var occupied = ground?.Occupied ?? _occupiedParkingIds;
@@ -4832,12 +4894,28 @@ public partial class ProgramH4
             // Keep a wider pool: the same-side filter below discards
             // holding points across the runway, which would force the
             // taxi route to cross the runway just to line up.
-            // Only holding points AT the threshold: along-track
-            // -300..+500 m from it and within 300 m of the
-            // centreline. Without this, minimising taxi length
-            // picks a mid-runway intersection holding point next
-            // to the stand and the route is a stub that never
-            // reaches the departure end.
+            // Test 194: holding pool by entry plan. Full-length
+            // flights (heavy / needs most of the runway) only
+            // get threshold-end holdings; a medium also gets
+            // intersection holdings, but only as far along as
+            // its required distance + buffer still fits ahead.
+            // Before, everyone shared -300..+500 m and the
+            // shortest taxi won, so a heavy joined where a
+            // medium would (Jon's EGLL 27R screenshot).
+            var entryPlan = aircraft.PlanDepartureEntry(
+                runwayLengthM);
+            var maxAlong = entryPlan.FullLength
+                ? 500.0
+                : Math.Min(
+                    entryPlan.MaxJoinAlongMeters + 400.0,
+                    runwayLengthM > 0
+                        ? runwayLengthM * 0.6 : 500.0);
+            Log.Information(
+                "🛫 Entry {Type} TOW {Tow:F0} t: {Kind} " +
+                "({Reason}), holding hasta {Max:F0} m del umbral",
+                aircraft.Type.IcaoType,
+                aircraft.TakeoffWeightKg / 1000.0,
+                entryPlan.Kind, entryPlan.Reason, maxAlong);
             holdShorts = holdShorts
                 .Where(n =>
                 {
@@ -4850,12 +4928,12 @@ public partial class ProgramH4
                                 north * Math.Cos(hRad);
                     var cross = east * Math.Cos(hRad) -
                                 north * Math.Sin(hRad);
-                    return along > -300.0 && along < 500.0 &&
+                    return along > -400.0 && along < maxAlong &&
                            Math.Abs(cross) < 300.0;
                 })
                 .OrderBy(n => Math.Pow(n.Latitude - nearLat.Value, 2) +
                               Math.Pow(n.Longitude - nearLon.Value, 2))
-                .Take(24)
+                .Take(40)
                 .ToList();
         }
 
@@ -4901,7 +4979,7 @@ public partial class ProgramH4
                     usableHoldShorts = sameSide;
             }
 
-            foreach (var end in usableHoldShorts.Take(16))
+            foreach (var end in usableHoldShorts.Take(24))
             {
                 var straight = PreparedTaxiGraph.DistanceMeters(start, end);
                 if (straight < 150) continue;
@@ -4923,8 +5001,42 @@ public partial class ProgramH4
                 // that made routes cut across the transverse runway
                 // and loop around the far side.
                 var crossings = CountRunwayCrossings(path, ground?.RunwayEnds);
+                // Test 194: runway given up at this holding is
+                // priced. Full-length: an intersection holding
+                // is a last resort (backtrack). Medium: each
+                // metre sacrificed costs 0.45 m of taxi, so an
+                // intersection only wins when it genuinely
+                // saves taxi; past MaxJoin it needs backtrack
+                // and is likewise a last resort.
+                var entryPenalty = 0.0;
+                if (nearLat.HasValue && nearLon.HasValue &&
+                    runwayHeadingDeg.HasValue && runwayLengthM > 0)
+                {
+                    var plan = aircraft.PlanDepartureEntry(
+                        runwayLengthM);
+                    var hRad = runwayHeadingDeg.Value *
+                        Math.PI / 180.0;
+                    var east = (end.Longitude - nearLon.Value) *
+                        111320.0 * Math.Cos(
+                            nearLat.Value * Math.PI / 180.0);
+                    var north = (end.Latitude - nearLat.Value) *
+                        111320.0;
+                    var sacrificed = Math.Max(0.0,
+                        east * Math.Sin(hRad) +
+                        north * Math.Cos(hRad));
+                    entryPenalty = plan.FullLength
+                        ? sacrificed <= plan.MaxJoinAlongMeters
+                            ? sacrificed * 2.0
+                            : 8000.0 + (sacrificed -
+                                plan.MaxJoinAlongMeters) * 20.0
+                        : sacrificed <= plan.MaxJoinAlongMeters
+                            ? sacrificed * 0.45
+                            : 8000.0 + (sacrificed -
+                                plan.MaxJoinAlongMeters) * 10.0;
+                }
                 var score = length + crossings * 4000.0 +
-                    Math.Max(0.0, detourRatio - 1.35) * 2000.0;
+                    Math.Max(0.0, detourRatio - 1.35) * 2000.0 +
+                    entryPenalty;
                 if (score < bestScore)
                 {
                     bestScore = score;
@@ -5867,14 +5979,20 @@ public partial class ProgramH4
         // threshold, same side as the aircraft, never the far
         // side or another runway's holding.
         var (_, posCross) = RunwayCoords(pos.Lat, pos.Lon, rwy);
+        // Test 194: re-route keeps this flight's entry plan.
+        var entryPlan = m.Profile.PlanDepartureEntry(rwy.Length);
+        var maxAlong = entryPlan.FullLength
+            ? 500.0
+            : Math.Min(entryPlan.MaxJoinAlongMeters + 400.0,
+                       rwy.Length * 0.6);
         var hold = _taxiGraph.Nodes.Where(n => n.NodeType == "HSND")
             .Select(n => (Node: n, Coords: RunwayCoords(
                 n.Latitude, n.Longitude, rwy)))
-            .Where(x => x.Coords.Along > -300 && x.Coords.Along < 500 &&
+            .Where(x => x.Coords.Along > -400 && x.Coords.Along < maxAlong &&
                         Math.Abs(x.Coords.Cross) < 300 &&
                         (Math.Abs(posCross) < 60 ||
                          Math.Sign(x.Coords.Cross) == Math.Sign(posCross)))
-            .OrderBy(x => Math.Abs(x.Coords.Along) +
+            .OrderBy(x => EntryHoldingPenalty(m.Profile, rwy, x.Node) +
                           Math.Abs(x.Coords.Cross))
             .Select(x => x.Node).FirstOrDefault();
         if (start == null || hold == null)
