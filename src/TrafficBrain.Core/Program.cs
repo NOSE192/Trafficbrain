@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 198;
+    private const int TestNumber = 199;
 
     private static SimConnectClient? _simConnect;
     // Test 173: last read-only GSX snapshot of the USER aircraft
@@ -325,7 +325,7 @@ public partial class ProgramH4
             FsltlCatalog.LoadIndex(communityRoots,
                 System.IO.Path.Combine(
                     AppDomain.CurrentDomain.BaseDirectory,
-                    "fsltl-titles-cache-v198.json"));
+                    "fsltl-titles-cache-v199.json"));
             _ = System.Threading.Tasks.Task.Run(() =>
                 GsxAircraftProfiles.Load(communityRoots));
             // Test 181: door/cargo stations from the FSLTL
@@ -344,7 +344,7 @@ public partial class ProgramH4
                         AppDomain.CurrentDomain.BaseDirectory,
                         // v153: new roles (ACU/ASU/cobus/ULD/
                         // chocks) force a fresh GSX scan.
-                        "ground-vehicles-cache-v198.json")));
+                        "ground-vehicles-cache-v199.json")));
             // Test 195: invisible ParkedATC jetway helper
             // package (written locally; sim restart loads it).
             _ = System.Threading.Tasks.Task.Run(() =>
@@ -1854,7 +1854,10 @@ public partial class ProgramH4
                 if (everConnected)
                     _simConnect?.RequestNearbyAirports();
                 everConnected = true;
-                window.Dispatcher.Invoke(() =>
+                // Test 199: BeginInvoke, never Invoke from the
+                // SimConnect pump (a busy UI would stall the
+                // visual-frame kinematics behind it).
+                window.Dispatcher.BeginInvoke(() =>
                 {
                     SetPhaseButtonsEnabled(true);
                     statusText.Text = statusText.Text.Replace(
@@ -1924,7 +1927,9 @@ public partial class ProgramH4
                     _paused = false;
                     _occupiedParkingIds.Clear();
                     _standReservations.Clear();
-                    _fpAirportCache.Clear();
+                    // _fpAirportCache is UI-thread state since
+                    // 198; cleared in the BeginInvoke below,
+                    // not from the pump (Test 199).
                     lock (_simTraffic) _simTraffic.Clear();
                     // Layout invalidated: graph/runways/parkings
                     // are re-requested from the new session, so
@@ -1953,6 +1958,7 @@ public partial class ProgramH4
                         "re-registra todo y se re-pide el aeropuerto");
                     window.Dispatcher.BeginInvoke(() =>
                     {
+                        _fpAirportCache.Clear();
                         StopSiren();
                         SetPhaseButtonsEnabled(false);
                         ClearRoute();
@@ -2766,11 +2772,13 @@ public partial class ProgramH4
                     _groundAltitudeFt);
                 var planRunway = new FlightPlanRunway(
                     RunwayDesignator(rwy),
-                    rwy.Lat, rwy.Lon, rwy.Heading, rwy.Length);
+                    rwy.Lat, rwy.Lon, rwy.Heading, rwy.Length,
+                    rwy.ThrElevFt, rwy.FarElevFt);
                 var arrRwy = _arrivalRunway ?? rwy;
                 var planArrivalRunway = new FlightPlanRunway(
                     RunwayDesignator(arrRwy),
-                    arrRwy.Lat, arrRwy.Lon, arrRwy.Heading, arrRwy.Length);
+                    arrRwy.Lat, arrRwy.Lon, arrRwy.Heading, arrRwy.Length,
+                    arrRwy.ThrElevFt, arrRwy.FarElevFt);
                 // Real SID from the sim for this runway, when the
                 // airport publishes one.
                 // Test 193: compose runway+common+enroute
@@ -3739,10 +3747,10 @@ public partial class ProgramH4
         {
             _runwayEnds.Clear();
             _runwayWidthM.Clear();
-            _runwayCombo?.Dispatcher.Invoke(() =>
-            {
-                _runwayCombo.Items.Clear();
-            });
+            // Test 199: no synchronous Dispatcher.Invoke from
+            // the pump to clear the combo; the fill at the end
+            // of this method clears + refills in one
+            // BeginInvoke with the map rebuild.
             foreach (var rwy in layout.Runways)
             {
                 // Skip grass strips / ultralight runways the sim
@@ -3932,22 +3940,28 @@ public partial class ProgramH4
         // BeginInvoke, not Invoke: this runs on the SimConnect pump
         // thread, and rebuilding the map (thousands of shapes) must
         // not stall the visual-frame tick that drives kinematics.
-        _mapCanvas?.Dispatcher.BeginInvoke(() =>
+        // Snapshot for the UI thread: _runwayEnds is pump-side
+        // state and may be rebuilt before the delegate runs.
+        var runwayEndsSnapshot = _runwayEnds.ToList();
+        (_mapCanvas?.Dispatcher ?? _runwayCombo?.Dispatcher)
+            ?.BeginInvoke(() =>
         {
             _mapBuilt = false;
             BuildMap();
             CentreMapOn(_originLat, _originLon, pixelsPerMeter: 0.05);
             RefreshStrokeThicknesses();
             ApplyMapTransform();
-        });
-        _runwayCombo?.Dispatcher.Invoke(() =>
-        {
-            _runwayCombo.Items.Clear();
-            foreach (var r in _runwayEnds)
-                _runwayCombo.Items.Add(
-                    $"RWY {RunwayDesignator(r)}  hdg {r.Heading:F0}");
-            if (_runwayCombo.Items.Count > 0)
-                _runwayCombo.SelectedIndex = 0;
+            // Test 199: combo fill rides the SAME BeginInvoke
+            // (was a synchronous Invoke from the pump).
+            if (_runwayCombo != null)
+            {
+                _runwayCombo.Items.Clear();
+                foreach (var r in runwayEndsSnapshot)
+                    _runwayCombo.Items.Add(
+                        $"RWY {RunwayDesignator(r)}  hdg {r.Heading:F0}");
+                if (_runwayCombo.Items.Count > 0)
+                    _runwayCombo.SelectedIndex = 0;
+            }
         });
         Log.Information(
             "🏢 Facility taxi graph active: {Nodes} nodes, {Edges} " +
@@ -4125,6 +4139,16 @@ public partial class ProgramH4
         if (destGround == null)
             return (null, "sin grafo de suelo Facility en destino: " +
                 "no podría salir de pista ni llegar a stand");
+        // Test 199: arrival elevations from the destination
+        // ground layout actually used for exit/stand, stamped
+        // into the plan so TransitionToDownwind sets the
+        // destination axis (LEMD ~2,000 ft, not origin ~12 ft).
+        var arrEnd = destGround.RunwayEnds.FirstOrDefault(r =>
+            string.Equals(r.Name, plan.ArrivalRunway.Name,
+                StringComparison.OrdinalIgnoreCase));
+        if (arrEnd.Name != null)
+            plan = plan.WithArrivalElevations(
+                arrEnd.ThrElevFt, arrEnd.FarElevFt);
         var depEnd = originGround.RunwayEnds.FirstOrDefault(r =>
             string.Equals(r.Name, plan.DepartureRunway.Name,
                 StringComparison.OrdinalIgnoreCase));
@@ -4400,11 +4424,19 @@ public partial class ProgramH4
         var uTurnFits = runwayWidthM >= 2.0 * TurnRadiusMeters(t) + 4.0;
         if (entry.FullLength &&
             joinAlongM > entry.MaxJoinAlongMeters)
-            return new LineUpDecision(uTurnFits, required, direct,
+            // Test 199: Backtrack ALWAYS in this branch. With
+            // Backtrack=uTurnFits a heavy whose U-turn did not
+            // fit the width formula silently departed from
+            // the intersection while the Reason claimed it
+            // needed the runway end. The backtrack arc is
+            // built at radius width/2-2, so it fits the
+            // pavement by construction; full length wins.
+            return new LineUpDecision(true, required, direct,
                 full, uTurnFits
                     ? $"{entry.Reason}: backtrack al origen"
-                    : $"{entry.Reason} y la vuelta en U no cabe: " +
-                      "hace falta holding en cabecera");
+                    : $"{entry.Reason}: backtrack al origen " +
+                      "(U estrecha, arco a width/2-2; nunca " +
+                      "salida por intersección)");
         if (full - direct < 60.0)
             return new LineUpDecision(false, required, direct, full,
                 "entrada junto al origen: backtrack no aporta");
@@ -6910,6 +6942,14 @@ public partial class ProgramH4
     // redraw taxi/line-up/flight-plan from its own manager.
     private static void RedrawSelectedRoute()
     {
+        // Test 199: whole redraw on the UI thread like its
+        // Draw* siblings; the clear branches and CentreMapOn
+        // touched WPF directly from wherever this was called.
+        RunOnUi(RedrawSelectedRouteOnUi);
+    }
+
+    private static void RedrawSelectedRouteOnUi()
+    {
         var m = _aircraftManager;
         if (m == null) return;
         // Audit 137: clear every layer the new selection does not
@@ -7013,7 +7053,13 @@ public partial class ProgramH4
             var (x, y) = ToWorldMeters(leg.Latitude, leg.Longitude);
             points.Add(new Point(x, y));
         }
-        _flightPlanLine.Points = new PointCollection(points);
+        // Test 199: WPF mutation marshalled like DrawRoute.
+        RunOnUi(() =>
+        {
+            if (_flightPlanLine != null)
+                _flightPlanLine.Points =
+                    new PointCollection(points);
+        });
     }
 
     private static void ClearRoute()
@@ -7055,7 +7101,12 @@ public partial class ProgramH4
     private static void CentreMapOn(double lat, double lon, double pixelsPerMeter)
     {
         (_centerX, _centerY) = ToWorldMeters(lat, lon);
-        _pixelsPerMeter = pixelsPerMeter;
+        // Test 199: same clamp as Zoom. Callers passing the
+        // current ppm (or a fit-to-route value) could push it
+        // past the world-zoom floor / street ceiling that
+        // 198's label clamp and stroke maths assume.
+        _pixelsPerMeter = Math.Clamp(pixelsPerMeter,
+            0.000025, 2.0);
         RefreshStrokeThicknesses();
         ApplyMapTransform();
     }

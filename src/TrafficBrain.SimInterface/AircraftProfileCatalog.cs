@@ -104,6 +104,68 @@ public static class AircraftProfileCatalog
             ["RJ1H"] = new(new AircraftTypeProfile("RJ1H", "Avro RJ100", "Generic", "GB", AircraftRole.PassengerAirliner, 26.3, 31.0, 112, 24600, 37000, 44225, 40142, 38034, 36128, 130, 122, 0.7, 30, 10), 'M', 'C', 1740, 1270, 22.3),
         };
 
+    /// Test 199: resolve a scanned/FSLTL code to a catalog
+    /// entry. Cargo variants keep their real code in the
+    /// instance (B77LF, B738F, A332F...) but their distances
+    /// live under the base/freighter entry: B77LF -> B77F
+    /// (not B77L: stripping the cargo F alone lands on the
+    /// 200LR), any other trailing-F variant -> its base when
+    /// that base exists. Null = genuinely unknown type.
+    public static AircraftEngineProfile? TryResolve(string icaoType)
+    {
+        var code = icaoType.ToUpperInvariant();
+        if (All.TryGetValue(code, out var p)) return p;
+        if (code == "B77LF") return All["B77F"];
+        if (code.EndsWith("F") &&
+            All.TryGetValue(code[..^1], out var baseProfile))
+            return baseProfile;
+        return null;
+    }
+
     public static AircraftEngineProfile GetOrDefault(string icaoType) =>
-        All.TryGetValue(icaoType.ToUpperInvariant(), out var p) ? p : All["A20N"];
+        TryResolve(icaoType) ?? All["A20N"];
+
+    /// Test 199: engine profile for a concrete type profile.
+    /// Known/alias types get their catalog entry; unknown
+    /// types (ExtraTypes GA/biz: C172, C525, GLEX...) get
+    /// distances interpolated by MTOW between catalog anchors
+    /// instead of silently inheriting the A20N's 1,950 m
+    /// (a C172 was asked for ~2,305 m with planning margin).
+    /// Wake by ICAO MTOW bands, approach category from the
+    /// type itself, turn radius from length like the catalog.
+    public static AircraftEngineProfile ForType(
+        AircraftTypeProfile type)
+    {
+        if (TryResolve(type.IcaoType) is { } known) return known;
+        var mtow = Math.Max(300.0, type.MaxTakeoffWeightKg);
+        // (MTOW kg, takeoff m, landing m) anchors from catalog
+        // types: C172-class, DHC6, AT76, A20N, B763, B77W, A388.
+        (double Mtow, double To, double Ldg)[] anchors =
+        {
+            (1157, 550, 500), (5670, 970, 800),
+            (23000, 1460, 1150), (79000, 1950, 1430),
+            (186880, 2370, 1577), (351534, 2833, 1799),
+            (575000, 3190, 1963),
+        };
+        double Interpolate(Func<(double Mtow, double To, double Ldg),
+            double> pick)
+        {
+            if (mtow <= anchors[0].Mtow) return pick(anchors[0]);
+            for (var i = 1; i < anchors.Length; i++)
+            {
+                if (mtow > anchors[i].Mtow) continue;
+                var (m0, m1) = (anchors[i - 1].Mtow, anchors[i].Mtow);
+                var f = (Math.Log(mtow) - Math.Log(m0)) /
+                        (Math.Log(m1) - Math.Log(m0));
+                return pick(anchors[i - 1]) +
+                    f * (pick(anchors[i]) - pick(anchors[i - 1]));
+            }
+            return pick(anchors[^1]);
+        }
+        var wake = mtow >= 136000 ? 'H' : mtow >= 7000 ? 'M' : 'L';
+        return new AircraftEngineProfile(
+            type, wake, type.ApproachCategory,
+            Interpolate(a => a.To), Interpolate(a => a.Ldg),
+            Math.Clamp(0.72 * type.LengthMeters, 6.0, 55.0));
+    }
 }

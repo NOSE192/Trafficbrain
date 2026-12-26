@@ -344,6 +344,10 @@ public partial class SimConnectClient
     /// bridge goes home, helper stays as gate placeholder.
     public void UndockJetwayHelper(string key)
     {
+        // Test 199: a dock still pending (helper not yet
+        // parked/verified) is cancelled too, or it would
+        // dock AFTER access release / teardown and stay.
+        _pendingDocks.Remove(key);
         var helper = _jetwayHelpers.Values.FirstOrDefault(
             h => h.DockKey == key && h.Docked);
         if (helper == null) return;

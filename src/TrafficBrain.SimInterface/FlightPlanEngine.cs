@@ -58,7 +58,14 @@ public sealed record FlightPlanAirport(
 
 public sealed record FlightPlanRunway(
     string Name, double ThresholdLatitude, double ThresholdLongitude,
-    double HeadingDeg, double LengthMeters = 0);
+    double HeadingDeg, double LengthMeters = 0,
+    // Test 199: threshold / far-end elevations travel WITH the
+    // runway. Without them TransitionToDownwind kept the ORIGIN
+    // elevations and an arrival at a high field (LEBL -> LEMD,
+    // ~2,000 ft) flew its glidepath underground. NaN = unknown,
+    // caller falls back to the destination elevation.
+    double ThresholdElevFt = double.NaN,
+    double FarEndElevFt = double.NaN);
 
 /// Speeds are true airspeeds, matching how AircraftManager integrates
 /// position (wind is applied on top). Defaults are A320neo-class with
@@ -106,14 +113,33 @@ public sealed record AircraftPerformanceProfile(
     {
         var type = instance.Type;
         var finalSpeed = instance.ApproachSpeedKts;
+        // Test 199: ceiling and IAS schedule by CLASS, derived
+        // from the type (Mach + MTOW), not the A320 defaults.
+        // An ATR (M0.41) was planned at FL330+ with a 300 kt
+        // climb IAS it cannot fly; a C172 at 250 IAS below
+        // FL100. Jets keep the old 300/280/FL390 schedule.
+        var slow = type.CruiseMach < 0.50;
+        var lightGa = slow && type.MaxTakeoffWeightKg < 7000;
+        var ceilingFt = lightGa ? 10000.0
+            : slow ? 25000.0
+            : type.CruiseMach < 0.70 ? 35000.0 : 39000.0;
+        var climbIas = slow
+            ? finalSpeed + (lightGa ? 15.0 : 60.0) : 300.0;
+        var descentIas = slow
+            ? finalSpeed + (lightGa ? 25.0 : 80.0) : 280.0;
         return new AircraftPerformanceProfile(
             Name: type.IcaoType,
             InitialClimbSpeedKts: instance.RotationSpeedKts + 25,
-            ClimbSpeedKts: 250,
+            ClimbSpeedKts: Math.Min(250, climbIas + 30),
             CruiseSpeedKts: DispatchPlanner.TasFromMach(
-                type.CruiseMach, 35000),
-            ArrivalSpeedKts: Math.Min(250, finalSpeed + 82),
-            ApproachSpeedKts: finalSpeed + 42,
+                type.CruiseMach, Math.Min(35000, ceilingFt)),
+            ArrivalSpeedKts: Math.Min(
+                Math.Min(250, finalSpeed + 82), descentIas + 20),
+            ApproachSpeedKts: Math.Min(
+                finalSpeed + 42, descentIas + 10),
+            MaxCruiseAltitudeFt: ceilingFt,
+            ClimbIasKts: climbIas,
+            DescentIasKts: descentIas,
             FinalApproachSpeedKts: finalSpeed,
             MinRunwayLengthMeters: Math.Max(
                 instance.RequiredTakeoffDistanceMeters,
@@ -281,6 +307,23 @@ public sealed class FlightPlan
     /// the OFP stay. A STAR for the old runway is dropped
     /// honestly (synthetic ARR01 gate) rather than flown
     /// to the wrong threshold.
+    /// Test 199: same plan, arrival elevations filled in from
+    /// the destination Facility layout. Legs/STAR/OFP untouched
+    /// (WithArrivalRunway would rebuild the arrival side and
+    /// drop a published STAR just to carry two elevations).
+    public FlightPlan WithArrivalElevations(
+        double thresholdElevFt, double farEndElevFt) =>
+        new(Kind, Origin, Destination, DepartureRunway,
+            ArrivalRunway with
+            {
+                ThresholdElevFt = thresholdElevFt,
+                FarEndElevFt = farEndElevFt
+            },
+            Legs, MissedApproachLegs, CruiseAltitudeFt,
+            TotalDistanceMeters, EstimatedEnrouteTime, Warnings,
+            Ofp, DepartureProcedureName, ArrivalProcedureName,
+            Performance);
+
     public FlightPlan WithArrivalRunway(
         FlightPlanRunway runway)
     {

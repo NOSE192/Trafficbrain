@@ -106,10 +106,42 @@ public static class DispatchPlanner
     /// and 10 kt IAS slower than the CI20 schedule, CI 100
     /// ~0.04 Mach / 25 kt faster (capped by type Mach +0.04).
     public static double EffectiveMach(
-        AircraftPerformanceProfile perf, int costIndex) =>
-        Math.Clamp(perf.CruiseMach + (costIndex - 20) * 0.0005,
-            Math.Max(0.55, perf.CruiseMach - 0.03),
-            perf.CruiseMach + 0.04);
+        AircraftPerformanceProfile perf, int costIndex)
+    {
+        // Test 199: ordered limits. The old floor
+        // Max(0.55, Mach-0.03) sat ABOVE the ceiling Mach+0.04
+        // for every type slower than M0.51 (AT76 0.41, DH8D
+        // 0.45, C172 0.43) and Math.Clamp threw
+        // ArgumentException building their plan. The 0.55
+        // floor only applies to jets that cruise above it.
+        var lo = perf.CruiseMach >= 0.58
+            ? Math.Max(0.55, perf.CruiseMach - 0.03)
+            : Math.Max(0.15, perf.CruiseMach - 0.03);
+        var hi = perf.CruiseMach + 0.04;
+        return Math.Clamp(
+            perf.CruiseMach + (costIndex - 20) * 0.0005,
+            lo, Math.Max(lo, hi));
+    }
+
+    /// IAS schedule for a stage: type climb/descent IAS plus
+    /// the CI adjustment, capped proportionally so a slow
+    /// type cannot be scheduled 25 kt past its own schedule
+    /// (jets: cap never binds, 300/280 as before).
+    private static double ScheduledIas(
+        AircraftPerformanceProfile perf, string stage, int ci)
+    {
+        var baseIas = stage == "DSC" ? perf.DescentIasKts
+                                     : perf.ClimbIasKts;
+        return Math.Min(
+            baseIas + Math.Clamp((ci - 20) * 0.3, -12, 25),
+            baseIas * 1.15 + 10);
+    }
+
+    /// Below FL100: 250 kt limit, but never past what the
+    /// type flies (ATR ~200, C172 ~92; jets 250 as before).
+    private static double LowAltitudeIas(
+        AircraftPerformanceProfile perf, string stage, int ci) =>
+        Math.Min(250, ScheduledIas(perf, stage, ci) + 30);
 
     /// Planned TAS on the standard A320 speed schedule: 250 IAS below
     /// FL100, climb IAS (300) to the Mach crossover, cruise Mach above;
@@ -121,12 +153,11 @@ public static class DispatchPlanner
     {
         var ci = costIndex ?? perf.CostIndex;
         if (altitudeFt < 10000)
-            return TasFromIas(250, altitudeFt, isaDeviationC);
+            return TasFromIas(LowAltitudeIas(perf, stage, ci),
+                altitudeFt, isaDeviationC);
         var machTas = TasFromMach(
             EffectiveMach(perf, ci), altitudeFt, isaDeviationC);
-        var ias = (stage == "DSC" ? perf.DescentIasKts
-                                  : perf.ClimbIasKts) +
-                  Math.Clamp((ci - 20) * 0.3, -12, 25);
+        var ias = ScheduledIas(perf, stage, ci);
         return Math.Min(
             TasFromIas(ias, altitudeFt, isaDeviationC), machTas);
     }
@@ -138,10 +169,9 @@ public static class DispatchPlanner
         int? costIndex = null, double isaDeviationC = 0)
     {
         var ci = costIndex ?? perf.CostIndex;
-        if (altitudeFt < 10000) return (250, null);
-        var ias = (stage == "DSC" ? perf.DescentIasKts
-                                  : perf.ClimbIasKts) +
-                  Math.Clamp((ci - 20) * 0.3, -12, 25);
+        if (altitudeFt < 10000)
+            return (LowAltitudeIas(perf, stage, ci), null);
+        var ias = ScheduledIas(perf, stage, ci);
         var mach = EffectiveMach(perf, ci);
         return TasFromIas(ias, altitudeFt, isaDeviationC) <=
                TasFromMach(mach, altitudeFt, isaDeviationC)

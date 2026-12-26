@@ -725,7 +725,8 @@ public partial class ProgramH4
             ? perf.RequiredTakeoffDistanceMeters
             : perf.RequiredLandingDistanceMeters) * 1.15;
         var ends = new List<(string Name, double Lat, double Lon,
-            double Heading, double Length)>();
+            double Heading, double Length, double ThrElevFt,
+            double FarElevFt)>();
         foreach (var rwy in layout.Runways)
         {
             var (pLat, pLon) = OffsetMeters(rwy.CenterLatitude,
@@ -734,18 +735,33 @@ public partial class ProgramH4
             var (sLat, sLon) = OffsetMeters(rwy.CenterLatitude,
                 rwy.CenterLongitude, rwy.Heading,
                 rwy.LengthMeters / 2);
+            // Test 199: threshold/far-end elevations from the
+            // Facility centre altitude + slope, same maths as
+            // BuildAirportGround, so the arrival axis carries
+            // the destination elevations into the plan.
+            var centreFt = (rwy.AltitudeMeters > 0
+                ? rwy.AltitudeMeters : layout.AltitudeMeters) *
+                3.28084;
+            var gradient = Math.Clamp(
+                Math.Tan(rwy.SlopeDeg * Math.PI / 180.0),
+                -0.015, 0.015);
+            var halfRiseFt = gradient * rwy.LengthMeters / 2.0 *
+                3.28084;
             ends.Add((rwy.PrimaryName, pLat, pLon, rwy.Heading,
-                rwy.LengthMeters));
+                rwy.LengthMeters, centreFt - halfRiseFt,
+                centreFt + halfRiseFt));
             ends.Add((rwy.SecondaryName, sLat, sLon,
-                (rwy.Heading + 180) % 360, rwy.LengthMeters));
+                (rwy.Heading + 180) % 360, rwy.LengthMeters,
+                centreFt + halfRiseFt, centreFt - halfRiseFt));
         }
         if (ends.Count == 0)
         {
             synthetic = true;
             var (tLat, tLon) = OffsetMeters(layout.Latitude,
                 layout.Longitude, routeBearing + 180, 1500);
+            var elevFt = layout.AltitudeMeters * 3.28084;
             return new FlightPlanRunway("XX", tLat, tLon,
-                routeBearing, 3000);
+                routeBearing, 3000, elevFt, elevFt);
         }
         var valid = ends.Where(e =>
         {
@@ -772,7 +788,8 @@ public partial class ProgramH4
             return null;
         }
         double Score((string Name, double Lat, double Lon,
-            double Heading, double Length) e)
+            double Heading, double Length, double ThrElevFt,
+            double FarElevFt) e)
         {
             var align = _simEnvReceived && _simWindVelocityKt >= 3
                 ? Math.Cos((e.Heading - _simWindDirectionDeg)
@@ -783,7 +800,8 @@ public partial class ProgramH4
         }
         var best = valid.OrderByDescending(Score).First();
         return new FlightPlanRunway(best.Name, best.Lat, best.Lon,
-            best.Heading, best.Length);
+            best.Heading, best.Length, best.ThrElevFt,
+            best.FarElevFt);
     }
 
     // ------------------------------------------------------------ details

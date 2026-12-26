@@ -2727,6 +2727,12 @@ public sealed partial class GroundHandlingManager
             t.JetwayToggled = false;
             foreach (var js in t.Services.Where(x => x.Jetway))
                 js.Completed = true;
+            // Test 199: retract the helper HERE. This step
+            // cleared the flags without undocking, so
+            // TickDeparturePrep's identical block never fired
+            // and the bridge stayed docked through pushback.
+            _sim.UndockJetwayHelper(t.Key);
+            t.JetwayHelperPending = false;
             _sim.ToggleJetway(joid);
         }
         foreach (var s in t.Services.Where(IsAccess))
@@ -3464,6 +3470,13 @@ public sealed partial class GroundHandlingManager
             // Bubble culling skips this: logical connections
             // survive, only visuals despawn.
             var m = t.Aircraft;
+            // Test 199: helper retracts on real teardown too,
+            // unconditionally (no-op when nothing docked, and
+            // cancels a pending dock): flags may already be
+            // cleared by TickAccessRelease while the bridge
+            // is still physically on the aircraft.
+            _sim.UndockJetwayHelper(t.Key);
+            t.JetwayHelperPending = false;
             if ((t.JetwayConnected || t.JetwayRequested) &&
                 t.JetwayToggled &&
                 m.ObjectId is { } oid)

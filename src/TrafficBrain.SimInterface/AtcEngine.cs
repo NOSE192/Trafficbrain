@@ -823,7 +823,14 @@ public sealed class AtcEngine
                         arrDep.SpeedKt)
                     : 0;
                 var wxTakeoff = RunwayWeatherRestriction(f, false);
+                // Test 199: wake clock also gates LineUp ->
+                // takeoff. HoldingShort checked WakeWaitSec,
+                // this door did not, so an aircraft lined up
+                // early (custom request) rolled straight into
+                // the previous departure's vortices.
+                var wakeWaitTakeoff = WakeWaitSec(f, nowUtc);
                 takeoff = wxTakeoff == null &&
+                    wakeWaitTakeoff <= 0 &&
                     relOccupants.All(o => o.Key == f.Key) &&
                     (!firstArrivalEta.HasValue ||
                      firstArrivalEta.Value >
@@ -840,7 +847,10 @@ public sealed class AtcEngine
                 reason = takeoff ? "runway sequence protected"
                     : wxTakeoff != null
                         ? "take-off clearance cancelled · " + wxTakeoff
-                        : "waiting for protected departure gap";
+                        : wakeWaitTakeoff > 0
+                            ? $"wake separation · " +
+                              $"{wakeWaitTakeoff:F0} s"
+                            : "waiting for protected departure gap";
                 if (!takeoff && mem.TakeoffClearanceIssued)
                 {
                     mem.TakeoffClearanceIssued = false;
@@ -1243,37 +1253,74 @@ public sealed class AtcEngine
                         AircraftManager.AircraftState.LineUp))
                     return Denied("not at holding point",
                         "unable take-off, taxi to the holding point first.");
-                // Custom no salta la secuencia (auditoría 185):
-                // pista ocupada por otro o llegada sin gap =
-                // unable, igual que la puerta automática.
+                // Custom no salta la secuencia (auditoría 185,
+                // completado en 199): MISMAS puertas que el
+                // Tick automático de HoldingShort, en el mismo
+                // orden. Faltaban secuencia y estela: pedir
+                // takeoff desde el segundo holding adelantaba
+                // al primero y ambos recibían line-up (doble
+                // entrada / deadlock en el eje), y la estela
+                // del despegue anterior no se miraba nunca.
                 var others = _flights.Values.Select(m2 => m2.Last)
                     .Where(o => o.Key != flight.Key).ToList();
                 if (RunwayWeatherRestriction(flight, false)
                         is { } wxCustomDep)
                     return Denied(wxCustomDep,
                         "unable line up, " + wxCustomDep + ".");
+                // Departure sequence, same ordering as Tick:
+                // lined-up first, then emergency, then
+                // ground priority. Only the first may enter.
+                var relDepartures = others
+                    .Where(o => o.State is
+                        AircraftManager.AircraftState.HoldingShort or
+                        AircraftManager.AircraftState.LineUp)
+                    .Where(o => SameTimeline(flight, o))
+                    .Append(flight)
+                    .OrderByDescending(o => o.State ==
+                        AircraftManager.AircraftState.LineUp)
+                    .ThenByDescending(o => o.Emergency)
+                    .ThenBy(o => o.GroundPriority).ToList();
+                if (relDepartures.FirstOrDefault()?.Key !=
+                        flight.Key)
+                    return Denied("departure sequence",
+                        "unable line up, departure sequence, " +
+                        "hold short.");
                 if (others.Any(o => IsArrival(o) && o.Emergency &&
                         SameTimeline(flight, o)))
                     return Denied("emergency arrival",
                         "unable line up, emergency arrival, hold short.");
+                var wakeWaitCustom = WakeWaitSec(flight, nowUtc);
+                if (wakeWaitCustom > 0)
+                    return Denied(
+                        $"wake separation · {wakeWaitCustom:F0} s",
+                        "unable line up, wake separation, " +
+                        "hold short.");
                 if (others.Any(o => IsRunwayOccupant(o) &&
                         SameTimeline(flight, o)))
                     return Denied("runway occupied",
                         "unable line up, runway occupied, hold short.");
-                var need = PredictedDepartureOccupancySec(flight) +
-                           SafetyBufferSec();
-                var inbound = others.Where(o => IsArrival(o) &&
+                // Arrival gap like Tick: first arrival by ETA,
+                // its own wake pair; unknown ETA does not
+                // invent a 0 s arrival.
+                var firstArrival = others
+                    .Where(o => IsArrival(o) &&
                         SameTimeline(flight, o))
-                    .Select(o => o.EtaThresholdSec is { } e2 &&
-                                 double.IsFinite(e2) ? e2 : 0)
-                    .DefaultIfEmpty(double.MaxValue).Min();
-                if (inbound <= need +
-                    (others.FirstOrDefault(o => IsArrival(o) &&
-                        SameTimeline(flight, o)) is { } ia
+                    .OrderBy(o => o.EtaThresholdSec is { } e3 &&
+                                  double.IsFinite(e3)
+                        ? e3 : double.MaxValue)
+                    .FirstOrDefault();
+                var need = PredictedDepartureOccupancySec(flight) +
+                           SafetyBufferSec() +
+                    (firstArrival != null
                         ? WakeSeparationSec(
                             AtcWakeOperation.DepartureArrival,
-                            flight.WakeCategory, ia.WakeCategory,
-                            ia.SpeedKt) : 0))
+                            flight.WakeCategory,
+                            firstArrival.WakeCategory,
+                            firstArrival.SpeedKt)
+                        : 0);
+                if (firstArrival?.EtaThresholdSec is { } etaCustom &&
+                    double.IsFinite(etaCustom) &&
+                    etaCustom <= need)
                     return Denied("arrival gap",
                         "unable line up, arrival traffic, hold short.");
                 return Approved(AtcClearanceKind.LineUp,

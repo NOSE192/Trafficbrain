@@ -2524,7 +2524,8 @@ public class AircraftManager
                     CurrentFlightPlan.WithArrivalRunway(
                         new FlightPlanRunway(name,
                             thresholdLat, thresholdLon,
-                            heading, lengthM));
+                            heading, lengthM,
+                            thresholdElevFt, farEndElevFt));
                 _flightPlanGuidance =
                     new FlightPlanGuidance(CurrentFlightPlan);
                 // Preserved departure/en-route legs keep
@@ -2782,12 +2783,27 @@ public class AircraftManager
              DateTime.UtcNow < AtcCustomLineUpUntilUtc);
         foreach (var t in _traffic)
         {
-            if (t.State is AircraftState.TakingOff or
+            // Test 199: an occupant only blocks THIS runway.
+            // The snapshot carries no airport/runway, so
+            // proximity to our own threshold decides: a remote
+            // ICAO flight landing at LEMD blocked every local
+            // LEBL line-up (and vice versa) forever. Radius =
+            // runway length + margin covers the far end and a
+            // crossing runway; local behaviour is unchanged.
+            var occupantNear = _runwayThreshold.HasValue
+                ? Distance(_runwayThreshold.Value.Lat,
+                           _runwayThreshold.Value.Lon,
+                           t.Lat, t.Lon) <
+                      _runwayLengthM + 2000.0
+                : Distance(_currentLat, _currentLon,
+                           t.Lat, t.Lon) < 6000.0;
+            if (occupantNear &&
+                (t.State is AircraftState.TakingOff or
                 AircraftState.Takeoff or AircraftState.Rollout or
                 AircraftState.RunwayExit or AircraftState.Landing or
                 AircraftState.LineUp or AircraftState.RejectedTakeoff ||
                 (!atcProtected && t.State is
-                    AircraftState.Towing or AircraftState.Pushback))
+                    AircraftState.Towing or AircraftState.Pushback)))
                 return true;
             if (atcProtected) continue;
             if (t.State is AircraftState.FinalApproach or
@@ -3520,20 +3536,43 @@ public class AircraftManager
 
     private void TransitionToDownwind()
     {
-        // The arrival airport becomes the reference for ground altitude
-        // and approach geometry (same airport for a local circuit).
+        // The arrival airport becomes the reference for ground
+        // altitude and approach geometry (same airport for a
+        // local circuit). Test 199: the WHOLE axis moves, not
+        // just _groundAltitudeFt. Threshold/far-end elevations
+        // stayed at the ORIGIN values, so LEBL -> LEMD flew
+        // the 3 deg glidepath, flare and rollout ~2,000 ft
+        // underground (HeightAboveThresholdFt, RunwayGradient
+        // and RunwayGroundElevFt all read the stale pair), and
+        // the origin profile bins/smoothed ground leaked into
+        // the destination rollout.
         if (CurrentFlightPlan != null)
         {
-            _groundAltitudeFt = CurrentFlightPlan.Destination.ElevationFt;
-            _runwayThreshold = (
-                CurrentFlightPlan.ArrivalRunway.ThresholdLatitude,
-                CurrentFlightPlan.ArrivalRunway.ThresholdLongitude);
-            _runwayHeading = NormalizeHeading(
-                CurrentFlightPlan.ArrivalRunway.HeadingDeg);
-            AssignedRunway = CurrentFlightPlan.ArrivalRunway.Name;
-            if (CurrentFlightPlan.ArrivalRunway.LengthMeters > 0)
-                _runwayLengthM =
-                    CurrentFlightPlan.ArrivalRunway.LengthMeters;
+            var arr = CurrentFlightPlan.ArrivalRunway;
+            _groundAltitudeFt =
+                CurrentFlightPlan.Destination.ElevationFt;
+            _runwayThreshold = (arr.ThresholdLatitude,
+                                arr.ThresholdLongitude);
+            _departureEnd = _runwayThreshold;
+            _runwayHeading = NormalizeHeading(arr.HeadingDeg);
+            AssignedRunway = arr.Name;
+            if (arr.LengthMeters > 0)
+                _runwayLengthM = arr.LengthMeters;
+            _thresholdElevFt = double.IsNaN(arr.ThresholdElevFt)
+                ? _groundAltitudeFt : arr.ThresholdElevFt;
+            _farEndElevFt = double.IsNaN(arr.FarEndElevFt)
+                ? _groundAltitudeFt : arr.FarEndElevFt;
+            _runwayProfileBins.Clear();
+            _groundElevSmoothedFt = null;
+            // Terrain sampled under the aircraft at the origin
+            // must not pose as destination ground on final.
+            _localGroundAltitudeFt = null;
+            _gate1000Checked = _gate500Checked = false;
+            _logger.LogInformation(
+                "🧭 Downwind {C}: eje llegada RWY {R} thr " +
+                "{Thr:F0} ft far {Far:F0} ft (destino {Dest:F0} ft)",
+                Callsign, arr.Name, _thresholdElevFt,
+                _farEndElevFt, _groundAltitudeFt);
         }
         CalculatePatternWaypoints();
         _missedApproachRejoin = false;

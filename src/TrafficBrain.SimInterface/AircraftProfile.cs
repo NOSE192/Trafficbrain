@@ -464,13 +464,17 @@ public sealed record AircraftInstance(
     /// scaled by weight^2. The old span formula asked ~4,700 m of
     /// an A380 and ~3,800 m of a 777 (span is not performance),
     /// which made every heavy "not fit" a 3,900 m runway.
+    // Test 199: ForType(Type), not GetOrDefault(code): cargo
+    // variants (B77LF) resolve to their freighter entry and
+    // unknown/ExtraTypes (C172) get MTOW-interpolated
+    // distances, never the silent A320 fallback.
     public double RequiredTakeoffDistanceMeters =>
-        AircraftProfileCatalog.GetOrDefault(Type.IcaoType)
+        AircraftProfileCatalog.ForType(Type)
             .RequiredTakeoffDistanceAtReferenceMeters *
         Math.Pow(TakeoffWeightKg / Type.ReferenceTakeoffWeightKg, 2);
 
     public double RequiredLandingDistanceMeters =>
-        AircraftProfileCatalog.GetOrDefault(Type.IcaoType)
+        AircraftProfileCatalog.ForType(Type)
             .RequiredLandingDistanceAtReferenceMeters *
         Math.Pow(LandingWeightKg / Type.ReferenceLandingWeightKg, 2);
 
