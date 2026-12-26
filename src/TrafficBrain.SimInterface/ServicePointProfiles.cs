@@ -228,13 +228,227 @@ public static class ServicePointProfiles
         point = default;
         var id = Aliases.TryGetValue(icaoType, out var a)
             ? a : icaoType;
-        // Real GSX.cfg profile beats the adapted table.
+        // Real GSX.cfg profile beats everything; then the
+        // FSLTL model's own interactive points (Test 181,
+        // scanned from Jon's fsltl-traffic-base: no gsx.cfg
+        // and no [EXITS] there, doors/cargo live in
+        // [INTERACTIVE POINTS] of flight_model.cfg); the
+        // adapted table is only the last fallback.
         if (GsxAircraftProfiles.TryGet(id, key, out point) ||
             GsxAircraftProfiles.TryGet(icaoType, key,
                 out point))
             return true;
+        if (FsltlServiceProfiles.TryGet(id, key, out point) ||
+            FsltlServiceProfiles.TryGet(icaoType, key,
+                out point))
+            return true;
         return Table.TryGetValue(id, out var pts) &&
             pts.TryGetValue(key, out point);
+    }
+
+    internal static bool TryGetTableOnly(string icaoType,
+        string key, out Point point)
+    {
+        var id = Aliases.TryGetValue(icaoType, out var a)
+            ? a : icaoType;
+        point = default;
+        return Table.TryGetValue(id, out var pts) &&
+            pts.TryGetValue(key, out point);
+    }
+
+    public static string SourceFor(string icaoType)
+    {
+        var id = Aliases.TryGetValue(icaoType, out var a)
+            ? a : icaoType;
+        if (GsxAircraftProfiles.TryGet(id, "doorL1", out _) ||
+            GsxAircraftProfiles.TryGet(icaoType, "doorL1",
+                out _))
+            return "GSX.cfg";
+        if (FsltlServiceProfiles.TryGet(id, "doorL1", out _) ||
+            FsltlServiceProfiles.TryGet(icaoType, "doorL1",
+                out _))
+            return "FSLTL interactive points";
+        return Table.ContainsKey(id) ? "tabla adaptada"
+            : "fórmula por tamaño";
+    }
+}
+
+/// Test 181: service points from the installed FSLTL models
+/// themselves. Verified on Jon's PC 2026-12-26:
+/// fsltl-traffic-base has 2,905 aircraft.cfg, 75
+/// flight_model.cfg, ZERO gsx.cfg and (except CRJ7) no
+/// [EXITS]; the real door/cargo stations are
+/// [INTERACTIVE POINTS] in the 46 base-type folders
+/// (FSLTL_A20N, FSLTL_B738...), in feet lon/lat/vert from
+/// the model datum, type 0 = door, 1 = cargo (A30B writes
+/// 99 for one door). Contact point.0 is the nose gear, but
+/// some types carry a shifted datum there (B748 nose at
+/// 2.8 m while its front door is at 26.5 m), so the nose
+/// gear only overrides the table when it agrees with it;
+/// doors/cargo always win because they are the stations
+/// the vehicles must dock at. Types/keys the model does
+/// not declare keep the adapted table.
+public static class FsltlServiceProfiles
+{
+    private static readonly Dictionary<string,
+        Dictionary<string, ServicePointProfiles.Point>>
+        Profiles = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly object Sync = new();
+    public static int Count
+    { get { lock (Sync) return Profiles.Count; } }
+
+    public static bool TryGet(string icao, string key,
+        out ServicePointProfiles.Point point)
+    {
+        lock (Sync)
+        {
+            point = default;
+            return Profiles.TryGetValue(icao, out var pts) &&
+                pts.TryGetValue(key, out point);
+        }
+    }
+
+    public static void Load(IEnumerable<string> roots)
+    {
+        var found = new Dictionary<string,
+            Dictionary<string, ServicePointProfiles.Point>>(
+            StringComparer.OrdinalIgnoreCase);
+        foreach (var root in roots.Distinct(
+                     StringComparer.OrdinalIgnoreCase))
+        {
+            if (string.IsNullOrWhiteSpace(root) ||
+                !Directory.Exists(root)) continue;
+            string[] pkgs;
+            try
+            {
+                pkgs = Directory.GetDirectories(root, "fsltl*");
+            }
+            catch { continue; }
+            foreach (var pkg in pkgs)
+            {
+                var dir = Path.Combine(pkg, "SimObjects",
+                    "Airplanes");
+                if (!Directory.Exists(dir)) continue;
+                string[] folders;
+                try
+                {
+                    folders = Directory.GetDirectories(dir,
+                        "FSLTL_*");
+                }
+                catch { continue; }
+                foreach (var folder in folders)
+                {
+                    var name = Path.GetFileName(folder);
+                    var type = name.Length > 6
+                        ? name[6..] : "";
+                    // Base types only: FSLTL_A20N, not the
+                    // 2,859 livery folders FSLTL_A20N_BAW...
+                    if (type.Length is < 3 or > 4 ||
+                        type.Any(c => !char.IsLetterOrDigit(c)))
+                        continue;
+                    var cfg = Path.Combine(folder,
+                        "flight_model.cfg");
+                    if (!File.Exists(cfg)) continue;
+                    try { Parse(type, cfg, found); }
+                    catch { /* one bad cfg never blocks */ }
+                }
+            }
+        }
+        lock (Sync)
+        {
+            Profiles.Clear();
+            foreach (var kv in found) Profiles[kv.Key] = kv.Value;
+        }
+    }
+
+    private static void Parse(string type, string path,
+        Dictionary<string,
+            Dictionary<string, ServicePointProfiles.Point>> into)
+    {
+        const double Ft = 0.3048;
+        var doors = new List<ServicePointProfiles.Point>();
+        var cargo = new List<ServicePointProfiles.Point>();
+        double? noseGearFwd = null;
+        foreach (var raw in File.ReadLines(path))
+        {
+            var line = raw.Trim();
+            if (line.StartsWith(";") ||
+                line.StartsWith("[")) continue;
+            var eq = line.IndexOf('=');
+            if (eq < 0) continue;
+            var key = line[..eq].Trim().ToLowerInvariant();
+            var nums = line[(eq + 1)..].Split(';')[0]
+                .Split(',')
+                .Select(x => double.TryParse(x.Trim(),
+                    System.Globalization.NumberStyles.Any,
+                    System.Globalization.CultureInfo
+                        .InvariantCulture, out var d)
+                    ? d : double.NaN).ToArray();
+            if (key == "point.0" && nums.Length >= 3 &&
+                !double.IsNaN(nums[1]))
+                noseGearFwd = nums[1] * Ft;
+            else if (key.StartsWith("interactive_point.") &&
+                     nums.Length >= 5 &&
+                     !double.IsNaN(nums[1]) &&
+                     !double.IsNaN(nums[2]))
+            {
+                var pt = new ServicePointProfiles.Point(
+                    nums[1] * Ft, nums[2] * Ft);
+                if (nums[4] == 1) cargo.Add(pt);
+                else if (nums[4] is 0 or 99) doors.Add(pt);
+            }
+        }
+        if (doors.Count == 0 && cargo.Count == 0) return;
+        var pts = new Dictionary<string,
+            ServicePointProfiles.Point>();
+        var left = doors.Where(d => d.Right < 0)
+            .OrderByDescending(d => d.Fwd).ToList();
+        var right = doors.Where(d => d.Right > 0)
+            .OrderByDescending(d => d.Fwd).ToList();
+        if (left.Count > 0)
+        {
+            pts["doorL1"] = left[0];
+            pts["stairs"] = left[0] with
+                { Right = left[0].Right - 3.2 };
+            // Rear-left door: declared, or mirrored from
+            // the rear-right catering door (the common
+            // 3-point FSLTL layout: L1, R-rear, cargo fwd).
+            var rearLeft = left.Count > 1 ? left[^1]
+                : right.Count > 0
+                    ? right[^1] with
+                        { Right = -Math.Abs(right[^1].Right) }
+                    : left[0];
+            pts["doorL2"] = rearLeft;
+            pts["rearStairs"] = rearLeft with
+                { Right = rearLeft.Right - 3.2 };
+            pts["bus"] = new(left[0].Fwd - 2,
+                left[0].Right - 13);
+        }
+        if (right.Count > 0)
+        {
+            pts["doorR1"] = right[0];
+            pts["cateringRear"] = right[^1];
+            pts["water"] = new(right[^1].Fwd - 2.5,
+                Math.Abs(right[^1].Right) + 3.0);
+            pts["lavatory"] = new(right[^1].Fwd - 5.0,
+                Math.Abs(right[^1].Right) + 3.0);
+        }
+        if (cargo.Count > 0)
+        {
+            var sorted = cargo
+                .OrderByDescending(c => c.Fwd).ToList();
+            pts["cargoForward"] = sorted[0];
+            pts["cargoAft"] = sorted[^1];
+        }
+        // Nose gear only when it agrees with the table:
+        // B748/B772 carry a shifted contact datum and
+        // trusting it would park the tug metres off.
+        if (noseGearFwd is { } ng &&
+            ServicePointProfiles.TryGetTableOnly(type,
+                "pushback", out var tablePb) &&
+            Math.Abs(ng - tablePb.Fwd) <= 3.0)
+            pts["pushback"] = new(ng, 0);
+        if (pts.Count > 0) into[type] = pts;
     }
 }
 

@@ -489,12 +489,15 @@ public sealed partial class GroundHandlingManager
             "🧰 FULL TURNAROUND {Callsign}: {Count} services in " +
             "order, deicing {Deice}, ACU {Acu}, ULD {Uld}, " +
             "APU {Apu} ({Temp} C, snow={Snow}); GPU last out, " +
-            "pushback last", m.Callsign, t.Services.Count,
+            "pushback last; service points: {Source}",
+            m.Callsign, t.Services.Count,
             deice ? "YES" : "not required",
             acu ? "YES" : "not required",
             t.UldRequired ? "YES" : "belt loader",
             t.ApuInop ? "INOP -> ASU" : "ok",
-            outsideTempC?.ToString("F0") ?? "?", snow);
+            outsideTempC?.ToString("F0") ?? "?", snow,
+            ServicePointProfiles.SourceFor(
+                m.Profile.Type.IcaoType));
         return true;
     }
 
@@ -2153,8 +2156,11 @@ public sealed partial class GroundHandlingManager
                 when P("cateringRear", out var ca):
                 return (ca.Fwd,
                     Math.Max(ca.Right + 3.2, 4.6), -90);
+            // Belt loader works the aft hold; the ULD
+            // loader the forward hold. Both used to dock
+            // at cargoForward and collide there.
             case GroundVehicleRole.BaggageLoader
-                when P("cargoForward", out var cf):
+                when P("cargoAft", out var cf):
                 return (cf.Fwd, Math.Max(cf.Right, 4.5), -90);
             case GroundVehicleRole.UldLoader
                 when P("cargoForward", out var cf2):
@@ -2175,11 +2181,11 @@ public sealed partial class GroundHandlingManager
                 when P("doorL2", out var dl3):
                 return (dl3.Fwd, dl3.Right - 3.0, 90);
             case GroundVehicleRole.LavatoryTruck
-                when P("doorL2", out var lv):
-                return (lv.Fwd - 4, Math.Abs(lv.Right) + 3.0, -90);
+                when P("lavatory", out var lv):
+                return (lv.Fwd, lv.Right, -90);
             case GroundVehicleRole.PotableWaterTruck
-                when P("doorL2", out var wa):
-                return (wa.Fwd - 4, wa.Right - 3.0, 90);
+                when P("water", out var wa):
+                return (wa.Fwd, wa.Right, -90);
             case GroundVehicleRole.ChocksCones
                 when P("pushback", out var pb):
                 return (pb.Fwd, -3.5, 0);
@@ -2263,8 +2269,19 @@ public sealed partial class GroundHandlingManager
             {
                 var len = m.Profile.Type.LengthMeters;
                 var span = m.Profile.Type.WingspanMeters;
+                bool Q(string key,
+                    out ServicePointProfiles.Point pt) =>
+                    ServicePointProfiles.TryGet(
+                        m.Profile.Type.IcaoType, key, out pt);
                 (fwd, right, hOff) = role switch
                 {
+                    GroundVehicleRole.Catering
+                        when Q("doorR1", out var dr1) =>
+                        (dr1.Fwd,
+                         Math.Max(dr1.Right + 3.2, 4.6), -90),
+                    GroundVehicleRole.BoardingStairs
+                        when Q("rearStairs", out var rs) =>
+                        (rs.Fwd, rs.Right, 90),
                     GroundVehicleRole.Catering =>
                         (0.34 * len, span * 0.16 + 4, -90),
                     GroundVehicleRole.BoardingStairs =>
