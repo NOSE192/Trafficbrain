@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 186;
+    private const int TestNumber = 188;
 
     private static SimConnectClient? _simConnect;
     // Test 173: last read-only GSX snapshot of the USER aircraft
@@ -304,7 +304,7 @@ public partial class ProgramH4
             FsltlCatalog.LoadIndex(communityRoots,
                 System.IO.Path.Combine(
                     AppDomain.CurrentDomain.BaseDirectory,
-                    "fsltl-titles-cache-v185.json"));
+                    "fsltl-titles-cache-v188.json"));
             _ = System.Threading.Tasks.Task.Run(() =>
                 GsxAircraftProfiles.Load(communityRoots));
             // Test 181: door/cargo stations from the FSLTL
@@ -323,7 +323,7 @@ public partial class ProgramH4
                         AppDomain.CurrentDomain.BaseDirectory,
                         // v153: new roles (ACU/ASU/cobus/ULD/
                         // chocks) force a fresh GSX scan.
-                        "ground-vehicles-cache-v185.json")));
+                        "ground-vehicles-cache-v188.json")));
             var firstManager = new AircraftManager(
                 loggerFactory.CreateLogger<AircraftManager>(), _simConnect, _nextRequestOffset);
             _nextRequestOffset += 10;
@@ -2441,13 +2441,32 @@ public partial class ProgramH4
                             StandAllocator.RankedStands(
                                 _parkings, inst,
                                 _occupiedParkingIds).Any();
-                    });
+                    },
+                    // Test 187 (Jon): país + tamaño del
+                    // aeropuerto mandan en tipo/aerolínea,
+                    // ponderados con su airlinetypes.json.
+                    airportIcao: _airportIdent,
+                    parkingCount: _parkings?.Count ?? 0,
+                    longestRunwayM: _runwayEnds.Count == 0 ? 0
+                        : _runwayEnds.Max(r => r.Length > 6000
+                            ? r.Length * 0.3048 : r.Length));
                 if (choice != null)
                 {
                     Log.Information(
                         "✈ Vuelo operacional {Type}/{Airline} " +
-                        "título {Title}: {Sheet}",
+                        "en {Icao} ({Country}/{Size}, {Stands} " +
+                        "stands) título {Title}: {Sheet}",
                         choice.Type, choice.Airline,
+                        _airportIdent,
+                        FsltlCatalog.AirportCountry(_airportIdent),
+                        FsltlCatalog.SizeOf(
+                            _parkings?.Count ?? 0,
+                            _runwayEnds.Count == 0 ? 0
+                                : _runwayEnds.Max(r =>
+                                    r.Length > 6000
+                                        ? r.Length * 0.3048
+                                        : r.Length)),
+                        _parkings?.Count ?? 0,
                         choice.Titles[0],
                         choice.Instance.LoadSheet());
                     return choice;
@@ -3885,7 +3904,13 @@ public partial class ProgramH4
         var hold = taxiPath[^1];
         var (holdAlong, holdCross) = RunwayCoords(
             hold.Latitude, hold.Longitude, rwy);
-        if (Math.Abs(holdCross) < 30.0)
+        // Test 188 (Jon screenshot): a hold node merely within
+        // 30 m of the axis is NOT an entry. Accepting it made
+        // BuildLineUpRoute append a straight perpendicular chord
+        // RWY-JOIN -> RWY-LINEUP across the entry corner. Only a
+        // hold already ON the centreline is its own entry; every
+        // other hold must reach the runway over graph edges.
+        if (Math.Abs(holdCross) <= 3.0)
             return new List<TaxiNode> { hold };
 
         List<TaxiNode>? best = null;
@@ -3911,11 +3936,15 @@ public partial class ProgramH4
                 if (p is not { Count: >= 2 } ||
                     CountRunwayCrossings(p) > 1) continue;
                 var plen = PathLengthMeters(p);
-                if (plen > 2.5 * straight + 60.0) continue; // detour
-                var (a1, _) = RunwayCoords(
+                // A real entry taxiway curves; the old tight
+                // detour cap rejected curved entries and left
+                // only the chord. Allow a genuinely curved leg.
+                if (plen > 4.0 * straight + 150.0) continue;
+                var (a1, c1) = RunwayCoords(
                     target.Latitude, target.Longitude, rwy);
                 var cost = plen + RouteTurnPenaltyMeters(p) +
-                    0.5 * Math.Max(a1, 0.0);
+                    0.5 * Math.Max(a1, 0.0) +
+                    2.0 * Math.Abs(c1);
                 if (cost < bestCost) { bestCost = cost; best = p; }
             }
         }
@@ -3928,6 +3957,109 @@ public partial class ProgramH4
             "sin camino en el grafo; sin entrada, espera en holding",
             hold.NodeId, Math.Abs(holdCross));
         return new List<TaxiNode> { hold };
+    }
+
+
+    // Test 188: round every real corner of the graph entry with a
+    // sampled fillet (quadratic Bezier through the corner node),
+    // like the painted taxiway centreline. Sparse Facility nodes
+    // joined by straight chords cut the entry curve in Jon's
+    // screenshot; the driven/drawn route now follows the curve.
+    // Cut is capped so the fillet stays on the entry pavement.
+    private static List<TaxiNode> FilletEntryCorners(
+        List<TaxiNode> entry, AircraftTypeProfile t)
+    {
+        if (entry.Count < 3) return entry;
+        var outNodes = new List<TaxiNode> { entry[0] };
+        for (var i = 1; i + 1 < entry.Count; i++)
+        {
+            var a = entry[i - 1]; var b = entry[i];
+            var c = entry[i + 1];
+            var inBrg = Bearing(a.Latitude, a.Longitude,
+                b.Latitude, b.Longitude);
+            var outBrg = Bearing(b.Latitude, b.Longitude,
+                c.Latitude, c.Longitude);
+            var turn = Math.Abs(WrapDeg(outBrg - inBrg));
+            var lenIn = PreparedTaxiGraph.DistanceMeters(a, b);
+            var lenOut = PreparedTaxiGraph.DistanceMeters(b, c);
+            if (turn < 8.0 || lenIn < 12.0 || lenOut < 12.0)
+            { outNodes.Add(b); continue; }
+            var radius = Math.Clamp(
+                0.45 * t.LengthMeters, 12.0, 30.0);
+            var cut = Math.Min(
+                radius * Math.Tan(
+                    Math.Min(turn, 150.0) * Math.PI / 360.0),
+                0.38 * Math.Min(lenIn, lenOut));
+            cut = Math.Min(cut, 26.0);
+            if (cut < 3.0) { outNodes.Add(b); continue; }
+            var (pLat, pLon) = OffsetMeters(
+                b.Latitude, b.Longitude, inBrg + 180.0, cut);
+            var (qLat, qLon) = OffsetMeters(
+                b.Latitude, b.Longitude, outBrg, cut);
+            for (var k = 0; k <= 8; k++)
+            {
+                var f = k / 8.0; var g = 1.0 - f;
+                outNodes.Add(new TaxiNode
+                {
+                    NodeId = $"RWY-ENTRY-FILLET{i}-{k}",
+                    Latitude = g * g * pLat +
+                        2 * g * f * b.Latitude + f * f * qLat,
+                    Longitude = g * g * pLon +
+                        2 * g * f * b.Longitude + f * f * qLon,
+                    NodeType = "RUNWAY_ENTRY_ARC"
+                });
+            }
+        }
+        outNodes.Add(entry[^1]);
+        return outNodes;
+    }
+
+    // Test 188: tangent arc (cubic Bezier in runway coords) from
+    // the last graph entry node onto the centreline / backtrack
+    // lane. Initial tangent = last taxiway leg, final tangent =
+    // runway heading (or its opposite for backtrack), so the
+    // aircraft rolls through the painted entry curve instead of
+    // the old straight RWY-JOIN chord.
+    private static List<TaxiNode> EntryTangentArc(
+        (string Name, double Lat, double Lon, double Heading,
+            double Length, double ThrElevFt, double FarElevFt) rwy,
+        double fromAlong, double fromCross, double fromHeadingDeg,
+        double toAlong, double toCross, double toHeadingDeg,
+        AircraftTypeProfile t)
+    {
+        (double A, double C) Vec(double headingDeg)
+        {
+            var d = WrapDeg(headingDeg - rwy.Heading) *
+                Math.PI / 180.0;
+            return (Math.Cos(d), Math.Sin(d));
+        }
+        var v0 = Vec(fromHeadingDeg);
+        var v1 = Vec(toHeadingDeg);
+        var dist = Math.Sqrt(
+            Math.Pow(toAlong - fromAlong, 2) +
+            Math.Pow(toCross - fromCross, 2));
+        var handle = Math.Clamp(
+            Math.Max(dist * 0.55,
+                0.6 * t.LengthMeters), 14.0, 90.0);
+        var c0 = (A: fromAlong + v0.A * handle,
+                  C: fromCross + v0.C * handle);
+        var c1 = (A: toAlong - v1.A * handle,
+                  C: toCross - v1.C * handle);
+        var nodes = new List<TaxiNode>();
+        for (var k = 1; k <= 16; k++)
+        {
+            var f = k / 16.0; var g = 1.0 - f;
+            var along = g * g * g * fromAlong +
+                3 * g * g * f * c0.A + 3 * g * f * f * c1.A +
+                f * f * f * toAlong;
+            var cross = g * g * g * fromCross +
+                3 * g * g * f * c0.C + 3 * g * f * f * c1.C +
+                f * f * f * toCross;
+            nodes.Add(RwyNode($"RWY-ENTRY-ARC{k}", rwy,
+                along, cross));
+            nodes[^1].NodeType = "RUNWAY_ENTRY_ARC";
+        }
+        return nodes;
     }
 
     private static (List<TaxiNode> Route, LineUpDecision Decision)
@@ -3962,9 +4094,7 @@ public partial class ProgramH4
         var decision = DecideLineUp(
             ac, rwy.Length, width, joinAlong, turnFwd);
 
-        var route = new List<TaxiNode>(entry);
-        if (Math.Abs(joinCross) > 3.0)
-            route.Add(RwyNode("RWY-JOIN", rwy, joinAlong));
+        var route = FilletEntryCorners(entry, t);
         if (decision.Backtrack)
         {
             var loss180 = LineUpLossMeters(t, 180.0);
@@ -3977,7 +4107,12 @@ public partial class ProgramH4
             // the turning-pad arc at the end.
             var laneCross = side * Math.Min(radius, Math.Abs(joinCross));
             var laneFrom = Math.Max(joinAlong, loss180);
-            for (var a = laneFrom; a > loss180 + 40; a -= 80)
+            // Curve from the taxiway leg onto the backtrack lane
+            // heading back down the runway; no straight join.
+            route.AddRange(EntryTangentArc(rwy,
+                joinAlong, joinCross, legHdg,
+                laneFrom, laneCross, rwy.Heading + 180.0, t));
+            for (var a = laneFrom - 80; a > loss180 + 40; a -= 80)
                 route.Add(RwyNode("RWY-BACKTRACK", rwy, a, laneCross));
             for (var i = 1; i <= 12; i++)
             {
@@ -3993,9 +4128,26 @@ public partial class ProgramH4
         }
         else
         {
-            route.Add(RwyNode("RWY-LINEUP", rwy,
+            // End the arc far enough ahead that the fillet from
+            // the taxiway leg onto the axis is a real curve at
+            // this type's turn radius, not a chord.
+            var lineupAlong = Math.Max(
                 Math.Max(joinAlong, 0.0) +
-                LineUpLossMeters(t, turnFwd)));
+                    LineUpLossMeters(t, turnFwd),
+                joinAlong + Math.Abs(joinCross) * 1.15 +
+                    0.5 * t.LengthMeters);
+            if (Math.Abs(joinCross) <= 3.0 &&
+                Math.Abs(WrapDeg(legHdg - rwy.Heading)) <= 8.0)
+            {
+                route.Add(RwyNode("RWY-LINEUP", rwy, lineupAlong));
+            }
+            else
+            {
+                route.AddRange(EntryTangentArc(rwy,
+                    joinAlong, joinCross, legHdg,
+                    lineupAlong, 0.0, rwy.Heading, t));
+                route[^1] = RwyNode("RWY-LINEUP", rwy, lineupAlong);
+            }
         }
         return (route, decision);
     }
@@ -4091,31 +4243,10 @@ public partial class ProgramH4
         // Only append it if the route does not already end
         // further down the runway: appending a point behind
         // the entry node would send the aircraft backwards.
-        var lastNode = path[^1];
-        var hdgRad = rwy.Heading * Math.PI / 180.0;
-        var lastEast = (lastNode.Longitude - rwy.Lon) * 111320.0 *
-            Math.Cos(rwy.Lat * Math.PI / 180.0);
-        var lastNorth = (lastNode.Latitude - rwy.Lat) * 111320.0;
-        var lastAlong = lastEast * Math.Sin(hdgRad) +
-                        lastNorth * Math.Cos(hdgRad);
-        var lastCross = Math.Abs(RunwaySideMeters(
-            lastNode.Latitude, lastNode.Longitude,
-            rwy.Lat, rwy.Lon, rwy.Heading));
-        if (false && (lastAlong < 130.0 || lastCross > 30.0))
-        {
-            var (clLat, clLon) = OffsetMeters(
-                rwy.Lat, rwy.Lon, rwy.Heading, 150.0);
-            path = path.Concat(new[]
-            {
-                new TaxiNode
-                {
-                    NodeId = "RWY-CENTRELINE",
-                    Latitude = clLat,
-                    Longitude = clLon,
-                    NodeType = "RUNWAY"
-                }
-            }).ToList();
-        }
+        // Test 188: no synthetic centreline node is ever
+        // appended here (the old if(false) chord is deleted);
+        // entry to the axis is BuildLineUpRoute's tangent arc
+        // over the graph entry, driven in LineUp state.
         return path;
     }
 

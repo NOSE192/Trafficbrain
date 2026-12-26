@@ -469,26 +469,161 @@ internal static class FsltlCatalog
                AircraftProfileCatalog.All.ContainsKey(baseType);
     }
 
+    // ---- Test 187: país del aeropuerto + tamaño ----
+    // Jon: el tipo/aerolínea dependen del país del aeropuerto y
+    // de su tamaño, usando su airlinetypes.json (embebido arriba
+    // como AirlineVariants con conteos reales observados). En
+    // LEBL deben dominar VLG/RYR/IBE/EZY con A320/B738; en un
+    // aeropuerto pequeño, regionales del país y nada de heavies;
+    // en un hub grande, widebodies extranjeros de largo radio.
+    // Solo se elige entre títulos FSLTL reales instalados: el
+    // JSON pondera, nunca inventa un título.
+    private static readonly Dictionary<string, string>
+        AirlineCountry = ParseMap(
+        "AAL=US ACA=CA ACR=ES AEA=ES AEE=GR AFR=FR AME=GR AMX=MX " +
+        "ANE=ES AOM=GB ARG=AR AVA=CO AZG=AZ AZU=BR BAW=GB BCS=DE " +
+        "BEL=BE CCA=CN CFG=DE CSN=CN CTN=HR CXI=US DAH=DZ DLH=DE " +
+        "EDW=CH EFW=DE EIN=IE EJU=AT ELY=IL ENT=PL EVE=ES EWG=DE " +
+        "EXS=GB EZS=CH EZY=GB FIN=FI FPO=FR GTI=US HOP=FR IBB=ES " +
+        "IBE=ES IBS=ES ITY=IT JAF=BE KAC=KW KAL=KR KLM=NL LAN=CL " +
+        "LGL=LU LOT=PL LPE=PE LVL=ES MAC=MA MBU=ES MSC=EG MSR=EG " +
+        "NIA=NG NJE=PT NOS=IT NOZ=NO NSZ=SE OCN=DE PAV=ES PGT=TR " +
+        "QTR=QA RAM=MA RJA=JO ROT=RO RYR=IE SAS=SE SAZ=CH SIA=SG " +
+        "SVA=SA SVW=SA SWR=CH TAM=BR TAP=PT THY=TR TRA=NL TSC=CA " +
+        "TUI=DE TVF=FR UAE=AE VIR=GB VJH=MT VJT=MT VLG=ES VOE=ES " +
+        "WFL=ES WMT=MT WUK=GB WZZ=HU AUA=AT DAL=US UAL=US UPS=US " +
+        "FDX=US CLX=LU");
+    // Prefijo ICAO (2 letras) -> país. Solo prefijos inequívocos
+    // frecuentes; sin match no hay impulso de país (no se inventa).
+    private static readonly Dictionary<string, string>
+        IcaoPrefixCountry = ParseMap(
+        "LE=ES LP=PT LF=FR EG=GB EI=IE ED=DE EH=NL EB=BE LS=CH " +
+        "LO=AT LI=IT LG=GR LT=TR EK=DK EN=NO ES=SE EF=FI EP=PL " +
+        "LK=CZ LH=HU LR=RO LB=BG LD=HR LJ=SI LQ=BA LW=MK LA=AL " +
+        "LM=MT LC=CY UU=RU UK=UA UM=BY EV=LV EE=EE EY=LT OM=AE " +
+        "OT=QA OE=SA OK=KW OB=BH OO=OM OJ=JO OI=IR OR=IQ OP=PK " +
+        "OY=YE LL=IL HE=EG DA=DZ DT=TN GM=MA DN=NG FA=ZA HK=KE " +
+        "HA=ET MM=MX MP=PA SK=CO SP=PE SA=AR SC=CL SB=BR RJ=JP " +
+        "RK=KR ZB=CN ZG=CN ZS=CN ZH=CN ZL=CN ZU=CN ZY=CN VT=TH " +
+        "WM=MY WS=SG WI=ID RP=PH VV=VN NZ=NZ VA=IN VE=IN VI=IN " +
+        "VO=IN");
+    private static Dictionary<string, string> ParseMap(string s) =>
+        s.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+         .Select(p => p.Split('='))
+         .ToDictionary(p => p[0], p => p[1],
+             StringComparer.OrdinalIgnoreCase);
+
+    public static string AirportCountry(string? icao)
+    {
+        if (string.IsNullOrWhiteSpace(icao)) return "";
+        icao = icao.Trim().ToUpperInvariant();
+        if (icao.Length >= 1 && icao[0] == 'K') return "US";
+        if (icao.Length >= 1 && icao[0] == 'C') return "CA";
+        if (icao.Length >= 1 && icao[0] == 'Y') return "AU";
+        return icao.Length >= 2 &&
+               IcaoPrefixCountry.TryGetValue(icao[..2],
+                   out var c) ? c : "";
+    }
+
+    private static string RegionOf(string country) => country switch
+    {
+        "ES" or "PT" or "FR" or "GB" or "IE" or "DE" or "NL" or
+        "BE" or "CH" or "AT" or "IT" or "GR" or "DK" or "NO" or
+        "SE" or "FI" or "PL" or "CZ" or "HU" or "RO" or "BG" or
+        "HR" or "SI" or "BA" or "MK" or "AL" or "MT" or "CY" or
+        "LV" or "EE" or "LT" or "LU" or "UA" or "BY" => "EU",
+        "TR" or "AE" or "QA" or "SA" or "KW" or "BH" or "OM" or
+        "JO" or "IR" or "IQ" or "YE" or "IL" or "EG" => "ME",
+        "US" or "CA" or "MX" or "PA" => "NA",
+        "CO" or "PE" or "AR" or "CL" or "BR" => "SA",
+        "DZ" or "TN" or "MA" or "NG" or "ZA" or "KE" or "ET" => "AF",
+        "AU" or "NZ" => "OC",
+        "" => "",
+        _ => "AS",
+    };
+
+    public enum AirportSize { Small, Medium, Large }
+    public static AirportSize SizeOf(int parkingCount,
+        double longestRunwayM)
+    {
+        if (parkingCount >= 90 ||
+            (parkingCount >= 50 && longestRunwayM >= 3200))
+            return AirportSize.Large;
+        if ((parkingCount > 0 && parkingCount < 25) ||
+            (longestRunwayM > 0 && longestRunwayM < 1700))
+            return AirportSize.Small;
+        return AirportSize.Medium;
+    }
+
     public static OperationalChoice? ChooseOperational(
         Random random, double sectorKm,
         Func<AircraftInstance, bool>? fits = null,
-        int attempts = 80)
+        int attempts = 80, string? airportIcao = null,
+        int parkingCount = 0, double longestRunwayM = 0)
     {
         // Auditoría 184: sin índice escaneado NO se inventan
         // títulos FSLTL_<tipo>_<aerolínea> (Test 179 demostró
         // que la mayoría no existen). Sin escaneo, no hay
         // vuelo operacional y el caller lo dice.
         if (!IndexLoaded) return null;
+        var country = AirportCountry(airportIcao);
+        var region = RegionOf(country);
+        var size = SizeOf(parkingCount, longestRunwayM);
         var pool = new List<(string Type, string Airline,
-            int Weight)>();
+            double Weight)>();
         foreach (var g in _installed
                      .Where(t => t.Type.Length >= 3 &&
                                  t.Airline.Length == 3 &&
                                  t.Airline != "ZZZZ" &&
                                  HasRealProfile(t.Type))
                      .GroupBy(t => (t.Type, t.Airline)))
-            pool.Add((g.Key.Type, g.Key.Airline,
-                Math.Min(12, g.Count())));
+        {
+            var p = TypeProfile(g.Key.Type);
+            // Pequeño: heavies fuera (no caben en la vida real
+            // aunque la pista diera), narrow grande casi fuera.
+            if (size == AirportSize.Small &&
+                p.WingspanMeters >= 45) continue;
+            // Peso base: conteo real del JSON de Jon para esa
+            // aerolínea+tipo (RYR B738=63, VLG A320=41...);
+            // instalado pero fuera del JSON = presencia menor.
+            var jsonCount = AirlineVariants.TryGetValue(
+                    g.Key.Airline, out var variants)
+                ? variants.Where(v => v.Type.Equals(g.Key.Type,
+                      StringComparison.OrdinalIgnoreCase))
+                    .Select(v => v.Count).FirstOrDefault()
+                : 0;
+            var w = jsonCount > 0
+                ? 1.0 + Math.Sqrt(jsonCount) * 2.0
+                : 0.6;
+            w *= 1.0 + Math.Min(6, g.Count()) * 0.08;
+            // País: la aerolínea de casa domina su aeropuerto;
+            // vecina de región entra; intercontinental solo
+            // pesa de verdad en hub grande con widebody.
+            var home = AirlineCountry.TryGetValue(
+                g.Key.Airline, out var ac) ? ac : "";
+            var wide = p.WingspanMeters >= 45;
+            if (country.Length > 0 && home == country) w *= 12.0;
+            else if (region.Length > 0 &&
+                     RegionOf(home) == region) w *= 1.4;
+            else if (size == AirportSize.Large && wide) w *= 1.1;
+            else w *= size == AirportSize.Small ? 0.22 : 0.35;
+            // Tamaño: GA/regional en pequeño, widebody en grande.
+            var regional = p.Seats is > 0 and <= 120 &&
+                           p.WingspanMeters <= 30;
+            w *= size switch
+            {
+                AirportSize.Small => p.Role ==
+                        AircraftRole.GeneralAviation ? 2.2
+                    : regional ? 2.6
+                    : p.WingspanMeters >= 36 ? 0.15 : 1.0,
+                AirportSize.Large => p.Role ==
+                        AircraftRole.GeneralAviation ? 0.25
+                    : wide ? 2.2
+                    : regional ? 0.6 : 1.0,
+                _ => wide ? 0.7 : 1.0,
+            };
+            pool.Add((g.Key.Type, g.Key.Airline, w));
+        }
         if (pool.Count == 0) return null;
 
         double TypeWeight(string type)

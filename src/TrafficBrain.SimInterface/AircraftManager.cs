@@ -1528,9 +1528,64 @@ public class AircraftManager
     public List<TaxiNode>? GetLineUpPath()
     { lock (_sync) return _lineUpPath?.ToList(); }
 
+
+    // Test 188 (Jon): the holding line is for the NOSE WHEEL,
+    // not the reference datum. Driving the datum to the HSND
+    // node put the nose gear metres past the line (CRJ photo).
+    // Truncate a departure taxi route at the point where the
+    // nose gear (profile offset ahead of datum) stops 1.2 m
+    // short of the holding node, walking back along the route
+    // polyline so a short final leg still works. Arrival paths
+    // are assigned directly, never through here, so stand
+    // parking is untouched.
+    private List<TaxiNode> HoldingNoseStopPath(List<TaxiNode> path)
+    {
+        if (path.Count < 2) return path;
+        var last = path[^1];
+        var isHolding = FullPattern ||
+            last.NodeType is "HSND" or "HOLD_SHORT" or
+                "HOLDING_POINT";
+        if (!isHolding) return path;
+        var back = Profile.Type.NoseGearOffsetMeters + 1.2;
+        var remaining = back;
+        for (var i = path.Count - 1; i > 0; i--)
+        {
+            var seg = Distance(path[i - 1].Latitude,
+                path[i - 1].Longitude,
+                path[i].Latitude, path[i].Longitude);
+            if (seg < remaining) { remaining -= seg; continue; }
+            var f = seg > 0 ? (seg - remaining) / seg : 0.0;
+            var stop = new TaxiNode
+            {
+                NodeId = last.NodeId + "-NOSESTOP",
+                Latitude = path[i - 1].Latitude +
+                    (path[i].Latitude - path[i - 1].Latitude) * f,
+                Longitude = path[i - 1].Longitude +
+                    (path[i].Longitude - path[i - 1].Longitude) * f,
+                NodeType = "HOLD_NOSE_STOP"
+            };
+            var truncated = path.GetRange(0, i);
+            truncated.Add(stop);
+            _logger.LogInformation(
+                "✋ {Callsign} holding {Type}: parada con rueda " +
+                "de morro 1.2 m antes de la línea (offset " +
+                "perfil {Offset:F1} m, datum {Back:F1} m antes " +
+                "del nodo {Node})",
+                Callsign, Profile.Type.IcaoType,
+                Profile.Type.NoseGearOffsetMeters, back,
+                last.NodeId);
+            return truncated;
+        }
+        _logger.LogWarning(
+            "✋ {Callsign} holding: ruta más corta que el " +
+            "offset de morro ({Back:F1} m); sin truncar",
+            Callsign, back);
+        return path;
+    }
+
     public void SetTaxiPath(List<TaxiNode> path)
     {
-        _taxiPath = path;
+        _taxiPath = HoldingNoseStopPath(path);
         _currentWaypointIndex = 0;
         _pushbackDone = false;
         _logger.LogInformation("Taxi path set: {Count} waypoints", path.Count);
@@ -1754,7 +1809,9 @@ public class AircraftManager
                 a.Latitude, a.Longitude, b.Latitude, b.Longitude);
             var dEnd = Distance(_currentLat, _currentLon,
                 b.Latitude, b.Longitude);
-            if (dEnd < 6.0 || along >= segLen - 2.0)
+            // Test 188: tight capture so corners of the entry
+            // arc are driven, not cut by a 6 m shortcut.
+            if (dEnd < 2.0 || along >= segLen - 0.75)
             { _lineUpIndex++; continue; }
             break;
         }
@@ -1766,8 +1823,10 @@ public class AircraftManager
             to.Latitude, to.Longitude);
         // Lookahead grows a little with speed but never leaves
         // the segment: at the corner it sits on the corner.
+        // Test 188: short lookahead stays on the arc; the old
+        // 12-24 m lookahead chorded across the entry curve.
         var lookahead = Math.Clamp(
-            10.0 + _currentSpeedKts * 1.2, 12.0, 24.0);
+            5.0 + _currentSpeedKts * 0.6, 6.0, 11.0);
         var targetAlong = Math.Min(segLength,
             Math.Max(projAlong, 0.0) + lookahead);
         var f = segLength > 0 ? targetAlong / segLength : 1.0;
@@ -1786,8 +1845,10 @@ public class AircraftManager
             return;
         }
         var remaining = RemainingPathMeters(path, _lineUpIndex);
+        var turnCap = Math.Abs(err) > 25.0 ? 4.0
+            : Math.Abs(err) > 12.0 ? 6.0 : 10.0;
         var speed = Math.Min(
-            Math.Min(Profile.Type.TaxiSpeedKts, 10.0),
+            Math.Min(Profile.Type.TaxiSpeedKts, turnCap),
             Math.Max(StopSpeedCapKts(remaining), 3.0));
         MoveToward(targetLat, targetLon, bearing,
             Math.Min(speed, TaxiSpeedForTurn(bearing)), dt,
@@ -1859,7 +1920,7 @@ public class AircraftManager
                 _currentSpeedKts > 1 ||
                 _currentAlt > GroundPlaneAltitudeFt + 50)
                 return false;
-            _taxiPath = taxiPath;
+            _taxiPath = HoldingNoseStopPath(taxiPath);
             _lineUpPath = lineUpPath is { Count: >= 2 }
                 ? lineUpPath : null;
             // Sin esto la siguiente salida despegaba desde el
@@ -2790,8 +2851,23 @@ public class AircraftManager
             var north = (end.Latitude - tLat) * 111320.0;
             var cross = east * Math.Cos(h) - north * Math.Sin(h);
             var along = east * Math.Sin(h) + north * Math.Cos(h);
-            ok = Math.Abs(cross) <= 30.0 &&
-                along > -50.0 && along < _runwayLengthM;
+            // Test 188: route must END on the axis (arc end),
+            // not merely within the runway half-width, and an
+            // off-axis start must come through sampled arc
+            // nodes, never one straight chord to the axis.
+            var start = _lineUpPath![0];
+            var sEast = (start.Longitude - tLon) * 111320.0 *
+                Math.Cos(tLat * Math.PI / 180.0);
+            var sNorth = (start.Latitude - tLat) * 111320.0;
+            var startCross = sEast * Math.Cos(h) -
+                sNorth * Math.Sin(h);
+            var hasArc = _lineUpPath.Any(n =>
+                n.NodeType == "RUNWAY_ENTRY_ARC" ||
+                n.NodeId.Contains("RWY-ARC") ||
+                n.NodeId.Contains("BACKTRACK"));
+            ok = Math.Abs(cross) <= 8.0 &&
+                along > -50.0 && along < _runwayLengthM &&
+                (Math.Abs(startCross) <= 8.0 || hasArc);
         }
         if (!ok && !_lineUpRefusedLogged)
         {
@@ -2841,8 +2917,14 @@ public class AircraftManager
             return;
         }
         
-        AdvancePastReachedWaypoints(passFinalWhenBehind: true,
-            finalCaptureMeters: 3.0);
+        var holdingStop = _taxiPath[^1].NodeType ==
+            "HOLD_NOSE_STOP";
+        // Test 188: never skip the nose-stop final node for
+        // being behind, and capture it precisely; the old
+        // pass-behind + 3 m capture let the nose cross.
+        AdvancePastReachedWaypoints(
+            passFinalWhenBehind: !holdingStop,
+            finalCaptureMeters: holdingStop ? 0.8 : 3.0);
         if (_currentWaypointIndex >= _taxiPath.Count)
             return;  // Will transition next frame
         var waypoint = _taxiPath[_currentWaypointIndex];
@@ -2879,11 +2961,23 @@ public class AircraftManager
         var bearing = Bearing(_currentLat, _currentLon, targetLat, targetLon);
         // Test 151: ease into the holding point on the braking
         // profile, not taxi speed until the node then a stop.
-        var stopCap = StopSpeedCapKts(
-            RemainingPathMeters(_taxiPath, _currentWaypointIndex));
+        var remainingStop = RemainingPathMeters(
+            _taxiPath, _currentWaypointIndex);
+        if (holdingStop && remainingStop <= 0.35)
+        {
+            _currentSpeedKts = 0;
+            _currentWaypointIndex = _taxiPath.Count;
+            return;
+        }
+        var stopCap = StopSpeedCapKts(remainingStop);
+        // No 1.5 kt floor through the holding line: creep
+        // decays to a stop with the nose short of it.
+        var stopFloor = holdingStop
+            ? (remainingStop > 6.0 ? 1.2 : 0.35) : 1.5;
         MoveToward(targetLat, targetLon, bearing,
             Math.Min(Math.Min(TaxiSpeedForTurn(bearing), speedCap),
-                Math.Max(stopCap, 1.5)), dt, onGround: true);
+                Math.Max(stopCap, stopFloor)), dt,
+            onGround: true);
     }
 
     private void UpdateLineUp(double dt)
@@ -2931,60 +3025,8 @@ public class AircraftManager
                 "esperando, no se conduce en línea recta a pista");
         }
         return;
-#pragma warning disable CS0162
-        var (tLat, tLon) = _runwayThreshold.Value;
-        var hdgRad = _runwayHeading * Math.PI / 180.0;
-        var targetLat = tLat + 60 / 111320.0 * Math.Cos(hdgRad);
-        var targetLon = tLon + 60 / (111320.0 * Math.Cos(tLat * Math.PI / 180.0)) * Math.Sin(hdgRad);
-        var dist = Distance(_currentLat, _currentLon, targetLat, targetLon);
-        // Cross-track from the runway centreline, same convention as
-        // SteerToRunwayCentreline. Stopping on radial distance alone
-        // (Test 19) halted the aircraft 32-45 m off the centreline in
-        // simulation - outside the 22.5 m runway half-width - and it
-        // lined up and took off from the grass. Only stop and align
-        // once actually on the centreline; otherwise keep driving to
-        // the line-up point, which converges to a few metres of it.
-        var east = (_currentLon - tLon) * 111320.0 *
-                   Math.Cos(tLat * Math.PI / 180.0);
-        var north = (_currentLat - tLat) * 111320.0;
-        var crossTrack = east * Math.Cos(hdgRad) - north * Math.Sin(hdgRad);
-        var alongTrack = east * Math.Sin(hdgRad) + north * Math.Cos(hdgRad);
-        // The taxi route now ends on the centreline ~300 m past the
-        // threshold (Test 48), i.e. BEYOND this 60 m line-up point.
-        // Requiring dist < 45 there made the aircraft turn 180 and
-        // drive back down the runway. Already past the point and on
-        // the centreline is lined up: align and go.
-        if ((dist < 45 || alongTrack >= 45) && Math.Abs(crossTrack) < 8)
-        {
-            _currentSpeedKts = 0;
-            _currentHeading = NormalizeHeading(_currentHeading +
-                Math.Clamp(WrapAngle(_runwayHeading - _currentHeading), -8 * dt, 8 * dt));
-            if (Math.Abs(WrapAngle(_runwayHeading - _currentHeading)) < 2)
-            {
-                if (RunwayBusy())
-                {
-                    _logger.LogInformation(
-                        "✋ Holding for traffic: runway busy / arrival close");
-                    return;
-                }
-                if (AtcControlled && !AtcTakeoffCleared) return;
-                StartTakeoff();
-            }
-            return;
-        }
-        var bearing = Bearing(_currentLat, _currentLon, targetLat, targetLon);
-        if (Math.Abs(WrapAngle(bearing - _currentHeading)) > 60)
-        {
-            // Turn in place first instead of arcing away from the runway.
-            _currentSpeedKts = Approach(_currentSpeedKts, 0, 5.0 * dt);
-            _currentHeading = NormalizeHeading(_currentHeading +
-                Math.Clamp(WrapAngle(bearing - _currentHeading), -8 * dt, 8 * dt));
-            return;
-        }
-        MoveToward(targetLat, targetLon, bearing, dist < 150 ? 5.0 : 8.0, dt, onGround: true);
     }
 
-#pragma warning restore CS0162
     private void UpdateTakeoff(double dt)
     {
         // A320 profile: rotate at VR 145 kt at 2.5 deg/s towards 11
