@@ -354,8 +354,14 @@ public partial class SimConnectClient
             try
             {
                 var pln = WriteRetractPlan(helper.Icao);
+                // Real managed wrapper signature (Jon's PC,
+                // Test 196 CS7036): (ObjectID, flight-plan
+                // path, RequestID). Unique jetway-range id so
+                // an exception reply is attributable and never
+                // collides with a pending helper create.
                 sc.AISetAircraftFlightPlan(
-                    helper.ObjectId, pln);
+                    helper.ObjectId, pln,
+                    (DataRequest)_nextJetwayRequest++);
                 _logger.LogInformation(
                     "🧰 Jetway helper: retract plan a {Icao}, " +
                     "pasarela a casa", helper.Icao);
