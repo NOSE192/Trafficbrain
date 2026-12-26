@@ -230,4 +230,83 @@ public class FlightPlanEngineTests
         Assert.Null(ias);
         Assert.Equal(0.78, mach!.Value, 2);
     }
+
+    [Fact]
+    public void Wind_TailwindPositiveShortensEetAndRaisesGs()
+    {
+        var tail = FlightPlanEngine.Create(new FlightPlanRequest(
+            Origin, Destination, DepartureRunway, ArrivalRunway,
+            AverageWindComponentKts: 20));
+        var head = FlightPlanEngine.Create(new FlightPlanRequest(
+            Origin, Destination, DepartureRunway, ArrivalRunway,
+            AverageWindComponentKts: -20));
+        Assert.True(tail.EstimatedEnrouteTime <
+                    head.EstimatedEnrouteTime);
+        Assert.All(tail.Ofp!.NavLog, n => Assert.True(
+            Math.Abs(n.GroundSpeedKts -
+                Math.Max(60, n.TrueAirspeedKts + 20)) < 1.5,
+            $"{n.Fix} GS {n.GroundSpeedKts} TAS {n.TrueAirspeedKts}"));
+    }
+
+    [Fact]
+    public void Restrictions_KindsClampProfileNotInventExact()
+    {
+        var sid = new ProcedurePlan("TEST2A", new[]
+        {
+            new ProcedureLeg("SIDAA", 41.35, 2.15,
+                MinimumAltitudeFt: 3000,
+                Restriction: AltitudeRestrictionKind.AtOrAbove),
+            new ProcedureLeg("SIDBB", 41.45, 2.35,
+                MaximumAltitudeFt: 6000,
+                Restriction: AltitudeRestrictionKind.AtOrBelow),
+            new ProcedureLeg("SIDCC", 41.55, 2.55,
+                MinimumAltitudeFt: 7000,
+                MaximumAltitudeFt: 9000,
+                Restriction: AltitudeRestrictionKind.Between),
+            new ProcedureLeg("SIDDD", 41.65, 2.75)
+        });
+        var plan = FlightPlanEngine.Create(new FlightPlanRequest(
+            Origin, Destination, DepartureRunway, ArrivalRunway,
+            DepartureProcedure: sid));
+        var byName = plan.Legs.ToDictionary(l => l.Name);
+        Assert.True(byName["SIDAA"].TargetAltitudeFt >= 3000);
+        Assert.True(byName["SIDBB"].TargetAltitudeFt <= 6000);
+        Assert.InRange(byName["SIDCC"].TargetAltitudeFt, 7000, 9000);
+        // No restriction: profile altitude, not origin+3000 flat.
+        Assert.NotEqual(Origin.ElevationFt + 3000,
+            byName["SIDDD"].TargetAltitudeFt);
+    }
+
+    [Fact]
+    public void CostIndexAndIsa_ChangeSpeedAndBurn()
+    {
+        var perf = AircraftPerformanceProfile.Default;
+        var slow = DispatchPlanner.ScheduledTasKts(
+            perf, "CRZ", 35000, costIndex: 0);
+        var fast = DispatchPlanner.ScheduledTasKts(
+            perf, "CRZ", 35000, costIndex: 100);
+        Assert.True(fast > slow + 10);
+        var cold = DispatchPlanner.TasFromMach(0.78, 35000, -20);
+        var hot = DispatchPlanner.TasFromMach(0.78, 35000, 20);
+        Assert.True(hot > cold + 10);
+        var planSlow = FlightPlanEngine.Create(
+            new FlightPlanRequest(Origin, Destination,
+                DepartureRunway, ArrivalRunway, CostIndex: 0));
+        var planFast = FlightPlanEngine.Create(
+            new FlightPlanRequest(Origin, Destination,
+                DepartureRunway, ArrivalRunway, CostIndex: 100));
+        Assert.True(planFast.EstimatedEnrouteTime <
+                    planSlow.EstimatedEnrouteTime);
+        Assert.True(planFast.Ofp!.TripFuelKg >
+                    planSlow.Ofp!.TripFuelKg);
+    }
+
+    [Fact]
+    public void Passengers_ComeFromLoadNotPayload()
+    {
+        var plan = FlightPlanEngine.Create(new FlightPlanRequest(
+            Origin, Destination, DepartureRunway, ArrivalRunway,
+            PayloadKg: 17052, Passengers: 158));
+        Assert.Equal(158, plan.Ofp!.Passengers);
+    }
 }

@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 192;
+    private const int TestNumber = 193;
 
     private static SimConnectClient? _simConnect;
     // Test 173: last read-only GSX snapshot of the USER aircraft
@@ -64,6 +64,9 @@ public partial class ProgramH4
     // Flight card (Test 149): shown on map click / traffic pick.
     internal static bool _flightCardVisible;
     private static readonly List<AircraftManager> _fleet = new();
+    private static Microsoft.Extensions.Logging.ILoggerFactory?
+        _loggerFactory;
+    private static ListBox? _fleetListBox;
     private static readonly AircraftCodeEngine _codeEngine = new();
     private static int _selectedAircraft;
     private static int _nextRequestOffset;
@@ -267,6 +270,7 @@ public partial class ProgramH4
             Log.Information("=== TrafficBrain H4 - Phase Testing ===");
 
             var loggerFactory = LoggerFactory.Create(builder => builder.AddSerilog(dispose: true));
+            _loggerFactory = loggerFactory;
 
             // Full Facility Data reset: no airport database at all.
             // Runways, taxi points/paths, parkings and names are
@@ -311,7 +315,7 @@ public partial class ProgramH4
             FsltlCatalog.LoadIndex(communityRoots,
                 System.IO.Path.Combine(
                     AppDomain.CurrentDomain.BaseDirectory,
-                    "fsltl-titles-cache-v192.json"));
+                    "fsltl-titles-cache-v193.json"));
             _ = System.Threading.Tasks.Task.Run(() =>
                 GsxAircraftProfiles.Load(communityRoots));
             // Test 181: door/cargo stations from the FSLTL
@@ -330,7 +334,7 @@ public partial class ProgramH4
                         AppDomain.CurrentDomain.BaseDirectory,
                         // v153: new roles (ACU/ASU/cobus/ULD/
                         // chocks) force a fresh GSX scan.
-                        "ground-vehicles-cache-v192.json")));
+                        "ground-vehicles-cache-v193.json")));
             var firstManager = new AircraftManager(
                 loggerFactory.CreateLogger<AircraftManager>(), _simConnect, _nextRequestOffset);
             _nextRequestOffset += 10;
@@ -415,6 +419,12 @@ public partial class ProgramH4
                         _forceFollowMe,
                         m =>
                         {
+                            // Test 193: destination stand pose
+                            // wins; ParkingIds collide between
+                            // airports, global lookup would point
+                            // the marshaller at the loaded airport.
+                            if (m.ArrivalStandPose.HasValue)
+                                return m.ArrivalStandPose;
                             var pk = _parkings?.FirstOrDefault(
                                 x => x.ParkingId ==
                                      m.ArrivalParkingId);
@@ -1123,6 +1133,7 @@ public partial class ProgramH4
             // SelectionChanged handler and panel insertion stay at
             // their original place further down.
             var fleetList = new ListBox { Height = 90, Width = 340, Margin = new Thickness(0, 0, 0, 6) };
+            _fleetListBox = fleetList;
             fleetList.Items.Add(_fleet.Count > 0 ? _fleet[0].Callsign : "TBR001");
             fleetList.SelectedIndex = 0;
 
@@ -1882,6 +1893,7 @@ public partial class ProgramH4
                     _paused = false;
                     _occupiedParkingIds.Clear();
                     _standReservations.Clear();
+                    _fpAirportCache.Clear();
                     lock (_simTraffic) _simTraffic.Clear();
                     // Layout invalidated: graph/runways/parkings
                     // are re-requested from the new session, so
@@ -2729,36 +2741,24 @@ public partial class ProgramH4
                     arrRwy.Lat, arrRwy.Lon, arrRwy.Heading, arrRwy.Length);
                 // Real SID from the sim for this runway, when the
                 // airport publishes one.
-                var rwyNumber = int.TryParse(
-                    new string(RunwayDesignator(rwy)
-                        .TakeWhile(char.IsDigit).ToArray()),
-                    out var rn) ? rn : 0;
-                // SID of this runway with least detour (Claude
-                // RoutePlanner criterion), not just the first.
-                var sid = _procedures
-                    .Where(pr => pr.IsDeparture &&
-                        pr.RunwayNumber == rwyNumber &&
-                        pr.Legs.Count >= 2)
-                    .OrderBy(pr => PreparedTaxiGraph.DistanceMeters(
-                        pr.Legs[^1].Latitude, pr.Legs[^1].Longitude,
-                        _originLat, _originLon))
-                    .FirstOrDefault();
-                // Local circuit only: a SID that leaves the
-                // neighbourhood (SEQM QIT4A, 107 km circuit)
-                // makes a weird pattern; fall back to the
-                // rectangular circuit instead.
-                var sidLegs = sid?.Legs.Where(l =>
+                // Test 193: compose runway+common+enroute
+                // branches with published restrictions, least
+                // detour from the airport (local circuit).
+                var composedSid = ComposeProcedure(
+                    _procedures, isDeparture: true,
+                    RunwayDesignator(rwy), _originLat, _originLon);
+                var sidLegs = composedSid?.Legs.Where(l =>
                     PreparedTaxiGraph.DistanceMeters(
                         l.Latitude, l.Longitude,
                         _originLat, _originLon) < 10000).ToList();
-                if (sidLegs != null && sid != null &&
-                    sidLegs.Count < sid.Legs.Count)
+                if (composedSid != null && sidLegs != null &&
+                    sidLegs.Count < composedSid.Value.Legs.Count)
                     sidLegs = null;
-                var sidPlan = sid == null || sidLegs == null || sidLegs.Count < 2
+                var sidPlan = composedSid == null ||
+                    sidLegs == null || sidLegs.Count < 2
                     ? null : new ProcedurePlan(
-                        sid.Name,
-                        sidLegs.Select(l => new ProcedureLeg(
-                            l.Fix, l.Latitude, l.Longitude)).ToList());
+                        composedSid.Value.Name,
+                        sidLegs.Select(ToProcedureLeg).ToList());
                 if (sidPlan != null)
                     Log.Information("🧭 Flying real SID {Sid} RWY {Rwy}",
                         sidPlan.Name, RunwayDesignator(rwy));
@@ -2773,6 +2773,7 @@ public partial class ProgramH4
                             AircraftPerformanceProfile.FromInstance(
                                 aircraft),
                         PayloadKg: aircraft.Load.PayloadKg,
+                        Passengers: aircraft.Load.Passengers,
                         DepartureProcedure: sidPlan));
                 m.SetFlightPlan(flightPlan);
                 m.DepartureTime = DateTime.Now;
@@ -3266,6 +3267,7 @@ public partial class ProgramH4
                         _departureRunway.HasValue)
                         foreach (var m in _fleet.ToArray())
                         {
+                            if (m.IsRemoteFlightPlanFlight) continue;
                             var ready =
                                 StaticTurnaroundReadyUtc(m);
                             if (!ready.HasValue ||
@@ -3341,6 +3343,7 @@ public partial class ProgramH4
                         }
                     ConfigureAtcAirport();
                     var snapshots = _fleet
+                        .Where(m => !m.IsRemoteFlightPlanFlight)
                         .Select(AtcSnapshotFor).ToList();
                     // External sim traffic + Jon are ATC
                     // obstacles/strips: a real aircraft on the
@@ -3911,6 +3914,280 @@ public partial class ProgramH4
             string.Join(", ", layout.TaxiNames.Take(20)));
     }
 
+    /// Test 193: ground context of ANY airport from its Facility
+    /// layout (origin/destination of an ICAO->ICAO flight), so
+    /// taxi-out, line-up, runway exit and stand assignment reuse
+    /// the loaded-airport machinery without touching its globals.
+    internal sealed record AirportGround(
+        PreparedTaxiGraph TaxiGraph,
+        PreparedTaxiGraph RunwayGraph,
+        List<Parking> Parkings,
+        HashSet<int> Occupied,
+        List<(string Name,double Lat,double Lon,double Heading,double Length,double ThrElevFt,double FarElevFt)> RunwayEnds,
+        Dictionary<string, double> RunwayWidths);
+
+    internal static AirportGround? BuildAirportGround(
+        SimConnectClient.FacilityAirportLayout layout)
+    {
+        if (layout.Points.Count == 0 || layout.Paths.Count == 0 ||
+            layout.Parkings.Count == 0)
+            return null;
+        var nodes = new Dictionary<string, TaxiNode>();
+        foreach (var point in layout.Points)
+            nodes[$"FP{point.Index}"] = new TaxiNode
+            {
+                NodeId = $"FP{point.Index}",
+                Latitude = point.Latitude,
+                Longitude = point.Longitude,
+                NodeType = point.Type switch
+                {
+                    2 or 5 => "HSND",
+                    4 or 6 => "IHSND",
+                    _ => "N"
+                }
+            };
+        var parkings = new List<Parking>();
+        foreach (var spot in layout.Parkings)
+        {
+            nodes[$"FK{spot.Index}"] = new TaxiNode
+            {
+                NodeId = $"FK{spot.Index}",
+                Latitude = spot.Latitude,
+                Longitude = spot.Longitude,
+                NodeType = "P",
+                ParkingId = spot.Index
+            };
+            parkings.Add(new Parking
+            {
+                ParkingId = spot.Index,
+                Type = spot.Type switch
+                {
+                    1 => "RAMP_GA", 2 => "RAMP_GA_SMALL",
+                    3 => "RAMP_GA_MEDIUM", 4 => "RAMP_GA_LARGE",
+                    5 => "RAMP_CARGO", 6 => "RAMP_MIL_CARGO",
+                    7 => "RAMP_MIL_COMBAT", 8 => "GATE_SMALL",
+                    9 => "GATE_MEDIUM", 10 => "GATE_HEAVY",
+                    11 => "DOCK_GA", 12 => "FUEL", 13 => "VEHICLE",
+                    14 => "RAMP_GA_EXTRA", 15 => "GATE_EXTRA",
+                    _ => "UNKNOWN"
+                },
+                Name = ParkingNameText(spot.Name),
+                Number = spot.Number,
+                Suffix = ParkingNameText(spot.Suffix),
+                Radius = spot.RadiusMeters,
+                HasJetway = spot.Type is 8 or 9 or 10 or 15,
+                Heading = spot.Heading,
+                Latitude = spot.Latitude,
+                Longitude = spot.Longitude
+            });
+        }
+        var edges = new List<TaxiEdge>();
+        foreach (var path in layout.Paths)
+        {
+            if (path.Type is not (1 or 2 or 3 or 4)) continue;
+            var fromId = $"FP{path.Start}";
+            var toId = path.Type == 3 ? $"FK{path.End}"
+                                      : $"FP{path.End}";
+            if (!nodes.TryGetValue(fromId, out var from) ||
+                !nodes.TryGetValue(toId, out var to))
+                continue;
+            edges.Add(new TaxiEdge
+            {
+                FromNodeId = fromId, ToNodeId = toId,
+                Distance = PreparedTaxiGraph.DistanceMeters(from, to),
+                PathType = path.Type switch
+                {
+                    2 => "RUNWAY", 3 => "PARKING", 4 => "PATH",
+                    _ => "TAXI"
+                },
+                Width = path.WidthMeters,
+                Name = path.NameIndex >= 0 &&
+                       path.NameIndex < layout.TaxiNames.Count
+                    ? layout.TaxiNames[path.NameIndex] : null
+            });
+        }
+        if (edges.Count == 0) return null;
+        var pathfinder = new TaxiPathfinder(null);
+        var ends = new List<(string,double,double,double,double,double,double)>();
+        var widths = new Dictionary<string, double>();
+        foreach (var rwy in layout.Runways)
+        {
+            var hRad = rwy.Heading * Math.PI / 180.0;
+            var half = rwy.LengthMeters / 2.0;
+            double LatAt(double along) => rwy.CenterLatitude +
+                along * Math.Cos(hRad) / 111320.0;
+            double LonAt(double along) => rwy.CenterLongitude +
+                along * Math.Sin(hRad) /
+                (111320.0 * Math.Cos(
+                    rwy.CenterLatitude * Math.PI / 180.0));
+            var centreFt = (rwy.AltitudeMeters > 0
+                ? rwy.AltitudeMeters : layout.AltitudeMeters) * 3.28084;
+            var gradient = Math.Clamp(
+                Math.Tan(rwy.SlopeDeg * Math.PI / 180.0),
+                -0.015, 0.015);
+            var halfRiseFt = gradient * rwy.LengthMeters / 2.0 *
+                3.28084;
+            ends.Add((rwy.PrimaryName, LatAt(-half), LonAt(-half),
+                rwy.Heading, rwy.LengthMeters,
+                centreFt - halfRiseFt, centreFt + halfRiseFt));
+            ends.Add((rwy.SecondaryName, LatAt(half), LonAt(half),
+                (rwy.Heading + 180.0) % 360.0, rwy.LengthMeters,
+                centreFt + halfRiseFt, centreFt - halfRiseFt));
+            widths[rwy.PrimaryName] = rwy.WidthMeters;
+            widths[rwy.SecondaryName] = rwy.WidthMeters;
+        }
+        return new AirportGround(
+            pathfinder.Prepare(nodes, edges,
+                snapMeters: 0.5, maxBridgeMeters: 0),
+            pathfinder.Prepare(nodes, edges,
+                snapMeters: 0.5, maxBridgeMeters: 0,
+                includeRunwayEdges: true),
+            parkings, new HashSet<int>(), ends, widths);
+    }
+
+    /// Test 193: actually fly an ICAO->ICAO plan. Spawns at a
+    /// compatible origin stand, taxis to the departure holding
+    /// point over the origin Facility graph, lines up through the
+    /// taxiway entry, flies the plan guidance, and at destination
+    /// vacates + taxis to an assigned stand over the destination
+    /// graph (dynamic providers, same machinery as GATE->GATE).
+    /// Returns null + reason instead of inventing a route.
+    internal static (AircraftManager? Manager, string Detail)
+        SpawnIcaoFlight(
+            FlightPlan plan,
+            SimConnectClient.FacilityAirportLayout originLayout,
+            SimConnectClient.FacilityAirportLayout destLayout,
+            AircraftInstance aircraft, string[]? exactTitles)
+    {
+        var originGround = BuildAirportGround(originLayout);
+        // Loaded airport shares the global occupied set so local
+        // spawns and this flight cannot double-book a stand.
+        if (originGround != null && string.Equals(
+                plan.Origin.Ident, _airportIdent,
+                StringComparison.OrdinalIgnoreCase))
+            originGround = originGround with
+                { Occupied = _occupiedParkingIds };
+        if (originGround == null)
+            return (null, "sin grafo de suelo Facility en origen " +
+                "(puntos/paths/parkings vacíos): plan dibujado, " +
+                "no se inventa taxi");
+        var destGround = BuildAirportGround(destLayout);
+        if (destGround != null && string.Equals(
+                plan.Destination.Ident, _airportIdent,
+                StringComparison.OrdinalIgnoreCase))
+            destGround = destGround with
+                { Occupied = _occupiedParkingIds };
+        if (destGround == null)
+            return (null, "sin grafo de suelo Facility en destino: " +
+                "no podría salir de pista ni llegar a stand");
+        var depEnd = originGround.RunwayEnds.FirstOrDefault(r =>
+            string.Equals(r.Name, plan.DepartureRunway.Name,
+                StringComparison.OrdinalIgnoreCase));
+        if (depEnd.Name == null)
+            return (null, $"pista salida {plan.DepartureRunway.Name} " +
+                "no está en el layout Facility de origen");
+        var route = FindTestTaxiRoute(
+            originGround.TaxiGraph, aircraft,
+            depEnd.Lat, depEnd.Lon, depEnd.Heading, originGround);
+        if (route == null)
+            return (null, "sin ruta stand→holding coherente en " +
+                "origen para este tipo (stand compatible o " +
+                "holding point no encontrados)");
+        var (path, startNode, endNode, stand) = route.Value;
+        var lineUp = BuildLineUpRoute(
+            path, depEnd, aircraft, originGround);
+        if (lineUp.Route.Count == 0 ||
+            Math.Abs(RunwaySideMeters(
+                lineUp.Route[^1].Latitude,
+                lineUp.Route[^1].Longitude,
+                depEnd.Lat, depEnd.Lon, depEnd.Heading)) > 8.0)
+            return (null, "sin entrada a pista por taxiway en " +
+                "origen (line-up no llega al eje): no se inventa " +
+                "una diagonal");
+        if (_loggerFactory == null || _simConnect == null)
+            return (null, "app aún sin inicializar");
+        var m = new AircraftManager(
+            _loggerFactory.CreateLogger<AircraftManager>(),
+            _simConnect, _nextRequestOffset);
+        _nextRequestOffset += 10;
+        m.Profile = aircraft;
+        if (exactTitles is { Length: > 0 })
+        {
+            m.ExactSpawnTitles = exactTitles;
+            m.ExactSpawnTitle = exactTitles[0];
+        }
+        m.Identity = _codeEngine.Reserve(m.Profile.Type);
+        m.Callsign = m.Identity.Callsign;
+        m.IsRemoteFlightPlanFlight =
+            !string.Equals(plan.Origin.Ident, _airportIdent,
+                StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(plan.Destination.Ident, _airportIdent,
+                StringComparison.OrdinalIgnoreCase);
+        m.SetGroundAltitudeFt(plan.Origin.ElevationFt);
+        if (_fleet.Count > 0)
+        {
+            m.WindDirectionDeg = _fleet[0].WindDirectionDeg;
+            m.WindSpeedKt = _fleet[0].WindSpeedKt;
+            m.WindGustKt = _fleet[0].WindGustKt;
+        }
+        m.RegisterDataDefinitions();
+        _fleet.Add(m);
+        _selectedAircraft = _fleet.Count - 1;
+        _fleetListBox?.Items.Add(m.Callsign);
+        if (_fleetListBox != null)
+            _fleetListBox.SelectedIndex = _selectedAircraft;
+        if (stand != null)
+            originGround.Occupied.Add(stand.ParkingId);
+        m.OriginStand = stand == null
+            ? startNode.NodeId : StandAllocator.Describe(stand);
+        m.StandParkingId = stand?.ParkingId ?? -1;
+        m.RunwayExitProvider = (lat, lon, heading) =>
+            FindRunwayExitRoute(lat, lon, heading, aircraft,
+                destGround);
+        m.StandRouteProvider = (lat, lon) =>
+        {
+            var assigned = AssignArrivalStand(lat, lon, aircraft,
+                ground: destGround);
+            if (assigned != null)
+            {
+                var spot = destGround.Parkings.FirstOrDefault(
+                    pk => pk.ParkingId == assigned.Value.ParkingId);
+                if (spot != null)
+                    m.ArrivalStandPose = (spot.Latitude,
+                        spot.Longitude, spot.Heading);
+            }
+            return assigned;
+        };
+        m.ArrivalReplanProvider =
+            (lat, lon, heading, remaining, parkingId) =>
+                ReplanArrivalRoute(lat, lon, heading, remaining,
+                    parkingId, aircraft, destGround);
+        m.SetFlightPlan(plan);
+        m.DepartureTime = DateTime.Now;
+        m.ArrivalTime = DateTime.Now +
+            plan.EstimatedEnrouteTime + TimeSpan.FromMinutes(15);
+        m.SetTaxiPath(path);
+        m.SetLineUpPath(lineUp.Route);
+        m.SetRunwayAxis(depEnd.Lat, depEnd.Lon, depEnd.Heading,
+            depEnd.Length, depEnd.ThrElevFt, depEnd.FarElevFt);
+        m.AssignedRunway = depEnd.Name;
+        var heading = Bearing(path[0].Latitude, path[0].Longitude,
+            path[Math.Min(2, path.Count - 1)].Latitude,
+            path[Math.Min(2, path.Count - 1)].Longitude);
+        m.SpawnAtParking(path[0].Latitude, path[0].Longitude,
+            stand?.Heading ?? heading);
+        _pendingStarts.Add((DateTime.UtcNow.AddSeconds(2.5),
+            () => m.StartTaxiOut(), m));
+        Log.Information(
+            "🧭 ICAO→ICAO volando: {Callsign} {From} stand " +
+            "{Stand} → RWY {Rwy} → {To} (stand destino se asigna " +
+            "al salir de pista)", m.Callsign, plan.Origin.Ident,
+            m.OriginStand, depEnd.Name, plan.Destination.Ident);
+        return (m, $"{m.Callsign} en stand {m.OriginStand} de " +
+            $"{plan.Origin.Ident}, taxi a RWY {depEnd.Name}, " +
+            $"vuelo a {plan.Destination.Ident} y stand al llegar");
+    }
+
     private static string? ParkingNameText(int name) => name switch
     {
         0 => null, 1 => "PARKING", 2 => "N", 3 => "NE", 4 => "E",
@@ -4066,7 +4343,7 @@ public partial class ProgramH4
         List<TaxiNode> taxiPath,
         (string Name, double Lat, double Lon, double Heading,
             double Length, double ThrElevFt, double FarElevFt) rwy,
-        AircraftInstance ac)
+        AircraftInstance ac, AirportGround? ground = null)
     {
         var hold = taxiPath[^1];
         var (holdAlong, holdCross) = RunwayCoords(
@@ -4082,9 +4359,10 @@ public partial class ProgramH4
 
         List<TaxiNode>? best = null;
         var bestCost = double.MaxValue;
-        if (_runwayGraph != null)
+        var runwayGraph = ground?.RunwayGraph ?? _runwayGraph;
+        if (runwayGraph != null)
         {
-            var targets = _runwayGraph.Nodes
+            var targets = runwayGraph.Nodes
                 .Where(n =>
                 {
                     var (a0, c0) = RunwayCoords(n.Latitude, n.Longitude, rwy);
@@ -4097,11 +4375,12 @@ public partial class ProgramH4
             foreach (var target in targets)
             {
                 var straight = PreparedTaxiGraph.DistanceMeters(target, hold);
-                var p = _runwayGraph.FindPathNodes(hold.NodeId, target.NodeId,
+                var p = runwayGraph.FindPathNodes(hold.NodeId, target.NodeId,
                     ac.Type.MinimumTaxiwayWidthMeters,
                     5.0 * ac.Type.WingspanMeters / 35.8);
                 if (p is not { Count: >= 2 } ||
-                    CountRunwayCrossings(p) > 1) continue;
+                    CountRunwayCrossings(p, ground?.RunwayEnds) > 1)
+                    continue;
                 var plen = PathLengthMeters(p);
                 // A real entry taxiway curves; the old tight
                 // detour cap rejected curved entries and left
@@ -4234,10 +4513,10 @@ public partial class ProgramH4
             List<TaxiNode> taxiPath,
             (string Name, double Lat, double Lon, double Heading,
                 double Length, double ThrElevFt, double FarElevFt) rwy,
-            AircraftInstance ac)
+            AircraftInstance ac, AirportGround? ground = null)
     {
         var t = ac.Type;
-        var entry = BuildRunwayEntry(taxiPath, rwy, ac);
+        var entry = BuildRunwayEntry(taxiPath, rwy, ac, ground);
         var join = entry[^1];
         var (joinAlong, joinCross) = RunwayCoords(
             join.Latitude, join.Longitude, rwy);
@@ -4256,7 +4535,8 @@ public partial class ProgramH4
                       approach[^1].Latitude, approach[^1].Longitude)
             : rwy.Heading;
         var turnFwd = Math.Abs(WrapDeg(legHdg - rwy.Heading));
-        var width = _runwayWidthM.TryGetValue(rwy.Name ?? "", out var w) &&
+        var width = (ground?.RunwayWidths ?? _runwayWidthM)
+            .TryGetValue(rwy.Name ?? "", out var w) &&
             w > 0 ? w : 45.0;
         var decision = DecideLineUp(
             ac, rwy.Length, width, joinAlong, turnFwd);
@@ -4417,14 +4697,16 @@ public partial class ProgramH4
         return path;
     }
 
-    private static int CountRunwayCrossings(List<TaxiNode> path)
+    private static int CountRunwayCrossings(List<TaxiNode> path,
+        List<(string Name,double Lat,double Lon,double Heading,double Length,double ThrElevFt,double FarElevFt)>? ends = null)
     {
+        var runwayEnds = ends ?? _runwayEnds;
         var crossings = 0;
-        for (var r = 0; r + 1 < _runwayEnds.Count; r += 2)
+        for (var r = 0; r + 1 < runwayEnds.Count; r += 2)
         {
-            var a = ToWorldMeters(_runwayEnds[r].Lat, _runwayEnds[r].Lon);
+            var a = ToWorldMeters(runwayEnds[r].Lat, runwayEnds[r].Lon);
             var b = ToWorldMeters(
-                _runwayEnds[r + 1].Lat, _runwayEnds[r + 1].Lon);
+                runwayEnds[r + 1].Lat, runwayEnds[r + 1].Lon);
             for (var i = 0; i + 1 < path.Count; i++)
             {
                 var p1 = ToWorldMeters(
@@ -4478,17 +4760,20 @@ public partial class ProgramH4
         Parking? Stand)? FindTestTaxiRoute(
         PreparedTaxiGraph graph, AircraftInstance aircraft,
         double? nearLat = null, double? nearLon = null,
-        double? runwayHeadingDeg = null)
+        double? runwayHeadingDeg = null,
+        AirportGround? ground = null)
     {
+        var parkings = ground?.Parkings ?? _parkings;
+        var occupied = ground?.Occupied ?? _occupiedParkingIds;
         var random = new Random();
         // Stand allocation by role and size: an A320 only spawns on
         // passenger gates that fit its wingspan, smallest sufficient
         // first so heavy gates stay free. Random among the best few
         // so tests do not always use the same stand.
-        var ranked = _parkings == null
+        var ranked = parkings == null
             ? new List<Parking>()
             : StandAllocator.RankedStands(
-                _parkings, aircraft, _occupiedParkingIds);
+                parkings, aircraft, occupied);
         var nodeByParking = graph.Nodes
             .Where(n => n.ParkingId.HasValue)
             .GroupBy(n => n.ParkingId!.Value)
@@ -4508,7 +4793,7 @@ public partial class ProgramH4
             "best: {Best}",
             aircraft.Type.IcaoType, aircraft.Type.WingspanMeters,
             aircraft.Type.RequiredStandRadiusMeters,
-            ranked.Count, _parkings?.Count ?? 0,
+            ranked.Count, parkings?.Count ?? 0,
             string.Join(", ", ranked.Take(5).Select(StandAllocator.Describe)));
         if (starts.Count == 0)
         {
@@ -4517,9 +4802,9 @@ public partial class ProgramH4
             // top of another aircraft. The any-parking fallback
             // stays only for scenery whose stand types classify
             // as unknown, where no stand is ever "compatible".
-            var compatibleIgnoringOccupied = _parkings == null
+            var compatibleIgnoringOccupied = parkings == null
                 ? 0
-                : StandAllocator.RankedStands(_parkings, aircraft).Count;
+                : StandAllocator.RankedStands(parkings, aircraft).Count;
             if (compatibleIgnoringOccupied > 0)
             {
                 Log.Warning(
@@ -4533,7 +4818,7 @@ public partial class ProgramH4
             starts = graph.Nodes
                 .Where(n => (n.NodeType == "P" || n.ParkingId.HasValue) &&
                     !(n.ParkingId.HasValue &&
-                      _occupiedParkingIds.Contains(n.ParkingId.Value)))
+                      occupied.Contains(n.ParkingId.Value)))
                 .OrderBy(_ => random.Next())
                 .ToList();
         }
@@ -4637,7 +4922,7 @@ public partial class ProgramH4
                 // several kilometres of taxi. This is the piece
                 // that made routes cut across the transverse runway
                 // and loop around the far side.
-                var crossings = CountRunwayCrossings(path);
+                var crossings = CountRunwayCrossings(path, ground?.RunwayEnds);
                 var score = length + crossings * 4000.0 +
                     Math.Max(0.0, detourRatio - 1.35) * 2000.0;
                 if (score < bestScore)
@@ -4665,7 +4950,7 @@ public partial class ProgramH4
                     graph.RouteTaxiwayNames(best.Value.Path)),
                 best.Value.End.NodeId, length,
                 length / Math.Max(1.0, straight),
-                CountRunwayCrossings(best.Value.Path));
+                CountRunwayCrossings(best.Value.Path, ground?.RunwayEnds));
         }
         return best;
     }
@@ -4674,15 +4959,16 @@ public partial class ProgramH4
     // close to the centreline, reached over real taxiway edges.
     private static List<TaxiNode>? FindRunwayExitRoute(
         double lat, double lon, double runwayHeadingDeg,
-        AircraftInstance aircraft)
+        AircraftInstance aircraft, AirportGround? ground = null)
     {
-        if (_runwayGraph == null) return null;
+        var runwayGraph = ground?.RunwayGraph ?? _runwayGraph;
+        if (runwayGraph == null) return null;
         var hRad = runwayHeadingDeg * Math.PI / 180.0;
         double Along(double nLat, double nLon) =>
             ((nLat - lat) * 111320.0) * Math.Cos(hRad) +
             ((nLon - lon) * 111320.0 *
              Math.Cos(lat * Math.PI / 180.0)) * Math.Sin(hRad);
-        var exits = _runwayGraph.Nodes
+        var exits = runwayGraph.Nodes
             .Where(n => n.NodeType == "HSND")
             .Select(n => (Node: n, Along: Along(n.Latitude, n.Longitude),
                           Cross: Math.Abs(RunwaySideMeters(
@@ -4698,14 +4984,14 @@ public partial class ProgramH4
             // further ahead, leaving no exit route at all.
             .Take(24)
             .ToList();
-        var startNode = _runwayGraph.Nodes
+        var startNode = runwayGraph.Nodes
             .OrderBy(n => PreparedTaxiGraph.DistanceMeters(
                 n.Latitude, n.Longitude, lat, lon))
             .FirstOrDefault();
         if (startNode == null) return null;
         foreach (var exit in exits)
         {
-            var path = _runwayGraph.FindPathNodes(
+            var path = runwayGraph.FindPathNodes(
                 startNode.NodeId, exit.Node.NodeId,
                 aircraft.Type.MinimumTaxiwayWidthMeters,
                 5.0 * aircraft.Type.WingspanMeters / 35.8);
@@ -4822,17 +5108,20 @@ public partial class ProgramH4
     private static (List<TaxiNode> Path, string StandName,
         int ParkingId)? AssignArrivalStand(
             double lat, double lon, AircraftInstance aircraft,
-            bool recovery = false)
+            bool recovery = false, AirportGround? ground = null)
     {
-        if (_taxiGraph == null || _parkings == null) return null;
+        var taxiGraph = ground?.TaxiGraph ?? _taxiGraph;
+        var parkings = ground?.Parkings ?? _parkings;
+        var occupied = ground?.Occupied ?? _occupiedParkingIds;
+        if (taxiGraph == null || parkings == null) return null;
         var ranked = StandAllocator.RankedStands(
-            _parkings, aircraft, _occupiedParkingIds);
-        var startNode = _taxiGraph.Nodes
+            parkings, aircraft, occupied);
+        var startNode = taxiGraph.Nodes
             .OrderBy(n => PreparedTaxiGraph.DistanceMeters(
                 n.Latitude, n.Longitude, lat, lon))
             .FirstOrDefault();
         if (startNode == null) return null;
-        var nodeByParking = _taxiGraph.Nodes
+        var nodeByParking = taxiGraph.Nodes
             .Where(n => n.ParkingId.HasValue)
             .GroupBy(n => n.ParkingId!.Value)
             .ToDictionary(g => g.Key, g => g.First());
@@ -4847,8 +5136,8 @@ public partial class ProgramH4
         // maintenance-style stand away from gates, freeing the
         // terminal; small airport -> nearest suitable stand,
         // there may be no maintenance apron at all.
-        var international = (_parkings?.Count ?? 0) >= 80 ||
-            _runwayEnds.Count >= 4;
+        var international = (parkings?.Count ?? 0) >= 80 ||
+            (ground?.RunwayEnds ?? _runwayEnds).Count >= 4;
         var candidates = ranked.Take(recovery ? 48 : 12)
             .Concat(ranked
                 .OrderBy(p => PreparedTaxiGraph.DistanceMeters(
@@ -4862,7 +5151,7 @@ public partial class ProgramH4
         {
             if (!nodeByParking.TryGetValue(stand.ParkingId, out var node))
                 continue;
-            var path = _taxiGraph.FindPathNodes(
+            var path = taxiGraph.FindPathNodes(
                 startNode.NodeId, node.NodeId,
                 aircraft.Type.MinimumTaxiwayWidthMeters,
                 120.0 * aircraft.Type.WingspanMeters / 35.8);
@@ -4870,7 +5159,7 @@ public partial class ProgramH4
             var cost = StandAllocator.Score(stand, aircraft) * 20.0 +
                        PathLengthMeters(path) +
                        RouteTurnPenaltyMeters(path) +
-                       CountRunwayCrossings(path) * 4000.0;
+                       CountRunwayCrossings(path, ground?.RunwayEnds) * 4000.0;
             if (recovery && international)
             {
                 // Prefer no-jetway remote stands ~1.2 km out:
@@ -4884,7 +5173,7 @@ public partial class ProgramH4
                 best = (path, stand, cost);
         }
         if (best == null) return null;
-        _occupiedParkingIds.Add(best.Value.Stand.ParkingId);
+        occupied.Add(best.Value.Stand.ParkingId);
         Log.Information(
             recovery
                 ? "🚜 Recovery tow to {Stand} via {Streets} " +
@@ -4892,7 +5181,7 @@ public partial class ProgramH4
                 : "🅿 Arrival stand {Stand} via {Streets} " +
                   "({Length:F0} m)",
             StandAllocator.Describe(best.Value.Stand),
-            string.Join(", ", _taxiGraph.RouteTaxiwayNames(best.Value.Path)),
+            string.Join(", ", taxiGraph.RouteTaxiwayNames(best.Value.Path)),
             PathLengthMeters(best.Value.Path));
         // Pull fully into the stand: extend 12 m past the parking
         // node along the entry direction (20 m).
@@ -4919,7 +5208,7 @@ public partial class ProgramH4
                 }).ToList();
             }
         }
-        DrawArrivalRoute(arrivalPath);
+        if (ground == null) DrawArrivalRoute(arrivalPath);
         return (arrivalPath,
                 StandAllocator.Describe(best.Value.Stand),
                 best.Value.Stand.ParkingId);
@@ -4941,20 +5230,22 @@ public partial class ProgramH4
         int ParkingId)? ReplanArrivalRoute(
             double lat, double lon, double headingDeg,
             List<TaxiNode> remaining, int parkingId,
-            AircraftInstance aircraft)
+            AircraftInstance aircraft, AirportGround? ground = null)
     {
-        if (_taxiGraph == null || _parkings == null ||
+        var taxiGraph = ground?.TaxiGraph ?? _taxiGraph;
+        var parkings = ground?.Parkings ?? _parkings;
+        if (taxiGraph == null || parkings == null ||
             remaining.Count < 2)
             return null;
-        var stand = _parkings.FirstOrDefault(
+        var stand = parkings.FirstOrDefault(
             p => p.ParkingId == parkingId);
-        var standNode = _taxiGraph.Nodes.FirstOrDefault(
+        var standNode = taxiGraph.Nodes.FirstOrDefault(
             n => n.ParkingId == parkingId);
         // Only a real taxiway point close to the aircraft: a
         // parking/runway node, or one far away, would make the
         // follower cut straight across grass/apron to reach it --
         // exactly the incoherent shortcut Jon keeps rejecting.
-        var nearest = _taxiGraph.Nodes
+        var nearest = taxiGraph.Nodes
             .Where(n => !n.ParkingId.HasValue &&
                 n.NodeType != "RUNWAY" && n.NodeType != "PARKING")
             .OrderBy(n => PreparedTaxiGraph.DistanceMeters(
@@ -4976,7 +5267,7 @@ public partial class ProgramH4
                 (bearing - headingDeg + 540.0) % 360.0 - 180.0);
             if (turn > 100.0) return null;
         }
-        var path = _taxiGraph.FindPathNodes(
+        var path = taxiGraph.FindPathNodes(
             nearest.NodeId, standNode.NodeId,
             aircraft.Type.MinimumTaxiwayWidthMeters,
             120.0 * aircraft.Type.WingspanMeters / 35.8);
@@ -4992,7 +5283,7 @@ public partial class ProgramH4
         double RouteCost(List<TaxiNode> route) =>
             PathLengthMeters(route) +
             RouteTurnPenaltyMeters(route) +
-            CountRunwayCrossings(route) * 4000.0;
+            CountRunwayCrossings(route, ground?.RunwayEnds) * 4000.0;
         var remainingCost =
             PreparedTaxiGraph.DistanceMeters(
                 lat, lon,
@@ -5007,7 +5298,7 @@ public partial class ProgramH4
             "{Old:F0} m remaining to {Stand}",
             nearest.NodeId, newCost, remainingCost,
             StandAllocator.Describe(stand));
-        DrawArrivalRoute(path);
+        if (ground == null) DrawArrivalRoute(path);
         return (path, StandAllocator.Describe(stand), parkingId);
     }
 
@@ -5504,6 +5795,7 @@ public partial class ProgramH4
     {
         foreach (var m in _fleet.ToArray())
         {
+            if (m.IsRemoteFlightPlanFlight) continue;
             var st = m.GetState();
             var target = st is
                 AircraftManager.AircraftState.Final or
@@ -5683,6 +5975,13 @@ public partial class ProgramH4
     /// matched by arrival ParkingId first, stand name second.
     private static bool StandHasJetway(AircraftManager m)
     {
+        // Test 193: ParkingIds collide between airports; a
+        // remote arrival must not inherit a loaded-airport gate.
+        if (m.IsRemoteFlightPlanFlight &&
+            !string.Equals(m.RouteTo, _airportIdent,
+                StringComparison.OrdinalIgnoreCase) &&
+            m.ArrivalParkingId >= 0)
+            return false;
         if (_parkings == null) return false;
         bool Gate(Parking pk) => pk.HasJetway ||
             (pk.Type?.StartsWith("GATE") ?? false);

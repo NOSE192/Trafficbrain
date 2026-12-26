@@ -186,6 +186,11 @@ public class AircraftManager
         }
     }
     public bool FullPattern { get; set; }
+    /// Test 193: ICAO->ICAO flight at airports other than the
+    /// loaded one. Loaded-airport ATC/configuration/turnaround
+    /// machinery must not hijack it (its runways/stands are the
+    /// origin/destination graphs, not the loaded layout).
+    public bool IsRemoteFlightPlanFlight { get; set; }
     public string OriginStand { get; set; } = "-";
     /// Arrival stand reserved for this aircraft, -1 when none.
     /// The UI owns stand bookkeeping and reads this to know who

@@ -75,48 +75,78 @@ public static class DispatchPlanner
     public const double ClimbGradientFtPerMeter = 0.22;
     public const double DescentAngleDeg = 2.5;
 
-    /// TAS for an IAS at altitude, ISA density ratio.
-    public static double TasFromIas(double iasKts, double altitudeFt)
+    /// TAS for an IAS at altitude and ISA deviation: hotter
+    /// air is less dense, so same IAS = higher TAS.
+    public static double TasFromIas(double iasKts, double altitudeFt,
+        double isaDeviationC = 0)
     {
         var sigma = Math.Pow(
             Math.Max(0.05, 1 - 6.875e-6 * Math.Max(0, altitudeFt)), 4.2561);
-        return iasKts / Math.Sqrt(sigma);
+        var isaTempK = Math.Max(180,
+            288.15 - 0.0019812 * Math.Max(0, altitudeFt));
+        var densityFactor = isaTempK /
+            Math.Max(150, isaTempK + isaDeviationC);
+        return iasKts / Math.Sqrt(Math.Max(0.02, sigma * densityFactor));
     }
 
-    /// TAS for a Mach number at altitude, ISA temperature.
-    public static double TasFromMach(double mach, double altitudeFt)
+    /// TAS for a Mach number at altitude and ISA deviation:
+    /// speed of sound follows actual temperature.
+    public static double TasFromMach(double mach, double altitudeFt,
+        double isaDeviationC = 0)
     {
         var theta = altitudeFt >= 36089
             ? 0.7519
             : (288.15 - 0.0019812 * Math.Max(0, altitudeFt)) / 288.15;
-        return mach * 661.7 * Math.Sqrt(theta);
+        var actualTheta = Math.Max(0.4,
+            theta + isaDeviationC / 288.15);
+        return mach * 661.7 * Math.Sqrt(actualTheta);
     }
+
+    /// Cost index trades time for fuel: CI 0 flies ~0.01 Mach
+    /// and 10 kt IAS slower than the CI20 schedule, CI 100
+    /// ~0.04 Mach / 25 kt faster (capped by type Mach +0.04).
+    public static double EffectiveMach(
+        AircraftPerformanceProfile perf, int costIndex) =>
+        Math.Clamp(perf.CruiseMach + (costIndex - 20) * 0.0005,
+            Math.Max(0.55, perf.CruiseMach - 0.03),
+            perf.CruiseMach + 0.04);
 
     /// Planned TAS on the standard A320 speed schedule: 250 IAS below
     /// FL100, climb IAS (300) to the Mach crossover, cruise Mach above;
     /// descent Mach, then descent IAS (280), then 250 below FL100.
     /// Stage is "CLB", "CRZ" or "DSC".
     public static double ScheduledTasKts(
-        AircraftPerformanceProfile perf, string stage, double altitudeFt)
+        AircraftPerformanceProfile perf, string stage, double altitudeFt,
+        int? costIndex = null, double isaDeviationC = 0)
     {
+        var ci = costIndex ?? perf.CostIndex;
         if (altitudeFt < 10000)
-            return TasFromIas(250, altitudeFt);
-        var machTas = TasFromMach(perf.CruiseMach, altitudeFt);
-        var ias = stage == "DSC" ? perf.DescentIasKts : perf.ClimbIasKts;
-        return Math.Min(TasFromIas(ias, altitudeFt), machTas);
+            return TasFromIas(250, altitudeFt, isaDeviationC);
+        var machTas = TasFromMach(
+            EffectiveMach(perf, ci), altitudeFt, isaDeviationC);
+        var ias = (stage == "DSC" ? perf.DescentIasKts
+                                  : perf.ClimbIasKts) +
+                  Math.Clamp((ci - 20) * 0.3, -12, 25);
+        return Math.Min(
+            TasFromIas(ias, altitudeFt, isaDeviationC), machTas);
     }
 
     /// IAS/Mach pair to print in the navlog at an altitude: Mach above
     /// the crossover, IAS below it.
     public static (double? Ias, double? Mach) ScheduledIasMach(
-        AircraftPerformanceProfile perf, string stage, double altitudeFt)
+        AircraftPerformanceProfile perf, string stage, double altitudeFt,
+        int? costIndex = null, double isaDeviationC = 0)
     {
+        var ci = costIndex ?? perf.CostIndex;
         if (altitudeFt < 10000) return (250, null);
-        var ias = stage == "DSC" ? perf.DescentIasKts : perf.ClimbIasKts;
-        return TasFromIas(ias, altitudeFt) <=
-               TasFromMach(perf.CruiseMach, altitudeFt)
+        var ias = (stage == "DSC" ? perf.DescentIasKts
+                                  : perf.ClimbIasKts) +
+                  Math.Clamp((ci - 20) * 0.3, -12, 25);
+        var mach = EffectiveMach(perf, ci);
+        return TasFromIas(ias, altitudeFt, isaDeviationC) <=
+               TasFromMach(mach, altitudeFt, isaDeviationC)
             ? (ias, null)
-            : (null, perf.CruiseMach);
+            : (null, mach);
     }
 
     /// Cruise level at a distance along the route, applying step
@@ -180,8 +210,14 @@ public static class DispatchPlanner
     // (MTOW ratio, the same factor FlightLoad.Random uses), so a
     // heavy does not dispatch with narrowbody fuel.
     private static double BurnKgPerHour(
-        string stage, double altitudeFt, double sizeFactor) =>
-        sizeFactor * (stage switch
+        string stage, double altitudeFt, double sizeFactor,
+        int costIndex = 20, double isaDeviationC = 0) =>
+        // Higher CI burns more per hour to save time; hot day
+        // burns more for same thrust. Both bounded.
+        sizeFactor *
+        Math.Clamp(1 + (costIndex - 20) * 0.0015, 0.94, 1.15) *
+        Math.Clamp(1 + isaDeviationC * 0.008, 0.85, 1.25) *
+        (stage switch
         {
             "CLB" => 3200,
             "DSC" => altitudeFt > 10000 ? 1100 : 1600,
@@ -191,7 +227,10 @@ public static class DispatchPlanner
     /// Build the OFP for a finished leg list. Distances and times are
     /// integrated segment by segment at the scheduled speed for the
     /// profile altitude, with the average wind component applied to
-    /// ground speed (positive = headwind).
+    /// ground speed. Convention everywhere (Test 193):
+    /// AverageWindComponentKts positive = TAILWIND, so
+    /// GS = TAS + component. Panel already computed tailwind
+    /// positive; dispatch used to subtract it (inverted OFP).
     public static OperationalFlightPlan Build(
         FlightPlanRequest request,
         IReadOnlyList<FlightPlanLeg> legs,
@@ -257,29 +296,44 @@ public static class DispatchPlanner
         // rows (legs plus TOC/TOD) can report cumulative values.
         var segmentSeconds = new List<double>();
         var segmentBurnKg = new List<double>();
+        var segmentTas = new List<double>();
+        var segmentGs = new List<double>();
+        var segmentStage = new List<string>();
         var previousDistance = 0.0;
         foreach (var distance in cumulative)
         {
             var mid = (previousDistance + distance) / 2;
             var stage = StageAt(mid);
             var altitude = ProfileAt(mid);
-            var tas = Math.Max(120, ScheduledTasKts(perf, stage, altitude));
+            var tas = Math.Max(120, ScheduledTasKts(
+                perf, stage, altitude,
+                request.CostIndex ?? perf.CostIndex,
+                request.IsaDeviationC));
             // The circuit and approach fly their constraint speeds,
             // not the en-route schedule.
             if (isLocal || altitude < patternAltitudeFt + 1500)
                 tas = Math.Min(tas, 220);
-            var groundSpeed = Math.Max(80, tas - wind);
+            var groundSpeed = Math.Max(80, tas + wind);
             var seconds = (distance - previousDistance) /
                           (groundSpeed * 0.514444);
             segmentSeconds.Add(seconds);
             segmentBurnKg.Add(
-                BurnKgPerHour(stage, altitude, sizeFactor) *
+                BurnKgPerHour(stage, altitude, sizeFactor,
+                    request.CostIndex ?? perf.CostIndex,
+                    request.IsaDeviationC) *
                 seconds / 3600);
+            segmentTas.Add(tas);
+            segmentGs.Add(groundSpeed);
+            segmentStage.Add(stage);
             previousDistance = distance;
         }
 
-        var tripFuel = segmentBurnKg.Sum() +
-                       (isLocal ? 150 : 400) * sizeFactor;
+        // Fixed climb/approach allowance belongs to the burn
+        // itself, or the last NAVLOG row overstates landing fuel
+        // by exactly that fixed amount.
+        if (segmentBurnKg.Count > 0)
+            segmentBurnKg[^1] += (isLocal ? 150 : 400) * sizeFactor;
+        var tripFuel = segmentBurnKg.Sum();
         var taxiFuel = 200.0 * sizeFactor;
         var contingency = Math.Max(150 * sizeFactor, tripFuel * 0.05);
         var alternateFuel = sizeFactor * (request.Alternate == null
@@ -294,8 +348,12 @@ public static class DispatchPlanner
                         alternateFuel + finalReserve + extra;
 
         var payload = request.PayloadKg ?? perf.PayloadKg;
+        // Passengers are load data, not payload/95: payload also
+        // carries bags/cargo/catering (A320 typical read 180 pax
+        // for a 158-pax load). Request > profile > estimate only
+        // when neither knows (84 kg pax + 16 kg bags each).
         var passengers = Math.Clamp(
-            (int)Math.Round(payload / 95.0), 0, perf.Seats);
+            request.Passengers ?? perf.Passengers, 0, perf.Seats);
         var zfw = perf.OperatingEmptyWeightKg + payload;
         var tow = zfw + blockFuel - taxiFuel;
         var ldw = tow - tripFuel;
@@ -311,16 +369,15 @@ public static class DispatchPlanner
             var leg = legs[i];
             elapsed += TimeSpan.FromSeconds(segmentSeconds[i]);
             burned += segmentBurnKg[i];
-            var stage = leg.Type switch
-            {
-                FlightPlanLegType.Departure => "CLB",
-                FlightPlanLegType.Arrival => "DSC",
-                FlightPlanLegType.Approach => "DSC",
-                _ => StageAt(cumulative[i])
-            };
+            // Same stage/TAS/GS the time integration used for
+            // this segment: NAVLOG must not print a different
+            // speed from the one EET was computed with.
+            var stage = segmentStage[i];
             var (ias, mach) = ScheduledIasMach(
-                perf, stage, leg.TargetAltitudeFt);
-            var tas = leg.TargetSpeedKts;
+                perf, stage, leg.TargetAltitudeFt,
+                request.CostIndex ?? perf.CostIndex,
+                request.IsaDeviationC);
+            var tas = segmentTas[i];
             navLog.Add(new NavLogEntry(
                 leg.Name,
                 leg.ViaAirway ?? "DCT",
@@ -331,7 +388,7 @@ public static class DispatchPlanner
                 cumulative[i] / 1852,
                 leg.TargetAltitudeFt,
                 ias, mach, tas,
-                Math.Max(60, tas - wind),
+                segmentGs[i],
                 wind,
                 elapsed,
                 blockFuel - taxiFuel - burned));
@@ -344,13 +401,17 @@ public static class DispatchPlanner
         {
             InsertProfileRow(navLog, "TOC", "CLB", tocMeters,
                 initialCruise, perf, wind, blockFuel - taxiFuel,
-                segmentSeconds, segmentBurnKg, cumulative);
+                segmentSeconds, segmentBurnKg, cumulative,
+                request.CostIndex ?? perf.CostIndex,
+                request.IsaDeviationC);
             // Altitude actually cruised at TOD (a late step climb
             // may not have happened yet), not always the final level.
             InsertProfileRow(navLog, "TOD", "DSC", todMeters,
                 CruiseAltitudeAt(initialCruise, steps, todMeters),
                 perf, wind, blockFuel - taxiFuel,
-                segmentSeconds, segmentBurnKg, cumulative);
+                segmentSeconds, segmentBurnKg, cumulative,
+                request.CostIndex ?? perf.CostIndex,
+                request.IsaDeviationC);
         }
 
         var blockTime = elapsed + TimeSpan.FromMinutes(isLocal ? 15 : 25);
@@ -371,7 +432,8 @@ public static class DispatchPlanner
         AircraftPerformanceProfile perf, double wind,
         double fuelAtTakeoffKg,
         List<double> segmentSeconds, List<double> segmentBurnKg,
-        List<double> cumulativeMeters)
+        List<double> cumulativeMeters,
+        int costIndex = 20, double isaDeviationC = 0)
     {
         // Interpolate time/burn at the profile point from the segments.
         var seconds = 0.0;
@@ -394,11 +456,13 @@ public static class DispatchPlanner
             burned += segmentBurnKg[i] * fraction;
             break;
         }
-        var (ias, mach) = ScheduledIasMach(perf, stage, altitudeFt);
-        var tas = ScheduledTasKts(perf, stage, altitudeFt);
+        var (ias, mach) = ScheduledIasMach(
+            perf, stage, altitudeFt, costIndex, isaDeviationC);
+        var tas = ScheduledTasKts(
+            perf, stage, altitudeFt, costIndex, isaDeviationC);
         var row = new NavLogEntry(
             fix, "DCT", stage, 0, 0, distanceMeters / 1852,
-            altitudeFt, ias, mach, tas, Math.Max(60, tas - wind), wind,
+            altitudeFt, ias, mach, tas, Math.Max(60, tas + wind), wind,
             TimeSpan.FromSeconds(seconds), fuelAtTakeoffKg - burned);
         var index = navLog.FindIndex(
             e => e.CumulativeDistanceNm * 1852 > distanceMeters);

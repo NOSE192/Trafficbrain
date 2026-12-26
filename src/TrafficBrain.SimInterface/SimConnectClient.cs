@@ -48,7 +48,8 @@ public class SimConnectClient : IDisposable
         Traffic = 3,
         // Test 173: GSX Pro public L: variables, read-only.
         GsxState = 4,
-        FacilityAirport = 100
+        FacilityAirport = 100,
+        FacilityWaypoint = 101
     }
 
     private enum DataRequest
@@ -63,7 +64,8 @@ public class SimConnectClient : IDisposable
         // Test 145: second Facility channel for flight-plan
         // origin/destination lookups. Separate request id so its
         // records never interleave into the loaded airport layout.
-        FlightPlanAirport = 901
+        FlightPlanAirport = 901,
+        FlightPlanWaypoint = 902
     }
 
     // Facility Data API records (built into MSFS, no external data
@@ -174,6 +176,56 @@ public class SimConnectClient : IDisposable
         public string FixIcao;
         public double FixLatitude;
         public double FixLongitude;
+        // Test 193: published restrictions (MSFS Facility docs).
+        // APPROACH_ALT_DESC 0 none,1 AT,2 AT_OR_ABOVE,
+        // 3 AT_OR_BELOW,4 IN_BETWEEN; ALTITUDE1/2 metres.
+        // SPEED_LIMIT kias; APPROACH_SPEED_DESC 0/1/2/3.
+        public int FlyOver;
+        public int AltDesc;
+        public float Altitude1Meters;
+        public float Altitude2Meters;
+        public float SpeedLimitKias;
+        public int SpeedDesc;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
+    private struct FacilityWaypointData
+    {
+        public double Latitude;
+        public double Longitude;
+        public double AltitudeMeters;
+        public int Type;
+        public float MagVar;
+        public int RouteCount;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 8)]
+        public string Icao;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 8)]
+        public string Region;
+        public int IsTerminal;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
+    private struct FacilityRouteData
+    {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string Name;
+        public int Type;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 8)]
+        public string NextIcao;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 8)]
+        public string NextRegion;
+        public int NextType;
+        public double NextLatitude;
+        public double NextLongitude;
+        public float NextAltitudeMeters;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 8)]
+        public string PrevIcao;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 8)]
+        public string PrevRegion;
+        public int PrevType;
+        public double PrevLatitude;
+        public double PrevLongitude;
+        public float PrevAltitudeMeters;
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
@@ -318,10 +370,32 @@ public class SimConnectClient : IDisposable
         double AltitudeMeters = 0, double SlopeDeg = 0,
         double TrueSlopeDeg = 0);
     public sealed record FacilityProcedureLeg(
-        string Fix, double Latitude, double Longitude);
+        string Fix, double Latitude, double Longitude,
+        int AltDesc = 0, double Altitude1Ft = 0,
+        double Altitude2Ft = 0, double SpeedLimitKias = 0,
+        int SpeedDesc = 0, bool FlyOver = false);
+    /// Branch: COMMON legs, RUNWAY transition (number+designator)
+    /// or ENROUTE transition (TransitionName). Test 193: branches
+    /// are kept apart; composing a SID/STAR picks one runway
+    /// branch + common + one enroute branch instead of the old
+    /// concatenation of every transition in sequence.
     public sealed record FacilityProcedure(
         bool IsDeparture, string Name, int RunwayNumber,
-        List<FacilityProcedureLeg> Legs);
+        List<FacilityProcedureLeg> Legs,
+        string Branch = "COMMON", int RunwayDesignator = 0,
+        string TransitionName = "");
+    /// One airway segment touching a waypoint (Facility ROUTE).
+    public sealed record FacilityAirwayRoute(
+        string Airway, int Type,
+        string NextFix, string NextRegion,
+        double NextLatitude, double NextLongitude,
+        double NextMinAltitudeFt,
+        string PrevFix, string PrevRegion,
+        double PrevLatitude, double PrevLongitude,
+        double PrevMinAltitudeFt);
+    public sealed record FacilityWaypointInfo(
+        string Fix, string Region, double Latitude,
+        double Longitude, List<FacilityAirwayRoute> Routes);
     public sealed record FacilityAirportLayout(
         string Name, double Latitude, double Longitude,
         double AltitudeMeters,
@@ -330,11 +404,10 @@ public class SimConnectClient : IDisposable
         List<FacilityParking> Parkings, List<string> TaxiNames,
         List<FacilityProcedure> Procedures);
     public event Action<FacilityAirportLayout>? FacilityLayoutReceived;
-    /// Test 145: airport + runways + procedures for one ICAO asked
-    /// through the flight-plan channel (901). Taxi points/paths/
-    /// parkings are not collected there: a plan needs the airport,
-    /// its runways and its SID/STAR, not the ground graph, and the
-    /// loaded airport layout stays untouched.
+    /// Test 145/193: full airport layout for one ICAO through the
+    /// flight-plan channel (901), ground graph included, so an
+    /// ICAO->ICAO flight can taxi out at origin and taxi to a
+    /// stand at destination. Loaded airport layout untouched.
     public event Action<string, FacilityAirportLayout>?
         FlightPlanAirportReceived;
     /// Airports around the user (ident, lat, lon), for auto-detecting
@@ -353,6 +426,9 @@ public class SimConnectClient : IDisposable
     private readonly List<string> _facilityNames = new();
     private readonly List<FacilityProcedure> _facilityProcedures = new();
     private FacilityProcedure? _currentProcedure;
+    private FacilityProcedure? _currentProcedureBase;
+    private int _currentBranchLegsLeft;
+    private int _commonLegsLeft;
     // One layout request at a time: a second request with the same
     // request ID interleaves its records into the same lists, and
     // taxi points are indexed by arrival order while paths refer
@@ -370,8 +446,24 @@ public class SimConnectClient : IDisposable
     private string _fpName = "";
     private double _fpLat, _fpLon, _fpAltMeters;
     private readonly List<FacilityRunway> _fpRunways = new();
+    private readonly List<FacilityTaxiPoint> _fpPoints = new();
+    private readonly List<FacilityTaxiPath> _fpPaths = new();
+    private readonly List<FacilityParking> _fpParkings = new();
+    private readonly List<string> _fpNames = new();
     private readonly List<FacilityProcedure> _fpProcedures = new();
     private FacilityProcedure? _fpCurrentProcedure;
+    private FacilityProcedure? _fpCurrentProcedureBase;
+    private int _fpBranchLegsLeft;
+    private int _fpCommonLegsLeft;
+    // Waypoint/airway channel (902): one lookup at a time.
+    private readonly Queue<(string Fix, string Region,
+        TaskCompletionSource<FacilityWaypointInfo?> Done)>
+        _waypointQueue = new();
+    private (string Fix, string Region,
+        TaskCompletionSource<FacilityWaypointInfo?> Done)?
+        _waypointInFlight;
+    private DateTime _waypointAskedAt = DateTime.MinValue;
+    private FacilityWaypointInfo? _waypointCollecting;
 
     /// <summary>Ask the sim for an object's resting height data (1 Hz).</summary>
     public void RequestObjectInfo(uint objectId, int requestOffset = 0)
@@ -2532,7 +2624,7 @@ public class SimConnectClient : IDisposable
             _facilityRunways.Clear(); _facilityPoints.Clear();
             _facilityPaths.Clear(); _facilityParkings.Clear();
             _facilityNames.Clear(); _facilityProcedures.Clear();
-            _currentProcedure = null;
+            _currentProcedure = null; _currentProcedureBase = null;
             _facilityRequestInFlight = true;
             _logger.LogInformation(
                 "🏢 Facility API: requesting {Icao} from MSFS", icao);
@@ -2577,13 +2669,64 @@ public class SimConnectClient : IDisposable
         _fpAirportAskedAt = DateTime.UtcNow;
         _fpName = ""; _fpLat = _fpLon = _fpAltMeters = 0;
         _fpRunways.Clear(); _fpProcedures.Clear();
-        _fpCurrentProcedure = null;
+        _fpPoints.Clear(); _fpPaths.Clear();
+        _fpParkings.Clear(); _fpNames.Clear();
+        _fpCurrentProcedure = null; _fpCurrentProcedureBase = null;
         _logger.LogInformation(
             "🧭 Flight-plan airport: asking MSFS for {Icao}",
             _fpAirportInFlight);
         sc.RequestFacilityData(
             DataDefinition.FacilityAirport,
             DataRequest.FlightPlanAirport, _fpAirportInFlight, "");
+    }
+
+    /// Test 193: ask MSFS Facility Data for one waypoint and its
+    /// airway ROUTE children (next/prev fixes + minimum altitude).
+    /// This is how RoutePlanner gets real airways with zero
+    /// external data. One lookup at a time; unanswered lookups
+    /// complete null after 8 s so A* never wedges.
+    public Task<FacilityWaypointInfo?> RequestWaypointRoutesAsync(
+        string fix, string? region = null)
+    {
+        var done = new TaskCompletionSource<FacilityWaypointInfo?>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        if (string.IsNullOrWhiteSpace(fix))
+        {
+            done.TrySetResult(null);
+            return done.Task;
+        }
+        var ident = fix.Trim().ToUpperInvariant();
+        var reg = (region ?? "").Trim().ToUpperInvariant();
+        Enqueue(sc =>
+        {
+            _waypointQueue.Enqueue((ident, reg, done));
+            PumpWaypointQueue(sc);
+        });
+        return done.Task;
+    }
+
+    private void PumpWaypointQueue(SimConnect sc)
+    {
+        if (_waypointInFlight != null &&
+            (DateTime.UtcNow - _waypointAskedAt).TotalSeconds > 8)
+        {
+            _logger.LogWarning(
+                "🧭 Waypoint {Fix}: no answer from MSFS, dropped",
+                _waypointInFlight.Value.Fix);
+            _waypointInFlight.Value.Done.TrySetResult(null);
+            _waypointInFlight = null;
+            _waypointCollecting = null;
+        }
+        if (_waypointInFlight != null || _waypointQueue.Count == 0)
+            return;
+        _waypointInFlight = _waypointQueue.Dequeue();
+        _waypointAskedAt = DateTime.UtcNow;
+        _waypointCollecting = null;
+        sc.RequestFacilityData(
+            DataDefinition.FacilityWaypoint,
+            DataRequest.FlightPlanWaypoint,
+            _waypointInFlight.Value.Fix,
+            _waypointInFlight.Value.Region);
     }
 
     /// Ask MSFS which airports are around the user aircraft.
@@ -2978,37 +3121,59 @@ public class SimConnectClient : IDisposable
                      "OPEN RUNWAY_TRANSITION", "RUNWAY_NUMBER",
                      "RUNWAY_DESIGNATOR", "N_APPROACH_LEGS",
                      "OPEN APPROACH_LEG", "FIX_ICAO", "FIX_LATITUDE",
-                     "FIX_LONGITUDE", "CLOSE APPROACH_LEG",
+                     "FIX_LONGITUDE", "FLY_OVER",
+                     "APPROACH_ALT_DESC", "ALTITUDE1", "ALTITUDE2",
+                     "SPEED_LIMIT", "APPROACH_SPEED_DESC",
+                     "CLOSE APPROACH_LEG",
                      "CLOSE RUNWAY_TRANSITION",
                      "OPEN ENROUTE_TRANSITION", "NAME", "N_APPROACH_LEGS",
                      "OPEN APPROACH_LEG", "FIX_ICAO", "FIX_LATITUDE",
-                     "FIX_LONGITUDE", "CLOSE APPROACH_LEG",
+                     "FIX_LONGITUDE", "FLY_OVER",
+                     "APPROACH_ALT_DESC", "ALTITUDE1", "ALTITUDE2",
+                     "SPEED_LIMIT", "APPROACH_SPEED_DESC",
+                     "CLOSE APPROACH_LEG",
                      "CLOSE ENROUTE_TRANSITION",
                      "OPEN APPROACH_LEG", "FIX_ICAO", "FIX_LATITUDE",
-                     "FIX_LONGITUDE", "CLOSE APPROACH_LEG",
+                     "FIX_LONGITUDE", "FLY_OVER",
+                     "APPROACH_ALT_DESC", "ALTITUDE1", "ALTITUDE2",
+                     "SPEED_LIMIT", "APPROACH_SPEED_DESC",
+                     "CLOSE APPROACH_LEG",
                      "CLOSE DEPARTURE",
                      "OPEN ARRIVAL", "NAME", "N_RUNWAY_TRANSITIONS",
                      "N_ENROUTE_TRANSITIONS", "N_APPROACH_LEGS",
                      "OPEN RUNWAY_TRANSITION", "RUNWAY_NUMBER",
                      "RUNWAY_DESIGNATOR", "N_APPROACH_LEGS",
                      "OPEN APPROACH_LEG", "FIX_ICAO", "FIX_LATITUDE",
-                     "FIX_LONGITUDE", "CLOSE APPROACH_LEG",
+                     "FIX_LONGITUDE", "FLY_OVER",
+                     "APPROACH_ALT_DESC", "ALTITUDE1", "ALTITUDE2",
+                     "SPEED_LIMIT", "APPROACH_SPEED_DESC",
+                     "CLOSE APPROACH_LEG",
                      "CLOSE RUNWAY_TRANSITION",
                      "OPEN ENROUTE_TRANSITION", "NAME", "N_APPROACH_LEGS",
                      "OPEN APPROACH_LEG", "FIX_ICAO", "FIX_LATITUDE",
-                     "FIX_LONGITUDE", "CLOSE APPROACH_LEG",
+                     "FIX_LONGITUDE", "FLY_OVER",
+                     "APPROACH_ALT_DESC", "ALTITUDE1", "ALTITUDE2",
+                     "SPEED_LIMIT", "APPROACH_SPEED_DESC",
+                     "CLOSE APPROACH_LEG",
                      "CLOSE ENROUTE_TRANSITION",
                      "OPEN APPROACH_LEG", "FIX_ICAO", "FIX_LATITUDE",
-                     "FIX_LONGITUDE", "CLOSE APPROACH_LEG",
+                     "FIX_LONGITUDE", "FLY_OVER",
+                     "APPROACH_ALT_DESC", "ALTITUDE1", "ALTITUDE2",
+                     "SPEED_LIMIT", "APPROACH_SPEED_DESC",
+                     "CLOSE APPROACH_LEG",
                      "CLOSE ARRIVAL",
                      "OPEN APPROACH", "TYPE", "SUFFIX", "RUNWAY_NUMBER",
                      "RUNWAY_DESIGNATOR", "FAF_ICAO", "FAF_ALTITUDE",
                      "N_FINAL_APPROACH_LEGS", "N_MISSED_APPROACH_LEGS",
                      "OPEN FINAL_APPROACH_LEG", "FIX_ICAO",
-                     "FIX_LATITUDE", "FIX_LONGITUDE",
+                     "FIX_LATITUDE", "FIX_LONGITUDE", "FLY_OVER",
+                     "APPROACH_ALT_DESC", "ALTITUDE1", "ALTITUDE2",
+                     "SPEED_LIMIT", "APPROACH_SPEED_DESC",
                      "CLOSE FINAL_APPROACH_LEG",
                      "OPEN MISSED_APPROACH_LEG", "FIX_ICAO",
-                     "FIX_LATITUDE", "FIX_LONGITUDE",
+                     "FIX_LATITUDE", "FIX_LONGITUDE", "FLY_OVER",
+                     "APPROACH_ALT_DESC", "ALTITUDE1", "ALTITUDE2",
+                     "SPEED_LIMIT", "APPROACH_SPEED_DESC",
                      "CLOSE MISSED_APPROACH_LEG",
                      "CLOSE APPROACH",
                      "CLOSE AIRPORT"
@@ -3043,6 +3208,27 @@ public class SimConnectClient : IDisposable
             SIMCONNECT_FACILITY_DATA_TYPE.FINAL_APPROACH_LEG);
         _simConnect.RegisterFacilityDataDefineStruct<FacilityLegData>(
             SIMCONNECT_FACILITY_DATA_TYPE.MISSED_APPROACH_LEG);
+        // Test 193 waypoint + airway routes.
+        foreach (var field in new[]
+                 {
+                     "OPEN WAYPOINT", "LATITUDE", "LONGITUDE",
+                     "ALTITUDE", "TYPE", "MAGVAR", "N_ROUTES",
+                     "ICAO", "REGION", "IS_TERMINAL_WPT",
+                     "OPEN ROUTE", "NAME", "TYPE",
+                     "NEXT_ICAO", "NEXT_REGION", "NEXT_TYPE",
+                     "NEXT_LATITUDE", "NEXT_LONGITUDE",
+                     "NEXT_ALTITUDE",
+                     "PREV_ICAO", "PREV_REGION", "PREV_TYPE",
+                     "PREV_LATITUDE", "PREV_LONGITUDE",
+                     "PREV_ALTITUDE",
+                     "CLOSE ROUTE", "CLOSE WAYPOINT"
+                 })
+            _simConnect.AddToFacilityDefinition(
+                DataDefinition.FacilityWaypoint, field);
+        _simConnect.RegisterFacilityDataDefineStruct<FacilityWaypointData>(
+            SIMCONNECT_FACILITY_DATA_TYPE.WAYPOINT);
+        _simConnect.RegisterFacilityDataDefineStruct<FacilityRouteData>(
+            SIMCONNECT_FACILITY_DATA_TYPE.ROUTE);
 
         _logger.LogInformation("Data definitions registered + user position and visual-frame tick requested");
     }
@@ -3634,6 +3820,34 @@ public class SimConnectClient : IDisposable
             // runways and procedures; taxi records are dropped so
             // they can never corrupt the loaded layout's indices.
             if (data.UserRequestId ==
+                (uint)DataRequest.FlightPlanWaypoint)
+            {
+                switch ((SIMCONNECT_FACILITY_DATA_TYPE)data.Type)
+                {
+                    case SIMCONNECT_FACILITY_DATA_TYPE.WAYPOINT:
+                        var wp = (FacilityWaypointData)data.Data[0];
+                        _waypointCollecting = new FacilityWaypointInfo(
+                            wp.Icao?.Trim() ?? "", wp.Region?.Trim() ?? "",
+                            wp.Latitude, wp.Longitude, new());
+                        break;
+                    case SIMCONNECT_FACILITY_DATA_TYPE.ROUTE:
+                        var rt2 = (FacilityRouteData)data.Data[0];
+                        _waypointCollecting?.Routes.Add(
+                            new FacilityAirwayRoute(
+                                rt2.Name?.Trim() ?? "", rt2.Type,
+                                rt2.NextIcao?.Trim() ?? "",
+                                rt2.NextRegion?.Trim() ?? "",
+                                rt2.NextLatitude, rt2.NextLongitude,
+                                rt2.NextAltitudeMeters * 3.28084,
+                                rt2.PrevIcao?.Trim() ?? "",
+                                rt2.PrevRegion?.Trim() ?? "",
+                                rt2.PrevLatitude, rt2.PrevLongitude,
+                                rt2.PrevAltitudeMeters * 3.28084));
+                        break;
+                }
+                return;
+            }
+            if (data.UserRequestId ==
                 (uint)DataRequest.FlightPlanAirport)
             {
                 switch ((SIMCONNECT_FACILITY_DATA_TYPE)data.Type)
@@ -3644,9 +3858,11 @@ public class SimConnectClient : IDisposable
                         _fpLat = fpAirport.Latitude;
                         _fpLon = fpAirport.Longitude;
                         _fpAltMeters = fpAirport.AltitudeMeters;
-                        _fpRunways.Clear();
-                        _fpProcedures.Clear();
+                        _fpRunways.Clear(); _fpProcedures.Clear();
+                        _fpPoints.Clear(); _fpPaths.Clear();
+                        _fpParkings.Clear(); _fpNames.Clear();
                         _fpCurrentProcedure = null;
+                        _fpCurrentProcedureBase = null;
                         break;
                     case SIMCONNECT_FACILITY_DATA_TYPE.RUNWAY:
                         var fpRunway = (FacilityRunwayData)data.Data[0];
@@ -3662,36 +3878,99 @@ public class SimConnectClient : IDisposable
                             fpRunway.AltitudeMeters,
                             fpRunway.SlopeDeg, fpRunway.TrueSlopeDeg));
                         break;
+                    case SIMCONNECT_FACILITY_DATA_TYPE.TAXI_POINT:
+                        var fpPoint = (FacilityTaxiPointData)data.Data[0];
+                        var (fpPLat, fpPLon) = BiasToLatLon(
+                            fpPoint.BiasX, fpPoint.BiasZ, _fpLat, _fpLon);
+                        _fpPoints.Add(new FacilityTaxiPoint(
+                            _fpPoints.Count, fpPoint.Type,
+                            fpPLat, fpPLon));
+                        break;
+                    case SIMCONNECT_FACILITY_DATA_TYPE.TAXI_PATH:
+                        var fpPath = (FacilityTaxiPathData)data.Data[0];
+                        _fpPaths.Add(new FacilityTaxiPath(
+                            fpPath.Type, fpPath.Width, fpPath.Start,
+                            fpPath.End, (int)fpPath.NameIndex,
+                            fpPath.RunwayNumber,
+                            fpPath.RunwayDesignator));
+                        break;
+                    case SIMCONNECT_FACILITY_DATA_TYPE.TAXI_PARKING:
+                        var fpPark = (FacilityTaxiParkingData)data.Data[0];
+                        var (fpKLat, fpKLon) = BiasToLatLon(
+                            fpPark.BiasX, fpPark.BiasZ, _fpLat, _fpLon);
+                        _fpParkings.Add(new FacilityParking(
+                            _fpParkings.Count, fpPark.Type, fpPark.Name,
+                            fpPark.Suffix, (int)fpPark.Number,
+                            fpPark.Heading, fpPark.Radius,
+                            fpKLat, fpKLon));
+                        break;
+                    case SIMCONNECT_FACILITY_DATA_TYPE.TAXI_NAME:
+                        var fpName2 = (FacilityTaxiNameData)data.Data[0];
+                        _fpNames.Add(fpName2.Name ?? "");
+                        break;
                     case SIMCONNECT_FACILITY_DATA_TYPE.DEPARTURE:
                     case SIMCONNECT_FACILITY_DATA_TYPE.ARRIVAL:
                         var fpProc = (FacilityProcedureData)data.Data[0];
-                        _fpCurrentProcedure = new FacilityProcedure(
+                        _fpCurrentProcedureBase = new FacilityProcedure(
                             (SIMCONNECT_FACILITY_DATA_TYPE)data.Type ==
                                 SIMCONNECT_FACILITY_DATA_TYPE.DEPARTURE,
                             fpProc.Name?.Trim() ?? "", 0, new());
-                        _fpProcedures.Add(_fpCurrentProcedure);
-                        break;
-                    case SIMCONNECT_FACILITY_DATA_TYPE.APPROACH_LEG:
-                        var fpLeg = (FacilityLegData)data.Data[0];
-                        if (_fpCurrentProcedure != null &&
-                            Math.Abs(fpLeg.FixLatitude) > 0.01)
-                            _fpCurrentProcedure.Legs.Add(
-                                new FacilityProcedureLeg(
-                                    fpLeg.FixIcao?.Trim() ?? "",
-                                    fpLeg.FixLatitude,
-                                    fpLeg.FixLongitude));
+                        _fpCurrentProcedure = _fpCurrentProcedureBase;
+                        _fpCommonLegsLeft = fpProc.ApproachLegs;
+                        _fpBranchLegsLeft = fpProc.ApproachLegs;
+                        _fpProcedures.Add(_fpCurrentProcedureBase);
                         break;
                     case SIMCONNECT_FACILITY_DATA_TYPE.RUNWAY_TRANSITION:
                         var fpRt = (FacilityRunwayTransitionData)data.Data[0];
-                        if (_fpCurrentProcedure != null)
+                        if (_fpCurrentProcedureBase != null)
                         {
-                            _fpCurrentProcedure = _fpCurrentProcedure with
-                            {
-                                RunwayNumber = fpRt.RunwayNumber
-                            };
-                            if (_fpProcedures.Count > 0)
-                                _fpProcedures[^1] = _fpCurrentProcedure;
+                            _fpCurrentProcedure =
+                                _fpCurrentProcedureBase with
+                                {
+                                    RunwayNumber = fpRt.RunwayNumber,
+                                    RunwayDesignator =
+                                        fpRt.RunwayDesignator,
+                                    Branch = "RUNWAY",
+                                    Legs = new()
+                                };
+                            _fpBranchLegsLeft = fpRt.ApproachLegs;
+                            _fpProcedures.Add(_fpCurrentProcedure);
                         }
+                        break;
+                    case SIMCONNECT_FACILITY_DATA_TYPE.ENROUTE_TRANSITION:
+                        var fpEt = (FacilityEnrouteTransitionData)data.Data[0];
+                        if (_fpCurrentProcedureBase != null)
+                        {
+                            _fpCurrentProcedure =
+                                _fpCurrentProcedureBase with
+                                {
+                                    Branch = "ENROUTE",
+                                    TransitionName =
+                                        fpEt.Name?.Trim() ?? "",
+                                    Legs = new()
+                                };
+                            _fpBranchLegsLeft = fpEt.ApproachLegs;
+                            _fpProcedures.Add(_fpCurrentProcedure);
+                        }
+                        break;
+                    case SIMCONNECT_FACILITY_DATA_TYPE.APPROACH_LEG:
+                        var fpLeg = (FacilityLegData)data.Data[0];
+                        if (_fpBranchLegsLeft <= 0 &&
+                            _fpCurrentProcedureBase != null &&
+                            !ReferenceEquals(_fpCurrentProcedure,
+                                _fpCurrentProcedureBase))
+                        {
+                            // Transition branches exhausted: the
+                            // remaining legs are the common part.
+                            _fpCurrentProcedure =
+                                _fpCurrentProcedureBase;
+                            _fpBranchLegsLeft = _fpCommonLegsLeft;
+                        }
+                        if (_fpCurrentProcedure != null &&
+                            LegHasPosition(fpLeg))
+                            _fpCurrentProcedure.Legs.Add(
+                                ConvertLeg(fpLeg));
+                        if (_fpBranchLegsLeft > 0) _fpBranchLegsLeft--;
                         break;
                 }
                 return;
@@ -3711,6 +3990,7 @@ public class SimConnectClient : IDisposable
                     _facilityNames.Clear();
                     _facilityProcedures.Clear();
                     _currentProcedure = null;
+                    _currentProcedureBase = null;
                     _expectedRunways = airport.RunwayCount;
                     _expectedPoints = airport.TaxiPointCount;
                     _expectedPaths = airport.TaxiPathCount;
@@ -3751,40 +4031,67 @@ public class SimConnectClient : IDisposable
                 case SIMCONNECT_FACILITY_DATA_TYPE.DEPARTURE:
                 case SIMCONNECT_FACILITY_DATA_TYPE.ARRIVAL:
                     var proc = (FacilityProcedureData)data.Data[0];
-                    _currentProcedure = new FacilityProcedure(
+                    _currentProcedureBase = new FacilityProcedure(
                         (SIMCONNECT_FACILITY_DATA_TYPE)data.Type == SIMCONNECT_FACILITY_DATA_TYPE.DEPARTURE,
                         proc.Name?.Trim() ?? "", 0, new());
-                    _facilityProcedures.Add(_currentProcedure);
+                    _currentProcedure = _currentProcedureBase;
+                    _commonLegsLeft = proc.ApproachLegs;
+                    _currentBranchLegsLeft = proc.ApproachLegs;
+                    _facilityProcedures.Add(_currentProcedureBase);
                     _logger.LogInformation(
                         "🧭 Facility {Kind} {Name}: {Legs} legs",
                         data.Type, proc.Name, proc.ApproachLegs);
                     break;
                 case SIMCONNECT_FACILITY_DATA_TYPE.APPROACH_LEG:
                     var leg = (FacilityLegData)data.Data[0];
+                    if (_currentBranchLegsLeft <= 0 &&
+                        _currentProcedureBase != null &&
+                        !ReferenceEquals(_currentProcedure,
+                            _currentProcedureBase))
+                    {
+                        _currentProcedure = _currentProcedureBase;
+                        _currentBranchLegsLeft = _commonLegsLeft;
+                    }
                     if (_currentProcedure != null &&
-                        Math.Abs(leg.FixLatitude) > 0.01)
-                        _currentProcedure.Legs.Add(new FacilityProcedureLeg(
-                            leg.FixIcao?.Trim() ?? "",
-                            leg.FixLatitude, leg.FixLongitude));
+                        LegHasPosition(leg))
+                        _currentProcedure.Legs.Add(ConvertLeg(leg));
+                    if (_currentBranchLegsLeft > 0)
+                        _currentBranchLegsLeft--;
                     _logger.LogInformation(
                         "🧭 Procedure leg {Fix} ({Lat:F4}, {Lon:F4})",
                         leg.FixIcao, leg.FixLatitude, leg.FixLongitude);
                     break;
                 case SIMCONNECT_FACILITY_DATA_TYPE.RUNWAY_TRANSITION:
                     var rt = (FacilityRunwayTransitionData)data.Data[0];
-                    if (_currentProcedure != null)
-                        _currentProcedure = _currentProcedure with
+                    if (_currentProcedureBase != null)
+                    {
+                        _currentProcedure = _currentProcedureBase with
                         {
-                            RunwayNumber = rt.RunwayNumber
+                            RunwayNumber = rt.RunwayNumber,
+                            RunwayDesignator = rt.RunwayDesignator,
+                            Branch = "RUNWAY",
+                            Legs = new()
                         };
-                    if (_facilityProcedures.Count > 0)
-                        _facilityProcedures[^1] = _currentProcedure!;
+                        _currentBranchLegsLeft = rt.ApproachLegs;
+                        _facilityProcedures.Add(_currentProcedure);
+                    }
                     _logger.LogInformation(
                         "🧭 Runway transition RWY {Number} desig {Desig}: {Legs} legs",
                         rt.RunwayNumber, rt.RunwayDesignator, rt.ApproachLegs);
                     break;
                 case SIMCONNECT_FACILITY_DATA_TYPE.ENROUTE_TRANSITION:
                     var et = (FacilityEnrouteTransitionData)data.Data[0];
+                    if (_currentProcedureBase != null)
+                    {
+                        _currentProcedure = _currentProcedureBase with
+                        {
+                            Branch = "ENROUTE",
+                            TransitionName = et.Name?.Trim() ?? "",
+                            Legs = new()
+                        };
+                        _currentBranchLegsLeft = et.ApproachLegs;
+                        _facilityProcedures.Add(_currentProcedure);
+                    }
                     _logger.LogInformation(
                         "🧭 Enroute transition {Name}: {Legs} legs",
                         et.Name, et.ApproachLegs);
@@ -3846,6 +4153,22 @@ public class SimConnectClient : IDisposable
     {
         // Test 145 flight-plan channel end: hand the airport to
         // the caller and ask for the next queued lookup.
+        if (data.RequestId == (uint)DataRequest.FlightPlanWaypoint)
+        {
+            var pending = _waypointInFlight;
+            _waypointInFlight = null;
+            if (pending != null)
+            {
+                _logger.LogInformation(
+                    "🧭 Waypoint {Fix}: {Routes} airway routes",
+                    pending.Value.Fix,
+                    _waypointCollecting?.Routes.Count ?? 0);
+                pending.Value.Done.TrySetResult(_waypointCollecting);
+            }
+            _waypointCollecting = null;
+            PumpWaypointQueue(sender);
+            return;
+        }
         if (data.RequestId == (uint)DataRequest.FlightPlanAirport)
         {
             var ident = _fpAirportInFlight ?? "";
@@ -3859,10 +4182,10 @@ public class SimConnectClient : IDisposable
                     new FacilityAirportLayout(
                         _fpName, _fpLat, _fpLon, _fpAltMeters,
                         new List<FacilityRunway>(_fpRunways),
-                        new List<FacilityTaxiPoint>(),
-                        new List<FacilityTaxiPath>(),
-                        new List<FacilityParking>(),
-                        new List<string>(),
+                        new List<FacilityTaxiPoint>(_fpPoints),
+                        new List<FacilityTaxiPath>(_fpPaths),
+                        new List<FacilityParking>(_fpParkings),
+                        new List<string>(_fpNames),
                         new List<FacilityProcedure>(_fpProcedures)));
             PumpFlightPlanAirportQueue(sender);
             return;
@@ -3905,13 +4228,28 @@ public class SimConnectClient : IDisposable
     // Bias offsets from the airport reference point: X east,
     // Z north, in metres (verified against the satellite map:
     // the opposite sign mirrors the whole graph north-south).
-    private (double Lat, double Lon) BiasToLatLon(float biasX, float biasZ)
+    private (double Lat, double Lon) BiasToLatLon(float biasX, float biasZ) =>
+        BiasToLatLon(biasX, biasZ, _facilityLat, _facilityLon);
+
+    private static (double Lat, double Lon) BiasToLatLon(
+        float biasX, float biasZ, double refLat, double refLon)
     {
-        var lat = _facilityLat + biasZ / 111320.0;
-        var lon = _facilityLon + biasX /
-            (111320.0 * Math.Cos(_facilityLat * Math.PI / 180.0));
+        var lat = refLat + biasZ / 111320.0;
+        var lon = refLon + biasX /
+            (111320.0 * Math.Cos(refLat * Math.PI / 180.0));
         return (lat, lon);
     }
+
+    private static FacilityProcedureLeg ConvertLeg(FacilityLegData leg) =>
+        new(leg.FixIcao?.Trim() ?? "", leg.FixLatitude,
+            leg.FixLongitude, leg.AltDesc,
+            leg.Altitude1Meters * 3.28084,
+            leg.Altitude2Meters * 3.28084,
+            leg.SpeedLimitKias, leg.SpeedDesc, leg.FlyOver != 0);
+
+    private static bool LegHasPosition(FacilityLegData leg) =>
+        Math.Abs(leg.FixLatitude) > 0.0001 ||
+        Math.Abs(leg.FixLongitude) > 0.0001;
 
     private static string RunwayEndName(int number, int designator) =>
         number.ToString("00") + designator switch

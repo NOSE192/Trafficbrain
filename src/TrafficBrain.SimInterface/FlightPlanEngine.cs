@@ -84,7 +84,13 @@ public sealed record AircraftPerformanceProfile(
     double MaxLandingWeightKg = 67400,
     double PayloadKg = 14000,
     int Seats = 186,
-    double ClimbGradientFtPerMeter = 0.22)
+    double ClimbGradientFtPerMeter = 0.22,
+    int Passengers = 158,
+    double MaxCrosswindKts = 38,
+    double MaxTailwindKts = 10,
+    double RequiredTakeoffDistanceMeters = 1800,
+    double RequiredLandingDistanceMeters = 1800,
+    double FuelKg = 6500)
 {
     public static AircraftPerformanceProfile Default => new();
 
@@ -120,12 +126,28 @@ public sealed record AircraftPerformanceProfile(
             PayloadKg: instance.Load.PayloadKg,
             Seats: type.Seats,
             ClimbGradientFtPerMeter: Math.Clamp(
-                0.22 * instance.ClimbFactor, 0.15, 0.28));
+                0.22 * instance.ClimbFactor, 0.15, 0.28),
+            Passengers: instance.Load.Passengers,
+            MaxCrosswindKts: type.MaxCrosswindKts,
+            MaxTailwindKts: type.MaxTailwindKts,
+            RequiredTakeoffDistanceMeters:
+                instance.RequiredTakeoffDistanceMeters,
+            RequiredLandingDistanceMeters:
+                instance.RequiredLandingDistanceMeters,
+            FuelKg: instance.Load.FuelKg);
     }
 }
 
 /// A real en-route fix from navdata, with the airway used to reach it
 /// and that airway segment's published altitude band when known.
+/// Published vertical restriction semantics (Facility
+/// APPROACH_ALT_DESC). None means the fix carries no vertical
+/// restriction: profile altitude flies, never an invented AT.
+public enum AltitudeRestrictionKind
+{
+    None, At, AtOrAbove, AtOrBelow, Between
+}
+
 public sealed record NavRouteFix(
     string Name, double Latitude, double Longitude,
     string? ViaAirway = null,
@@ -139,7 +161,25 @@ public sealed record ProcedureLeg(
     double? AltitudeConstraintFt = null,
     double? MinimumAltitudeFt = null,
     double? SpeedLimitKts = null,
-    bool FlyBy = true);
+    bool FlyBy = true,
+    double? MaximumAltitudeFt = null,
+    AltitudeRestrictionKind Restriction =
+        AltitudeRestrictionKind.None)
+{
+    /// Normalised restriction: explicit kind wins; legacy callers
+    /// that only set AltitudeConstraintFt mean AT, only a minimum
+    /// means AT OR ABOVE, only a maximum AT OR BELOW.
+    public AltitudeRestrictionKind EffectiveRestriction =>
+        Restriction != AltitudeRestrictionKind.None ? Restriction :
+        AltitudeConstraintFt.HasValue ? AltitudeRestrictionKind.At :
+        MinimumAltitudeFt.HasValue && MaximumAltitudeFt.HasValue
+            ? AltitudeRestrictionKind.Between :
+        MinimumAltitudeFt.HasValue
+            ? AltitudeRestrictionKind.AtOrAbove :
+        MaximumAltitudeFt.HasValue
+            ? AltitudeRestrictionKind.AtOrBelow :
+        AltitudeRestrictionKind.None;
+}
 
 public sealed record ProcedurePlan(
     string Name, IReadOnlyList<ProcedureLeg> Legs);
@@ -155,7 +195,9 @@ public sealed record FlightPlanLeg(
     string? ViaAirway = null,
     double? MinimumAltitudeFt = null,
     double? MaximumAltitudeFt = null,
-    double? SpeedLimitKts = null);
+    double? SpeedLimitKts = null,
+    AltitudeRestrictionKind Restriction =
+        AltitudeRestrictionKind.None);
 
 public sealed record FlightPlanRequest(
     FlightPlanAirport Origin,
@@ -172,7 +214,8 @@ public sealed record FlightPlanRequest(
     double AverageWindComponentKts = 0,
     double IsaDeviationC = 0,
     double? PayloadKg = null,
-    int? CostIndex = null);
+    int? CostIndex = null,
+    int? Passengers = null);
 
 public sealed class FlightPlan
 {
@@ -356,7 +399,9 @@ public static class FlightPlanEngine
                         perf.InitialClimbSpeedKts,
                         FlyBy: leg.FlyBy,
                         MinimumAltitudeFt: leg.MinimumAltitudeFt,
-                        SpeedLimitKts: leg.SpeedLimitKts));
+                        MaximumAltitudeFt: leg.MaximumAltitudeFt,
+                        SpeedLimitKts: leg.SpeedLimitKts,
+                        Restriction: leg.EffectiveRestriction));
             }
             else
             {
@@ -384,12 +429,18 @@ public static class FlightPlanEngine
                     legs.Add(new FlightPlanLeg(
                         leg.Name, FlightPlanLegType.Departure,
                         leg.Latitude, leg.Longitude,
+                        // Placeholder only: ApplyDispatchProfile
+                        // replaces it with profile altitude and
+                        // then applies the published restriction
+                        // kind. No restriction != AT +3000 ft.
                         leg.AltitudeConstraintFt ??
                             origin.ElevationFt + 3000,
                         perf.InitialClimbSpeedKts,
                         FlyBy: leg.FlyBy,
                         MinimumAltitudeFt: leg.MinimumAltitudeFt,
-                        SpeedLimitKts: leg.SpeedLimitKts));
+                        MaximumAltitudeFt: leg.MaximumAltitudeFt,
+                        SpeedLimitKts: leg.SpeedLimitKts,
+                        Restriction: leg.EffectiveRestriction));
             }
             else
             {
@@ -437,7 +488,16 @@ public static class FlightPlanEngine
                         cruiseAltitudeFt, perf.CruiseSpeedKts,
                         ViaAirway: fix.ViaAirway,
                         MinimumAltitudeFt: fix.MinimumAltitudeFt,
-                        MaximumAltitudeFt: fix.MaximumAltitudeFt));
+                        MaximumAltitudeFt: fix.MaximumAltitudeFt,
+                        Restriction:
+                            fix.MinimumAltitudeFt.HasValue &&
+                            fix.MaximumAltitudeFt.HasValue
+                                ? AltitudeRestrictionKind.Between :
+                            fix.MinimumAltitudeFt.HasValue
+                                ? AltitudeRestrictionKind.AtOrAbove :
+                            fix.MaximumAltitudeFt.HasValue
+                                ? AltitudeRestrictionKind.AtOrBelow :
+                            AltitudeRestrictionKind.None));
             }
             else
             {
@@ -484,7 +544,9 @@ public static class FlightPlanEngine
                         perf.ArrivalSpeedKts,
                         FlyBy: leg.FlyBy,
                         MinimumAltitudeFt: leg.MinimumAltitudeFt,
-                        SpeedLimitKts: leg.SpeedLimitKts));
+                        MaximumAltitudeFt: leg.MaximumAltitudeFt,
+                        SpeedLimitKts: leg.SpeedLimitKts,
+                        Restriction: leg.EffectiveRestriction));
             }
             else
             {
@@ -555,6 +617,11 @@ public static class FlightPlanEngine
             warnings.Add(
                 $"Planned TOW {ofp.TakeoffWeightKg:F0} kg exceeds " +
                 $"{perf.Name} MTOW {perf.MaxTakeoffWeightKg:F0} kg.");
+        if (perf.FuelKg > 0 && perf.FuelKg < ofp.BlockFuelKg)
+            warnings.Add(
+                $"Loaded fuel {perf.FuelKg:F0} kg is below OFP " +
+                $"block fuel {ofp.BlockFuelKg:F0} kg: dispatch " +
+                "requires uplift before departure.");
         if (ofp.LandingWeightKg > perf.MaxLandingWeightKg)
             warnings.Add(
                 $"Planned LDW {ofp.LandingWeightKg:F0} kg exceeds " +
@@ -657,6 +724,30 @@ public static class FlightPlanEngine
         return distance;
     }
 
+    /// Apply a published vertical restriction to a profile
+    /// altitude. AT is exact, AT OR ABOVE is a floor, AT OR
+    /// BELOW a ceiling, BETWEEN a window, None leaves profile.
+    internal static double ApplyRestriction(
+        double profileAltitudeFt, FlightPlanLeg leg)
+    {
+        var lo = leg.MinimumAltitudeFt;
+        var hi = leg.MaximumAltitudeFt;
+        return leg.Restriction switch
+        {
+            AltitudeRestrictionKind.At => leg.TargetAltitudeFt,
+            AltitudeRestrictionKind.AtOrAbove =>
+                lo.HasValue ? Math.Max(profileAltitudeFt, lo.Value)
+                            : profileAltitudeFt,
+            AltitudeRestrictionKind.AtOrBelow =>
+                hi.HasValue ? Math.Min(profileAltitudeFt, hi.Value)
+                            : profileAltitudeFt,
+            AltitudeRestrictionKind.Between =>
+                Math.Clamp(profileAltitudeFt,
+                    lo ?? double.MinValue, hi ?? double.MaxValue),
+            _ => profileAltitudeFt
+        };
+    }
+
     /// Fill altitude/speed constraints from the dispatch profile.
     /// Published procedure constraints and the generic approach keep
     /// theirs; en-route fixes get the profile altitude at their
@@ -675,6 +766,14 @@ public static class FlightPlanEngine
         var patternAltitudeFt = request.Destination.ElevationFt +
             ApproachProcedure.PatternAltitudeAglFt;
 
+        var tocMeters = Math.Min(total,
+            (initialCruise - request.Origin.ElevationFt) /
+            Math.Max(0.05, perf.ClimbGradientFtPerMeter));
+        var todMeters = Math.Max(tocMeters, total -
+            approachDistanceMeters -
+            (finalCruiseAltitudeFt - patternAltitudeFt) /
+            (Math.Tan(DispatchPlanner.DescentAngleDeg *
+                      Math.PI / 180) * 3.28084));
         var result = new List<FlightPlanLeg>();
         var cumulative = 0.0;
         var (lat, lon) = (request.DepartureRunway.ThresholdLatitude,
@@ -696,36 +795,36 @@ public static class FlightPlanEngine
                 request.Origin.ElevationFt, patternAltitudeFt,
                 initialCruise, steps,
                 perf.ClimbGradientFtPerMeter);
-            var hasConstraint =
-                leg.Type is FlightPlanLegType.Departure or
-                            FlightPlanLegType.Arrival &&
-                leg.Name is not ("DEP01" or "SID01" or "ARR01");
-            var altitude = hasConstraint
-                ? leg.TargetAltitudeFt
-                : profileAltitude;
-            if (leg.MinimumAltitudeFt is { } minimum)
-                altitude = Math.Max(altitude, minimum);
-            if (leg.MaximumAltitudeFt is { } maximum &&
-                maximum > request.Origin.ElevationFt)
-                altitude = Math.Min(altitude, maximum);
-            altitude = Math.Max(
-                altitude,
-                Math.Min(request.Origin.ElevationFt,
-                         request.Destination.ElevationFt) + 1500);
+            // Test 193: restriction KIND decides, not leg type
+            // or name. A SID/STAR fix with no published
+            // restriction rides the profile (the old code froze
+            // every real procedure fix at field+3000/+3500).
+            var altitude = ApplyRestriction(profileAltitude, leg);
+            // Safety floor must not violate a published ceiling.
+            var floor = Math.Min(request.Origin.ElevationFt,
+                request.Destination.ElevationFt) + 1500;
+            if (leg.MaximumAltitudeFt is { } ceiling)
+                floor = Math.Min(floor, ceiling);
+            altitude = Math.Max(altitude, floor);
 
-            var stage = leg.Type == FlightPlanLegType.Departure
-                ? "CLB"
-                : leg.Type == FlightPlanLegType.Arrival
-                    ? "DSC"
-                    : cumulative < total / 2 ? "CLB" : "DSC";
+            // Stage from TOC/TOD position, not half distance.
+            var stage = leg.Type == FlightPlanLegType.Departure ||
+                        cumulative < tocMeters ? "CLB"
+                : leg.Type == FlightPlanLegType.Arrival ||
+                  cumulative > todMeters ? "DSC" : "CRZ";
             var speed = DispatchPlanner.ScheduledTasKts(
-                perf, stage, altitude);
+                perf, stage, altitude,
+                request.CostIndex ?? perf.CostIndex,
+                request.IsaDeviationC);
             if (leg.Name == "DEP01")
                 speed = perf.InitialClimbSpeedKts;
             if (leg.Type == FlightPlanLegType.Arrival)
                 speed = Math.Min(speed, perf.ArrivalSpeedKts + 30);
+            // Published speed limit is KIAS; target speed is TAS.
             if (leg.SpeedLimitKts is { } limit && limit > 80)
-                speed = Math.Min(speed, limit);
+                speed = Math.Min(speed,
+                    DispatchPlanner.TasFromIas(limit, altitude,
+                        request.IsaDeviationC));
 
             result.Add(leg with
             {
@@ -740,12 +839,15 @@ public static class FlightPlanEngine
         FlightPlanRunway runway, AircraftPerformanceProfile perf,
         string role, List<string> warnings)
     {
+        var required = (role == "departure"
+            ? perf.RequiredTakeoffDistanceMeters
+            : perf.RequiredLandingDistanceMeters) * 1.15;
         if (runway.LengthMeters > 0 &&
-            runway.LengthMeters < perf.MinRunwayLengthMeters)
+            runway.LengthMeters < required)
             warnings.Add(
                 $"{role} runway {runway.Name} is {runway.LengthMeters:F0} m, " +
-                $"below the {perf.Name} planning minimum " +
-                $"{perf.MinRunwayLengthMeters:F0} m.");
+                $"below the {perf.Name} {role} requirement " +
+                $"{required:F0} m at this load.");
     }
 
     private static void Validate(FlightPlanRequest request)
@@ -964,18 +1066,24 @@ public sealed class FlightPlanGuidance
             var stage = active.Type == FlightPlanLegType.Arrival
                 ? "DSC" : "CLB";
             var scheduled = DispatchPlanner.ScheduledTasKts(
-                Plan.Performance, stage, altitudeFt);
+                Plan.Performance, stage, altitudeFt,
+                Plan.Ofp?.CostIndex ?? Plan.Performance.CostIndex,
+                Plan.Ofp?.IsaDeviationC ?? 0);
             target = active.Type == FlightPlanLegType.Arrival
                 ? Math.Min(scheduled, target + 30)
                 : Math.Max(target, Math.Min(scheduled, 470));
             if (active.Name == "DEP01")
                 target = Math.Min(target, 185);
         }
+        // Published limit is KIAS, target is TAS.
         if (active.SpeedLimitKts is { } limit && limit > 80)
-            target = Math.Min(target, limit);
+            target = Math.Min(target,
+                DispatchPlanner.TasFromIas(limit, altitudeFt,
+                    Plan.Ofp?.IsaDeviationC ?? 0));
         if (altitudeFt < 10000)
             target = Math.Min(target,
-                DispatchPlanner.TasFromIas(250, altitudeFt));
+                DispatchPlanner.TasFromIas(250, altitudeFt,
+                    Plan.Ofp?.IsaDeviationC ?? 0));
         return target;
     }
 
@@ -1003,16 +1111,10 @@ public sealed class FlightPlanGuidance
                 ofp?.InitialCruiseAltitudeFt ?? Plan.CruiseAltitudeFt,
                 ofp?.StepClimbs ?? Array.Empty<StepClimb>(),
                 Plan.Performance.ClimbGradientFtPerMeter);
-            // A published constraint above the profile (SID/STAR
-            // crossing altitude) still wins; otherwise ride profile.
-            var hasConstraint = active.Name is not
-                ("DEP01" or "SID01" or "ARR01") &&
-                active.Type != FlightPlanLegType.Enroute;
-            target = hasConstraint
-                ? target
-                : Math.Min(target, profileCap + 1200);
-            if (active.MinimumAltitudeFt is { } minimum)
-                target = Math.Max(target, minimum);
+            // Ride profile, then published restriction kind:
+            // AT exact, floor/ceiling/window clamp, none = profile.
+            target = FlightPlanEngine.ApplyRestriction(
+                Math.Min(target, profileCap + 1200), active);
         }
         return target;
     }

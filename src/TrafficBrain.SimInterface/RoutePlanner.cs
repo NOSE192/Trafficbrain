@@ -84,14 +84,40 @@ public sealed class RoutePlanner(RpINavData nav)
         var rwy = new RpLeg(dep.Ident, "RUNWAY", dep.Threshold.Lat, dep.Threshold.Lon, FlyBy: false);
         var start = sid?.Legs[^1] ?? rwy;
         var end = star?.Legs[0] ?? app.Legs[0];
-        var path = sid != null && star != null ? await AirwayAsync(start, end, ct) : null;
+        // Test 193: airways also when only one procedure exists.
+        // SID only: A* from SID exit toward destination, accept a
+        // fix within 25 NM of it. STAR only: reverse A* from STAR
+        // entry toward origin (neighbors are symmetric next/prev),
+        // then flip. Neither: no airway entry point, synthetic.
+        List<RpLeg>? path = null;
+        if (sid != null && star != null)
+            path = await AirwayAsync(start, end, ct);
+        else if (sid != null)
+        {
+            var destFix = new RpLeg(q.Destination, "AIRPORT",
+                arr.Threshold.Lat, arr.Threshold.Lon);
+            path = await AirwayAsync(start, destFix, ct, 25);
+            if (path != null) warn.Add("AEROVIA_SIN_STAR");
+        }
+        else if (star != null)
+        {
+            var origFix = new RpLeg(q.Origin, "AIRPORT",
+                dep.Threshold.Lat, dep.Threshold.Lon);
+            var reversed = await AirwayAsync(end, origFix, ct, 25);
+            if (reversed != null)
+            {
+                reversed.Reverse();
+                path = reversed;
+                warn.Add("AEROVIA_SIN_SID");
+            }
+        }
 
         List<RpLeg> middle;
         string?[] route;
         if (path != null)
         {
             middle = path.Skip(1).SkipLast(1).ToList();
-            route = [sid!.Name, IcaoRoute(path), star!.Name];
+            route = [sid?.Name, IcaoRoute(path), star?.Name];
         }
         else
         {
@@ -220,7 +246,8 @@ public sealed class RoutePlanner(RpINavData nav)
     }
 
     // A* sobre aerovías reales; null si no hay conexión
-    async Task<List<RpLeg>?> AirwayAsync(RpLeg start, RpLeg goal, CancellationToken ct)
+    async Task<List<RpLeg>?> AirwayAsync(RpLeg start, RpLeg goal,
+        CancellationToken ct, double goalRadiusNm = .5)
     {
         static string Key(RpLeg l) => $"{l.Name}|{l.Lat:F2}|{l.Lon:F2}";
         var open = new PriorityQueue<RpLeg, double>();
@@ -229,7 +256,7 @@ public sealed class RoutePlanner(RpINavData nav)
         var prev = new Dictionary<string, RpLeg>();
         for (var n = 0; n < 3000 && open.TryDequeue(out var cur, out _); n++)
         {
-            if (RpGeo.Nm(cur.Pos, goal.Pos) < .5)
+            if (RpGeo.Nm(cur.Pos, goal.Pos) < goalRadiusNm)
             {
                 var path = new List<RpLeg> { cur };
                 while (prev.TryGetValue(Key(path[^1]), out var p)) path.Add(p);
