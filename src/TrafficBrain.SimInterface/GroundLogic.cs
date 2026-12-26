@@ -302,6 +302,28 @@ public static class GroundLogic
 
     /// Placeholder selection: the placeholder parked nearest the
     /// target stand (within tolerance) is the one holding it.
+    /// Test 202: a placeholder already parked under the
+    /// visible aircraft (same type, within 20 m of the stand)
+    /// IS the docked helper: adopt it instead of removing it
+    /// and hoping the sim allocator re-parks a new helper on
+    /// the same freed gate.
+    public static bool AdoptPlaceholderAsDocked(
+        string placeholderType, string aircraftType,
+        double distanceM) =>
+        distanceM <= 20 &&
+        string.Equals(placeholderType?.Trim(),
+            aircraftType?.Trim(),
+            StringComparison.OrdinalIgnoreCase);
+
+    public static double PlaceholderDistanceM(
+        double lat1, double lon1, double lat2, double lon2)
+    {
+        var north = (lat1 - lat2) * 111320.0;
+        var east = (lon1 - lon2) * 111320.0 *
+            Math.Cos(lat2 * Math.PI / 180.0);
+        return Math.Sqrt(north * north + east * east);
+    }
+
     public static int NearestPlaceholderIndex(
         IReadOnlyList<(double Lat, double Lon)> placeholders,
         double lat, double lon, double toleranceM)

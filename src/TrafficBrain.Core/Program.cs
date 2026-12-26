@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 201;
+    private const int TestNumber = 202;
 
     private static SimConnectClient? _simConnect;
     // Test 173: last read-only GSX snapshot of the USER aircraft
@@ -325,7 +325,7 @@ public partial class ProgramH4
             FsltlCatalog.LoadIndex(communityRoots,
                 System.IO.Path.Combine(
                     AppDomain.CurrentDomain.BaseDirectory,
-                    "fsltl-titles-cache-v201.json"));
+                    "fsltl-titles-cache-v202.json"));
             _ = System.Threading.Tasks.Task.Run(() =>
                 GsxAircraftProfiles.Load(communityRoots));
             // Test 181: door/cargo stations from the FSLTL
@@ -344,7 +344,7 @@ public partial class ProgramH4
                         AppDomain.CurrentDomain.BaseDirectory,
                         // v153: new roles (ACU/ASU/cobus/ULD/
                         // chocks) force a fresh GSX scan.
-                        "ground-vehicles-cache-v201.json")));
+                        "ground-vehicles-cache-v202.json")));
             // Test 195: invisible ParkedATC jetway helper
             // package (written locally; sim restart loads it).
             _ = System.Threading.Tasks.Task.Run(() =>
@@ -794,6 +794,7 @@ public partial class ProgramH4
                         "seleccionado.";
                     return;
                 }
+                EnsureStandIdentity(m);
                 statusText.Text += "\n\n🧰 JETWAY TEST " +
                     _groundHandling.ToggleJetwayTest(
                         m, StandHasJetway(m));
@@ -2135,6 +2136,22 @@ public partial class ProgramH4
                 _standReservations[stand.ParkingId] =
                     (owner, stand.Latitude, stand.Longitude, atStand, false);
                 _occupiedParkingIds.Add(stand.ParkingId);
+                // Test 202: every spawn at a stand carries its
+                // real ParkingId + pose. GATE/TAXI/static only
+                // reserved occupancy, so JETWAY TEST saw
+                // parkingId=-1 / sin pose and fell back to the
+                // ignored NonATC toggle (log 200600) even though
+                // 40 placeholders had claimed gates.
+                if (atStand)
+                {
+                    owner.StandParkingId = stand.ParkingId;
+                    owner.ArrivalStandPose =
+                        (stand.Latitude, stand.Longitude,
+                         stand.Heading);
+                    if (owner.OriginStand == "-")
+                        owner.OriginStand =
+                            StandAllocator.Describe(stand);
+                }
             }
 
             // Free stands whose aircraft left, was deleted or was
@@ -2476,6 +2493,9 @@ public partial class ProgramH4
                     ? _taxiGraph?.Nodes.FirstOrDefault(n => n.ParkingId.HasValue)
                     : _taxiGraph?.Nodes.FirstOrDefault(
                         n => n.ParkingId == stand.ParkingId);
+                if (stand == null && node?.ParkingId is { } nodePid)
+                    stand = _parkings?.FirstOrDefault(
+                        pk => pk.ParkingId == nodePid);
                 if (node != null && stand == null &&
                     node.ParkingId.HasValue &&
                     _occupiedParkingIds.Contains(node.ParkingId.Value))
@@ -6154,6 +6174,38 @@ public partial class ProgramH4
     private static string StandNameOf(Parking pk) =>
         $"{pk.Name ?? "stand"} {pk.Number}{pk.Suffix}".Trim();
 
+    /// Test 202: aircraft spawned before stand identity was
+    /// recorded (or by a path that only reserved occupancy)
+    /// adopt the real gate they are physically on: nearest
+    /// GATE parking within 90 m sets ParkingId + pose, so the
+    /// helper dock targets that claimed gate, not a toggle.
+    private static void EnsureStandIdentity(AircraftManager m)
+    {
+        if (_parkings == null ||
+            (m.StandParkingId >= 0 &&
+             m.ArrivalStandPose.HasValue)) return;
+        var pos = m.GetPosition();
+        if (pos.Lat == 0) return;
+        var gate = _parkings
+            .Where(pk => pk.HasJetway ||
+                (pk.Type?.StartsWith("GATE") ?? false))
+            .OrderBy(pk => PreparedTaxiGraph.DistanceMeters(
+                pos.Lat, pos.Lon, pk.Latitude, pk.Longitude))
+            .FirstOrDefault();
+        if (gate == null || PreparedTaxiGraph.DistanceMeters(
+                pos.Lat, pos.Lon,
+                gate.Latitude, gate.Longitude) > 90) return;
+        m.StandParkingId = gate.ParkingId;
+        m.ArrivalStandPose =
+            (gate.Latitude, gate.Longitude, gate.Heading);
+        m.OriginStand = StandNameOf(gate);
+        _occupiedParkingIds.Add(gate.ParkingId);
+        Log.Information(
+            "🧰 Stand real adoptado {Callsign}: {Stand} " +
+            "parkingId={ParkingId}", m.Callsign,
+            m.OriginStand, gate.ParkingId);
+    }
+
     /// Jetway stand for this aircraft: HasJetway / GATE_* type,
     /// matched by arrival ParkingId first, stand name second.
     private static bool StandHasJetway(AircraftManager m)
@@ -6169,8 +6221,11 @@ public partial class ProgramH4
         bool Gate(Parking pk) => pk.HasJetway ||
             (pk.Type?.StartsWith("GATE") ?? false);
         var exact = _parkings.FirstOrDefault(pk =>
-            pk.ParkingId == m.StandParkingId ||
-            pk.ParkingId == m.ArrivalParkingId);
+                m.StandParkingId >= 0 &&
+                pk.ParkingId == m.StandParkingId) ??
+            _parkings.FirstOrDefault(pk =>
+                m.ArrivalParkingId >= 0 &&
+                pk.ParkingId == m.ArrivalParkingId);
         if (exact != null) return Gate(exact);
         if (_parkings.Any(pk => Gate(pk) &&
                  StandNameOf(pk) == m.OriginStand))

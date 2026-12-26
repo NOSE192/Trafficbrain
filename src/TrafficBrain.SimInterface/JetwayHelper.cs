@@ -347,7 +347,14 @@ public partial class SimConnectClient
                  ++_jetwaySpawnCount < 40)
             SpawnJetwayHelper(state.Icao, state.Type, "");
         else
+        {
             _jetwayPreparing = false;
+            if (state.DockKey.Length == 0)
+                _logger.LogInformation(
+                    "🧰 Jetway helper: {Count} gates reclamados " +
+                    "en {Icao} con placeholders invisibles",
+                    _jetwayHelpers.Count, state.Icao);
+        }
         return true;
     }
 
@@ -388,10 +395,25 @@ public partial class SimConnectClient
             Done = done,
             SpawnAtUtc = DateTime.UtcNow.AddSeconds(3)
         };
-        _pendingDocks[key] = dock;
         if (idx >= 0)
         {
             var ph = placeholders[idx];
+            var dist = GroundLogic.PlaceholderDistanceM(
+                ph.Lat, ph.Lon, standLat, standLon);
+            if (GroundLogic.AdoptPlaceholderAsDocked(
+                    ph.Type, type, dist))
+            {
+                ph.Docked = true;
+                ph.DockKey = key;
+                _logger.LogInformation(
+                    "🧰 Jetway helper acoplado {Key}: placeholder " +
+                    "{Type} ya bajo el avión ({Dist:F1} m del " +
+                    "stand), adoptado sin re-spawn",
+                    key, type, dist);
+                done(true, "placeholder adoptado bajo el avión");
+                return;
+            }
+            _pendingDocks[key] = dock;
             _jetwayHelpers.Remove(ph.ObjectId);
             Enqueue(sc => sc.AIRemoveObject(ph.ObjectId,
                 (DataRequest)2499));
@@ -404,6 +426,7 @@ public partial class SimConnectClient
             // No placeholder held this gate: still try, the
             // sim may park the helper on it if it is the free
             // jetway gate; position check decides honestly.
+            _pendingDocks[key] = dock;
             dock.SpawnAtUtc = DateTime.UtcNow;
             _logger.LogWarning(
                 "🧰 Jetway helper: sin placeholder en el gate " +

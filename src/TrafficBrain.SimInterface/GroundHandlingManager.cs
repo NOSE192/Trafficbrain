@@ -192,6 +192,9 @@ public sealed partial class GroundHandlingManager
     }
 
     private readonly Dictionary<string, Turnaround> _active = new();
+    // Test 202: manual JETWAY TEST helper state per aircraft.
+    private readonly HashSet<string> _jetwayTestPending = new();
+    private readonly HashSet<string> _jetwayTestDocked = new();
     private IReadOnlyDictionary<string, TaxiNode>? _roadNodes;
     private IReadOnlyList<TaxiEdge>? _roadEdges;
     private double _lastSimTime = -1;
@@ -1995,36 +1998,84 @@ public sealed partial class GroundHandlingManager
                 t.JetwayHelperPending));
     }
 
-    /// Manual isolation test (test panel): one click sends
-    /// exactly one TOGGLE_JETWAY to the selected aircraft
-    /// and reports stand/ObjectId/alignment. Repeated clicks
-    /// toggle again, like the sim event itself.
+    /// Manual isolation test (test panel). Test 202: one
+    /// click docks via the ParkedATC helper on the aircraft's
+    /// real gate (placeholder already under it is adopted);
+    /// a second click retracts. The old button only sent
+    /// TOGGLE_JETWAY to the NonATC aircraft, which MSFS
+    /// ignores, so it could never pass (log 200600:
+    /// parkingId=-1, sin pose, toggle ignored while 40
+    /// placeholders held gates). Toggle remains only as the
+    /// honest fallback without helper package/stand pose.
     public string ToggleJetwayTest(AircraftManager m,
         bool standHasJetway)
     {
         if (m.ObjectId is not { } oid)
             return $"{m.Callsign}: sin ObjectId, nada enviado";
+        var key = KeyOf(m);
+        var parkingId = m.StandParkingId >= 0
+            ? m.StandParkingId : m.ArrivalParkingId;
         var detail = "sin pose de stand";
-        if (m.ArrivalStandPose is { } pose)
+        if (m.ArrivalStandPose is { } pose0)
         {
             var pos = m.GetPosition();
-            detail = $"{DistanceM(pos.Lat, pos.Lon, pose.Lat, pose.Lon):F1} m del stand, " +
-                $"rumbo error {Math.Abs(Wrap(m.GetHeading() - pose.HeadingDeg)):F0}°";
+            detail = $"{DistanceM(pos.Lat, pos.Lon, pose0.Lat, pose0.Lon):F1} m del stand, " +
+                $"rumbo error {Math.Abs(Wrap(m.GetHeading() - pose0.HeadingDeg)):F0}°";
         }
-        _sim.ToggleJetway(oid);
-        if (_active.TryGetValue(KeyOf(m), out var t) &&
-            t.Jetway && !t.JetwayHelperPending)
+        string msg;
+        if (_jetwayTestDocked.Contains(key) ||
+            _jetwayTestPending.Contains(key))
+        {
+            _sim.UndockJetwayHelper(key);
+            _jetwayTestDocked.Remove(key);
+            _jetwayTestPending.Remove(key);
+            msg = $"{m.Callsign} stand {m.OriginStand} " +
+                $"parkingId={parkingId} ObjectId={oid} " +
+                $"jetwayStand={standHasJetway} ({detail}): " +
+                "helper retirado, pasarela a casa.";
+        }
+        else if (_sim.JetwayHelperPackagePresent &&
+                 AirportIcao.Length >= 3 &&
+                 m.ArrivalStandPose is { } pose)
+        {
+            _jetwayTestPending.Add(key);
+            _sim.DockJetwayHelper(key, AirportIcao,
+                m.Profile.Type.IcaoType, pose.Lat, pose.Lon,
+                (ok, why) =>
+                {
+                    _jetwayTestPending.Remove(key);
+                    if (ok) _jetwayTestDocked.Add(key);
+                    _logger.LogInformation(
+                        "🧰 JETWAY TEST {Callsign} stand {Stand} " +
+                        "parkingId={ParkingId}: helper {Verdict} " +
+                        "({Why})", m.Callsign, m.OriginStand,
+                        parkingId,
+                        ok ? "ACOPLADO" : "NO acoplado", why);
+                });
+            msg = $"{m.Callsign} stand {m.OriginStand} " +
+                $"parkingId={parkingId} ObjectId={oid} " +
+                $"jetwayStand={standHasJetway} ({detail}): " +
+                "helper ParkedATC al gate reclamado; mira " +
+                "si la pasarela se mueve (veredicto en log).";
+        }
+        else
+        {
+            _sim.ToggleJetway(oid);
+            msg = $"{m.Callsign} stand {m.OriginStand} " +
+                $"parkingId={parkingId} ObjectId={oid} " +
+                $"jetwayStand={standHasJetway} ({detail}): " +
+                "sin helper/pose, TOGGLE_JETWAY enviado. " +
+                "En NonATC MSFS lo ignora.";
+        }
+        if (_active.TryGetValue(key, out var t) && t.Jetway &&
+            !t.JetwayHelperPending &&
+            _jetwayTestPending.Contains(key))
         {
             t.JetwayRequested = true;
             t.JetwayToggled = true;
             t.JetwayConnectElapsedSec = 0;
             t.JetwayRequestedUtc = DateTime.UtcNow;
         }
-        var msg = $"{m.Callsign} stand {m.OriginStand} " +
-            $"parkingId={(m.StandParkingId >= 0 ? m.StandParkingId : m.ArrivalParkingId)} " +
-            $"ObjectId={oid} jetwayStand={standHasJetway} " +
-            $"({detail}): TOGGLE_JETWAY enviado. En NonATC " +
-            "MSFS lo ignora; mira si se mueve en 20 s.";
         _logger.LogWarning("🧰 JETWAY TEST {Detail}", msg);
         return msg;
     }

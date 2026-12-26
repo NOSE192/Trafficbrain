@@ -146,6 +146,16 @@ public class GroundHandlingTests
             .GetProperty("nodes").GetArrayLength());
     }
 
+    [Theory]
+    [InlineData("A20N", "A20N", 3.0, true)]
+    [InlineData("A20N", "a20n", 20.0, true)]
+    [InlineData("A20N", "B738", 3.0, false)]
+    [InlineData("A20N", "A20N", 45.0, false)]
+    public void AdoptPlaceholder_OnlySameTypeUnderAircraft(
+        string ph, string ac, double dist, bool expected) =>
+        Assert.Equal(expected,
+            GroundLogic.AdoptPlaceholderAsDocked(ph, ac, dist));
+
     [Fact]
     public void NearestPlaceholder_WithinToleranceOnly()
     {
