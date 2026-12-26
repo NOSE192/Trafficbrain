@@ -91,6 +91,7 @@ public partial class SimConnectClient
         public required string Icao;
         public required string Type;
         public double StandLat, StandLon;
+        public double WingSpanM = 36;
         public required Action<bool, string> Done;
         public DateTime StartedUtc = DateTime.UtcNow;
         public DateTime SpawnAtUtc;
@@ -193,10 +194,20 @@ public partial class SimConnectClient
                     if (src != null)
                     {
                         var dst = Path.Combine(dir, name);
+                        // Test 206: cap wing_span in the
+                        // cloned flight_model.cfg so the
+                        // allocator also parks the helper
+                        // at small gates (GATE 260, log
+                        // 000858); door points untouched.
+                        var content = name ==
+                                "flight_model.cfg"
+                            ? GroundLogic
+                                .JetwayHelperFlightModelCfg(
+                                    File.ReadAllText(src))
+                            : File.ReadAllText(src);
                         if (!File.Exists(dst) ||
-                            File.ReadAllText(dst) !=
-                            File.ReadAllText(src))
-                            File.Copy(src, dst, overwrite: true);
+                            File.ReadAllText(dst) != content)
+                            File.WriteAllText(dst, content);
                         written.Add((
                             "SimObjects/Airplanes/" +
                             "TrafficBrainJetwayHelper_" + type +
@@ -255,11 +266,11 @@ public partial class SimConnectClient
             var isNew = _jetwayPackageRoot != pkg ||
                 written.Count > 0; // Test 200: cfg set changed
             _jetwayPackageRoot = pkg;
-            var msg = $"paquete helper 0.3.0 en {pkg} " +
+            var msg = $"paquete helper 0.4.0 en {pkg} " +
                 $"({typeList.Count} tipos)" +
                 (isNew
-                    ? "; si es nuevo, reinicia MSFS para que " +
-                      "cargue los títulos"
+                    ? "; si es nuevo o cambió, reinicia " +
+                      "MSFS para que cargue los títulos"
                     : "");
             _logger.LogInformation("🧰 Jetway helper: {Msg}", msg);
             return msg;
@@ -538,7 +549,27 @@ public partial class SimConnectClient
             h.Icao == _jetwayClaimIcao)
         {
             _jetwayClaimAwaitingObjectId = 0;
-            SpawnJetwayHelper(h.Icao, h.Type, "");
+            // Stacked on the allocator overflow point
+            // (112 placeholders on one coordinate, log
+            // 000858): no real gate was claimed, so the
+            // claim ends instead of piling up helpers.
+            var duplicate = _jetwayHelpers.Values.Any(o =>
+                o.ObjectId != objectId && o.Icao == h.Icao &&
+                o.PositionKnown &&
+                GroundLogic.JetwayPositionDuplicate(
+                    GroundLogic.PlaceholderDistanceM(
+                        lat, lon, o.Lat, o.Lon)));
+            if (duplicate)
+            {
+                _jetwayHelpers.Remove(objectId);
+                var removeRequest = _nextJetwayRequest++;
+                Enqueue(sc => sc.AIRemoveObject(objectId,
+                    (DataRequest)removeRequest));
+                FinishJetwayClaim(h.Icao,
+                    "allocator sin más gates para este tipo");
+            }
+            else
+                SpawnJetwayHelper(h.Icao, h.Type, "");
         }
         var movedSinceLog = !h.PositionLogged
             ? double.PositiveInfinity
@@ -658,7 +689,7 @@ public partial class SimConnectClient
     /// adjacent gate is ~43 m away); Done(false) otherwise.
     public void DockJetwayHelper(string key, string icao,
         string type, double standLat, double standLon,
-        Action<bool, string> done)
+        Action<bool, string> done, double wingSpanM = 36)
     {
         if (!JetwayHelperPackagePresent)
         {
@@ -670,6 +701,7 @@ public partial class SimConnectClient
             Key = key, Icao = icao.Trim().ToUpperInvariant(),
             Type = type,
             StandLat = standLat, StandLon = standLon,
+            WingSpanM = wingSpanM,
             Done = done,
             SpawnAtUtc = DateTime.UtcNow.AddSeconds(3),
             DecisionPending = true,
@@ -714,6 +746,41 @@ public partial class SimConnectClient
                 .TotalSeconds);
     }
 
+    /// Shared stand: a heavy clears the whole L/C/R
+    /// placeholder group inside its wingspan (except an
+    /// adopted helper) so the allocator can park its helper
+    /// on the centre stand, not a sub-stand.
+    private void ClearSharedStandPlaceholders(
+        PendingDock dock, uint exceptObjectId = 0)
+    {
+        var radius = GroundLogic
+            .JetwaySharedStandClearRadiusM(dock.WingSpanM);
+        if (radius <= 0) return;
+        var group = _jetwayHelpers.Values
+            .Where(h => h.Icao == dock.Icao && !h.Docked &&
+                h.ObjectId != exceptObjectId &&
+                h.PositionKnown &&
+                GroundLogic.PlaceholderDistanceM(
+                    h.Lat, h.Lon,
+                    dock.StandLat, dock.StandLon) <= radius)
+            .ToList();
+        foreach (var h in group)
+        {
+            _jetwayHelpers.Remove(h.ObjectId);
+            var objectId = h.ObjectId;
+            var removeRequest = _nextJetwayRequest++;
+            Enqueue(sc => sc.AIRemoveObject(objectId,
+                (DataRequest)removeRequest));
+        }
+        if (group.Count > 0)
+            _logger.LogInformation(
+                "🧰 Jetway helper: stand compartido de {Key}: " +
+                "{Count} placeholders L/C/R retirados en " +
+                "{Radius:F0} m (span {Span:F0} m)",
+                dock.Key, group.Count, radius,
+                dock.WingSpanM);
+    }
+
     /// Adopt the placeholder already under the aircraft,
     /// free its gate for a helper of the aircraft's type,
     /// or (no placeholder held this gate) try direct and let
@@ -740,6 +807,7 @@ public partial class SimConnectClient
             {
                 ph.Docked = true;
                 ph.DockKey = dock.Key;
+                ClearSharedStandPlaceholders(dock, ph.ObjectId);
                 _pendingDocks.Remove(dock.Key);
                 _logger.LogInformation(
                     "🧰 Jetway helper acoplado {Key}: placeholder " +
@@ -761,6 +829,7 @@ public partial class SimConnectClient
                 "stand, {Lat:F6},{Lon:F6}), helper {Type} en 3 s",
                 ph.ObjectId, dock.Key, dist, ph.Lat, ph.Lon,
                 dock.Type);
+            ClearSharedStandPlaceholders(dock);
         }
         else
         {
@@ -771,6 +840,11 @@ public partial class SimConnectClient
                     GroundLogic.PlaceholderDistanceM(
                         h.Lat, h.Lon,
                         dock.StandLat, dock.StandLon));
+            ClearSharedStandPlaceholders(dock);
+            if (GroundLogic.JetwaySharedStandClearRadiusM(
+                    dock.WingSpanM) > 0)
+                dock.SpawnAtUtc =
+                    DateTime.UtcNow.AddSeconds(3);
             _logger.LogWarning(
                 "🧰 Jetway helper: sin placeholder en el gate " +
                 "de {Key}; intento directo (helpers={Helpers}, " +

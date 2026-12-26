@@ -223,6 +223,31 @@ public class GroundHandlingTests
             GroundLogic.AdoptPlaceholderAsDocked(ph, ac, dist));
 
     [Fact]
+    public void JetwayHelperWingSpan_CappedForSmallGates()
+    {
+        // Log 000858: GATE 260 never claimed by an
+        // A20N-span helper; 112 placeholders stacked.
+        var cfg = GroundLogic.JetwayHelperFlightModelCfg(
+            "[aircraft_geometry]\r\nwing_span=117.5\r\n" +
+            "[INTERACTIVE POINTS]\r\n");
+        Assert.Contains("wing_span=80.1", cfg);
+        Assert.Contains("[INTERACTIVE POINTS]", cfg);
+        Assert.True(GroundLogic.JetwayPositionDuplicate(0));
+        Assert.True(GroundLogic.JetwayPositionDuplicate(5));
+        Assert.False(GroundLogic.JetwayPositionDuplicate(43));
+        // Shared stands: heavy clears L/C/R group, medium
+        // keeps neighbours.
+        Assert.Equal(0,
+            GroundLogic.JetwaySharedStandClearRadiusM(35.8));
+        Assert.True(
+            GroundLogic.JetwaySharedStandClearRadiusM(64.8)
+                > 35);
+        Assert.True(
+            GroundLogic.JetwaySharedStandClearRadiusM(79.8)
+                > 44);
+    }
+
+    [Fact]
     public void NearestPlaceholder_WithinToleranceOnly()
     {
         var stands = new[]

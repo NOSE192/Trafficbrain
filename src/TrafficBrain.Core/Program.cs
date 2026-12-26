@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 205;
+    private const int TestNumber = 206;
 
     private static SimConnectClient? _simConnect;
     // Test 173: last read-only GSX snapshot of the USER aircraft
@@ -325,7 +325,7 @@ public partial class ProgramH4
             FsltlCatalog.LoadIndex(communityRoots,
                 System.IO.Path.Combine(
                     AppDomain.CurrentDomain.BaseDirectory,
-                    "fsltl-titles-cache-v205.json"));
+                    "fsltl-titles-cache-v206.json"));
             _ = System.Threading.Tasks.Task.Run(() =>
                 GsxAircraftProfiles.Load(communityRoots));
             // Test 181: door/cargo stations from the FSLTL
@@ -344,7 +344,7 @@ public partial class ProgramH4
                         AppDomain.CurrentDomain.BaseDirectory,
                         // v153: new roles (ACU/ASU/cobus/ULD/
                         // chocks) force a fresh GSX scan.
-                        "ground-vehicles-cache-v205.json")));
+                        "ground-vehicles-cache-v206.json")));
             // Test 195: invisible ParkedATC jetway helper
             // package (written locally; sim restart loads it).
             _ = System.Threading.Tasks.Task.Run(() =>
@@ -795,6 +795,20 @@ public partial class ProgramH4
                     return;
                 }
                 EnsureStandIdentity(m);
+                // Test 206: parking type/radius/codes decide
+                // whether the sim allocator parks the helper
+                // here at all (GATE 260 never claimed, log
+                // 000858); log them with every test.
+                var pk = _parkings?.FirstOrDefault(
+                    p => p.ParkingId == m.StandParkingId);
+                if (pk != null)
+                    Log.Information(
+                        "🧰 JETWAY TEST stand {Name} {Number} " +
+                        "tipo={Type} radio={Radius:F1} m " +
+                        "códigos={Codes} parkingId={Id}",
+                        pk.Name, pk.Number, pk.Type,
+                        pk.Radius ?? 0,
+                        pk.AirlineCodes ?? "-", pk.ParkingId);
                 statusText.Text += "\n\n🧰 JETWAY TEST " +
                     _groundHandling.ToggleJetwayTest(
                         m, StandHasJetway(m));

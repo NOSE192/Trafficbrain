@@ -154,7 +154,7 @@ public static class GroundLogic
             title = "TrafficBrain Jetway Helper",
             manufacturer = "TrafficBrain",
             creator = "TrafficBrain",
-            package_version = "0.3.0",
+            package_version = "0.4.0",
             minimum_game_version = "1.18.6",
             total_package_size =
                 totalPackageSize.ToString("D20"),
@@ -249,7 +249,7 @@ public static class GroundLogic
             "atc_parking_types=\"GATE,RAMP\"\r\n\r\n" +
             "[aircraft_geometry]\r\n" +
             "wing_span=" +
-            (wingSpanM * 3.28084).ToString("F1",
+            (Math.Min(wingSpanM, JetwayHelperMaxWingSpanM) * 3.28084).ToString("F1",
                 System.Globalization.CultureInfo.InvariantCulture) +
             "\r\n";
     }
@@ -299,6 +299,45 @@ public static class GroundLogic
     public static string JetwayHelperAiCfg() =>
         "[VERSION]\r\nmajor=1\r\nminor=0\r\n\r\n" +
         "[WAYPOINT]\r\nFrontRadiusMeters=17\r\n";
+
+    /// Test 206 (log 000858): 200 placeholders claimed at
+    /// LEBL but only 89 unique positions; 112 stacked on one
+    /// overflow coordinate and GATE 260 was never claimed
+    /// (nearest placeholder 43 m away, at GATE 258). The
+    /// allocator parks by parking radius vs wing span: an
+    /// A20N-span helper does not fit a small gate. Cap the
+    /// helper wing span so it fits small gates too; the
+    /// jetway door geometry lives in [INTERACTIVE POINTS],
+    /// untouched. Package 0.4.0, MSFS restart required.
+    public const double JetwayHelperMaxWingSpanM = 24.4;
+
+    public static string JetwayHelperFlightModelCfg(
+        string sourceCfg)
+    {
+        var cfg = sourceCfg ?? "";
+        return System.Text.RegularExpressions.Regex.Replace(
+            cfg, @"(?im)^\s*wing_span\s*=\s*[0-9.]+",
+            "wing_span=" +
+            (JetwayHelperMaxWingSpanM * 3.28084).ToString(
+                "F1", System.Globalization
+                    .CultureInfo.InvariantCulture));
+    }
+
+    /// A placeholder reporting (nearly) the same position
+    /// as one already parked is stacked on the allocator
+    /// overflow point, not holding a gate.
+    public static bool JetwayPositionDuplicate(
+        double distanceM) => distanceM <= 5;
+
+    /// Shared stands (Jon, photo 2026-12-27): one heavy
+    /// stand can be two/three medium sub-stands. A heavy
+    /// docking there must clear every placeholder inside
+    /// its wingspan (L/C/R group) or the allocator re-parks
+    /// the helper on a sub-stand; a medium keeps its
+    /// neighbours' placeholders. 0 = clear only the target.
+    public static double JetwaySharedStandClearRadiusM(
+        double wingSpanM) =>
+        wingSpanM > 40 ? wingSpanM / 2.0 + 5 : 0;
 
     /// Placeholder selection: the placeholder parked nearest the
     /// target stand (within tolerance) is the one holding it.

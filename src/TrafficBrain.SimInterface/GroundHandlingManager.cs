@@ -1981,7 +1981,7 @@ public sealed partial class GroundHandlingManager
                     else
                         AddJetwayFallbackStairs(t,
                             "helper: " + why);
-                });
+                }, m.Profile.Type.WingspanMeters);
         }
         else
             _sim.ToggleJetway(oid);
@@ -2051,7 +2051,7 @@ public sealed partial class GroundHandlingManager
                         "({Why})", m.Callsign, m.OriginStand,
                         parkingId,
                         ok ? "ACOPLADO" : "NO acoplado", why);
-                });
+                }, m.Profile.Type.WingspanMeters);
             msg = $"{m.Callsign} stand {m.OriginStand} " +
                 $"parkingId={parkingId} ObjectId={oid} " +
                 $"jetwayStand={standHasJetway} ({detail}): " +
