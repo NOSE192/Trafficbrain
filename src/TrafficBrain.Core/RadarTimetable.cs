@@ -222,7 +222,7 @@ public partial class ProgramH4
         {
             Text = text, Foreground = colour,
             FontWeight = FontWeights.Bold,
-            FontSize = 12 / Math.Max(0.0001, _pixelsPerMeter),
+            FontSize = MapFontSize(12),
             Background = new SolidColorBrush(
                 Color.FromArgb(150, 8, 14, 12)),
             IsHitTestVisible = false

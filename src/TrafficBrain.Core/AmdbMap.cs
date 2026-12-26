@@ -1179,7 +1179,7 @@ public partial class ProgramH4
         {
             box.Visibility = _pixelsPerMeter < 0.04
                 ? Visibility.Collapsed : Visibility.Visible;
-            text.FontSize = 9.5 / _pixelsPerMeter;
+            text.FontSize = MapFontSize(9.5);
             box.Padding = new Thickness(
                 4.0 / _pixelsPerMeter, 1.5 / _pixelsPerMeter,
                 4.0 / _pixelsPerMeter, 1.5 / _pixelsPerMeter);
@@ -1207,7 +1207,7 @@ public partial class ProgramH4
             }
             text.Visibility = show
                 ? Visibility.Visible : Visibility.Collapsed;
-            text.FontSize = 10.0 / _pixelsPerMeter;
+            text.FontSize = MapFontSize(10.0);
             text.Padding = new Thickness(
                 3.0 / _pixelsPerMeter, 1.0 / _pixelsPerMeter,
                 3.0 / _pixelsPerMeter, 1.0 / _pixelsPerMeter);
@@ -1218,14 +1218,16 @@ public partial class ProgramH4
         {
             text.Visibility = _pixelsPerMeter < 0.03
                 ? Visibility.Collapsed : Visibility.Visible;
-            text.FontSize = 12.0 / _pixelsPerMeter;
+            text.FontSize = MapFontSize(12.0);
             Canvas.SetLeft(text, x - 30.0 / _pixelsPerMeter);
             Canvas.SetTop(text, y - 8.0 / _pixelsPerMeter);
         }
         foreach (var label in _amdbRunwayLabels)
         {
             if (label.Tag is not (double lx, double ly)) continue;
-            label.FontSize = 15.0 / _pixelsPerMeter;
+            label.Visibility = _pixelsPerMeter < 0.0015
+                ? Visibility.Collapsed : Visibility.Visible;
+            label.FontSize = MapFontSize(15.0);
             Canvas.SetLeft(label, lx - 14.0 / _pixelsPerMeter);
             Canvas.SetTop(label, ly - 8.0 / _pixelsPerMeter);
         }

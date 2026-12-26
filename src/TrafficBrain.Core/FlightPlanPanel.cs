@@ -41,6 +41,19 @@ public partial class ProgramH4
     private static void OnFlightPlanAirportReceived(
         string ident, SimConnectClient.FacilityAirportLayout layout)
     {
+        // Test 198: this arrives on the SimConnect thread, but
+        // building the flight spawns into _fleetListBox and
+        // redraws the route layer (WPF objects). Marshal the
+        // whole build to the UI thread; the log crash was
+        // ItemCollection.Add from the SimConnect thread.
+        var dispatcher =
+            System.Windows.Application.Current?.Dispatcher;
+        if (dispatcher != null && !dispatcher.CheckAccess())
+        {
+            dispatcher.BeginInvoke(() =>
+                OnFlightPlanAirportReceived(ident, layout));
+            return;
+        }
         _fpAirportCache[ident] = layout;
         TryBuildGeneratedFlight();
     }
@@ -131,6 +144,14 @@ public partial class ProgramH4
     private static void TryBuildGeneratedFlight(
         bool allowSynthetic = false)
     {
+        var dispatcher =
+            System.Windows.Application.Current?.Dispatcher;
+        if (dispatcher != null && !dispatcher.CheckAccess())
+        {
+            dispatcher.BeginInvoke(() =>
+                TryBuildGeneratedFlight(allowSynthetic));
+            return;
+        }
         if (_fpPending is not { } pending) return;
         var fromLayout = _fpAirportCache.GetValueOrDefault(pending.From);
         var toLayout = _fpAirportCache.GetValueOrDefault(pending.To);
@@ -388,10 +409,12 @@ public partial class ProgramH4
                 SimConnectClient.FacilityWaypointInfo? info;
                 try
                 {
+                    // No ConfigureAwait(false): the caller
+                    // continues into SpawnIcaoFlight + route
+                    // layer, which are WPF/UI-thread only.
                     info = await _simConnect
                         .RequestWaypointRoutesAsync(fix.Name)
-                        .WaitAsync(TimeSpan.FromSeconds(9), ct)
-                        .ConfigureAwait(false);
+                        .WaitAsync(TimeSpan.FromSeconds(9), ct);
                 }
                 catch (TimeoutException)
                 {
@@ -984,7 +1007,7 @@ public partial class ProgramH4
             {
                 Text = fix.Name, Foreground = Brushes.White,
                 FontWeight = FontWeights.Bold,
-                FontSize = (endpoint ? 14 : 11) / ppm,
+                FontSize = MapFontSize(endpoint ? 14 : 11),
                 Background = new SolidColorBrush(
                     Color.FromArgb(160, 8, 18, 28)),
                 IsHitTestVisible = false

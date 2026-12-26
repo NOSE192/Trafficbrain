@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 197;
+    private const int TestNumber = 198;
 
     private static SimConnectClient? _simConnect;
     // Test 173: last read-only GSX snapshot of the USER aircraft
@@ -219,6 +219,16 @@ public partial class ProgramH4
     private static double _centerX;          // world metres
     private static double _centerY;
     private static double _pixelsPerMeter = 0.05;
+
+    // Test 198: map labels live in world units (metres) under a
+    // ScaleTransform, so a constant on-screen size is
+    // screenPx / pixelsPerMeter. At world zoom (0.000025) that
+    // exceeded WPF's FontRenderingEmSize maximum (35791) and
+    // crashed layout. Clamp well below the limit; labels that
+    // would need more are LOD-hidden or simply smaller.
+    internal static double MapFontSize(double screenPx) =>
+        Math.Clamp(screenPx / Math.Max(_pixelsPerMeter, 1e-9),
+            0.1, 30000.0);
     private static bool _followAircraft = true;
     // Jon's aircraft: followed by default; manual pan turns it off,
     // double-click on the map turns it back on.
@@ -315,7 +325,7 @@ public partial class ProgramH4
             FsltlCatalog.LoadIndex(communityRoots,
                 System.IO.Path.Combine(
                     AppDomain.CurrentDomain.BaseDirectory,
-                    "fsltl-titles-cache-v197.json"));
+                    "fsltl-titles-cache-v198.json"));
             _ = System.Threading.Tasks.Task.Run(() =>
                 GsxAircraftProfiles.Load(communityRoots));
             // Test 181: door/cargo stations from the FSLTL
@@ -334,7 +344,7 @@ public partial class ProgramH4
                         AppDomain.CurrentDomain.BaseDirectory,
                         // v153: new roles (ACU/ASU/cobus/ULD/
                         // chocks) force a fresh GSX scan.
-                        "ground-vehicles-cache-v197.json")));
+                        "ground-vehicles-cache-v198.json")));
             // Test 195: invisible ParkedATC jetway helper
             // package (written locally; sim restart loads it).
             _ = System.Threading.Tasks.Task.Run(() =>
@@ -7097,7 +7107,7 @@ public partial class ProgramH4
             if (label.Tag is not (double lx, double ly)) continue;
             label.Visibility = _pixelsPerMeter < 0.0015
                 ? Visibility.Collapsed : Visibility.Visible;
-            label.FontSize = 13.0 / _pixelsPerMeter;
+            label.FontSize = MapFontSize(13.0);
             Canvas.SetLeft(label, lx + 18.0 / _pixelsPerMeter);
             Canvas.SetTop(label, ly - 8.0 / _pixelsPerMeter);
         }
@@ -7148,7 +7158,7 @@ public partial class ProgramH4
         // are clutter over the route; silhouettes stay.
         label.Visibility = _pixelsPerMeter < 0.0015
             ? Visibility.Collapsed : Visibility.Visible;
-        label.FontSize = 11.0 / _pixelsPerMeter;
+        label.FontSize = MapFontSize(11.0);
         var w = text.Length * 7.0 / _pixelsPerMeter;
         var h = 14.0 / _pixelsPerMeter;
         var off = Math.Max(wingspanM / 2, 10.0 / _pixelsPerMeter);
