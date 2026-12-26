@@ -38,12 +38,151 @@ public class AircraftManager
     public AircraftInstance Profile { get; set; } =
         AircraftInstance.DefaultA320;
     public bool RunwayOccupied { get; set; }
+    // Test 185 ATC mailbox. Program/AtcEngine writes the latest
+    // decision at 2 Hz; kinematics only reads it. When ATC is off
+    // every gate below is bypassed and the confirmed plane-
+    // awareness behaviour is exactly the old one.
+    public bool AtcControlled { get; set; }
+    public bool AtcGroundHold { get; set; }
+    public bool AtcLineUpCleared { get; set; }
+    public bool AtcTakeoffCleared { get; set; }
+    public bool AtcLandingCleared { get; set; }
+    public bool AtcGoAroundOrdered { get; set; }
+    public double? AtcSpeedCapKt { get; set; }
+    public string AtcReason { get; set; } = "";
+    // Physical custom-request overrides (surprise round):
+    // approved climb/descend/heading/speed/direct/priority/
+    // emergency now fly the aircraft, not only the strip.
+    public double? AtcTargetAltitudeFt { get; set; }
+    public double? AtcTargetHeadingDeg { get; set; }
+    public DateTime AtcHeadingUntilUtc { get; set; }
+    public double? AtcTargetSpeedKt { get; set; }
+    public DateTime AtcSpeedUntilUtc { get; set; }
+    public int? AtcSquawkOverride { get; set; }
+    public bool AtcPriority { get; set; }
+    /// Custom hold en suelo: persiste hasta ATC OFF / siguiente
+    /// salida; el tick ATC no lo sobrescribe (auditoría 185).
+    public bool AtcCustomHold { get; set; }
+
+    /// Limpia todo el buzón ATC (toggle OFF, reset, siguiente
+    /// salida): ninguna clearance/override viejo sobrevive.
+    public void ClearAtcOverrides()
+    {
+        lock (_sync)
+        {
+            AtcGroundHold = false;
+            AtcCustomHold = false;
+            AtcLineUpCleared = false;
+            AtcTakeoffCleared = false;
+            AtcLandingCleared = false;
+            AtcGoAroundOrdered = false;
+            AtcSpeedCapKt = null;
+            AtcTargetAltitudeFt = null;
+            AtcTargetHeadingDeg = null;
+            AtcTargetSpeedKt = null;
+            AtcSquawkOverride = null;
+            AtcPriority = false;
+            AtcReason = "";
+        }
+    }
+
+    public bool ApplyAtcInstruction(AtcClearanceKind action,
+        double? value, string? textValue,
+        AtcRequestKind kind = AtcRequestKind.Unknown)
+    {
+        // UI escribe, pump SimConnect lee bajo _sync: mismo lock.
+        lock (_sync)
+        {
+        var airborneEnRoute = _state is AircraftState.Climb or
+            AircraftState.Cruise or AircraftState.Airborne or
+            AircraftState.GoAround;
+        switch (action)
+        {
+            case AtcClearanceKind.Climb:
+            case AtcClearanceKind.Descend:
+                if (!value.HasValue || !airborneEnRoute)
+                    return false;
+                AtcTargetAltitudeFt = Math.Clamp(
+                    value.Value, _groundAltitudeFt + 500, 43000);
+                _targetAlt = AtcTargetAltitudeFt.Value;
+                break;
+            case AtcClearanceKind.Heading:
+                if (!value.HasValue || !airborneEnRoute)
+                    return false;
+                // Weather deviation arrives as degrees+side.
+                AtcTargetHeadingDeg = textValue is "left" or "right"
+                    ? NormalizeHeading(_currentHeading +
+                        (textValue == "right" ? value.Value
+                                              : -value.Value))
+                    : NormalizeHeading(value.Value);
+                AtcHeadingUntilUtc =
+                    DateTime.UtcNow.AddMinutes(3);
+                break;
+            case AtcClearanceKind.Speed:
+                if (!value.HasValue) return false;
+                AtcTargetSpeedKt = Math.Clamp(value.Value, 90, 320);
+                AtcSpeedCapKt = AtcTargetSpeedKt;
+                // Expira: una velocidad pedida en crucero no
+                // gobierna la siguiente salida.
+                AtcSpeedUntilUtc = DateTime.UtcNow.AddMinutes(5);
+                break;
+            case AtcClearanceKind.Direct:
+                // Directo a DWIND/base/final = salto a downwind
+                // desde donde esté: no es un direct enroute.
+                if (!airborneEnRoute ||
+                    string.IsNullOrWhiteSpace(textValue) ||
+                    textValue.Trim().ToUpperInvariant() is
+                        "DWIND" or "BASE" or "FINAL" ||
+                    _flightPlanGuidance == null ||
+                    !_flightPlanGuidance.SetActiveLegByName(
+                        textValue.Trim()))
+                    return false;
+                ActiveFlightPlanLeg = textValue.Trim()
+                    .ToUpperInvariant();
+                break;
+            case AtcClearanceKind.Hold:
+                if (_state is not (AircraftState.TaxiOut or
+                        AircraftState.TaxiIn or
+                        AircraftState.HoldingShort or
+                        AircraftState.Parked))
+                    return false;
+                AtcCustomHold = true;
+                AtcGroundHold = true;
+                break;
+            case AtcClearanceKind.Information:
+                if (kind == AtcRequestKind.Emergency ||
+                    value == 7700)
+                {
+                    AtcSquawkOverride = 7700;
+                    AtcPriority = true;
+                    GroundPriority = 0;
+                }
+                else if (kind == AtcRequestKind.Priority)
+                {
+                    AtcPriority = true;
+                    GroundPriority = Math.Min(GroundPriority, 1);
+                }
+                else return false;
+                break;
+            default:
+                return false;
+        }
+        _logger.LogInformation(
+            "🗼 {Callsign} ejecuta instrucción ATC {Action} " +
+            "{Value} {Text}", Callsign, action, value, textValue);
+        return true;
+        }
+    }
     public bool FullPattern { get; set; }
     public string OriginStand { get; set; } = "-";
     /// Arrival stand reserved for this aircraft, -1 when none.
     /// The UI owns stand bookkeeping and reads this to know who
     /// holds the stand and when it can be freed.
     public int ArrivalParkingId => _arrivalParkingId;
+    /// Exact Facility parking this aircraft was spawned/reserved
+    /// on (catalog/static), -1 when unknown. Jetway detection
+    /// must use this before any nearest-stand guess.
+    public int StandParkingId { get; set; } = -1;
     /// Assigned arrival stand pose (Facility parking), supplied
     /// by Program which owns the layout. Marshaller guidance
     /// falls back to the taxi path's final node/segment.
@@ -1358,6 +1497,26 @@ public class AircraftManager
 
     public List<TaxiNode>? GetTaxiPath()
     { lock (_sync) return _taxiPath?.ToList(); }
+    /// Current + next taxi-graph blocks for ATC ground
+    /// reservations (Test 185). Node ids come from Facility
+    /// Data; no airport-specific names are invented here.
+    public (string? Current, string? Next) GetAtcGroundBlocks()
+    {
+        lock (_sync)
+        {
+            if (_taxiPath == null || _taxiPath.Count == 0)
+                return (null, null);
+            var i = Math.Clamp(_currentWaypointIndex, 0,
+                _taxiPath.Count - 1);
+            var current = i > 0
+                ? _taxiPath[i - 1].NodeId + ">" + _taxiPath[i].NodeId
+                : _taxiPath[i].NodeId;
+            var next = i + 1 < _taxiPath.Count
+                ? _taxiPath[i].NodeId + ">" + _taxiPath[i + 1].NodeId
+                : null;
+            return (current, next);
+        }
+    }
     public List<TaxiNode>? GetLineUpPath()
     { lock (_sync) return _lineUpPath?.ToList(); }
 
@@ -1676,6 +1835,63 @@ public class AircraftManager
         _logger.LogInformation("Departure runway end: {Lat:F6}, {Lon:F6}", lat, lon);
     }
     
+    /// After a completed arrival + static turnaround, arm the
+    /// next departure from the same stand with a fresh taxi
+    /// route to the holding point. Program owns the graph and
+    /// supplies the route; kinematics/state stay here.
+    public bool PrepareNextDeparture(List<TaxiNode> taxiPath,
+        List<TaxiNode> lineUpPath)
+    {
+        lock (_sync)
+        {
+            // Solo en suelo y parado: un Complete en pista o a
+            // 2.000 ft (go-around sin patrón) no arma salida.
+            if (_state != AircraftState.Complete ||
+                taxiPath.Count < 2 ||
+                _currentSpeedKts > 1 ||
+                _currentAlt > GroundPlaneAltitudeFt + 50)
+                return false;
+            _taxiPath = taxiPath;
+            _lineUpPath = lineUpPath is { Count: >= 2 }
+                ? lineUpPath : null;
+            // Sin esto la siguiente salida despegaba desde el
+            // holding (índice viejo al final de la ruta).
+            _lineUpIndex = 1;
+            _currentWaypointIndex = 0;
+            // Plan viejo con leg DWIND mandaba a downwind a
+            // 200 ft tras despegar: fuera plan y overrides.
+            CurrentFlightPlan = null;
+            _flightPlanGuidance = null;
+            ActiveFlightPlanLeg = "-";
+            _missedApproachRejoin = false;
+            _approach = null;
+            _downwindPoint = null;
+            _basePoint = null;
+            AtcGroundHold = false;
+            AtcCustomHold = false;
+            AtcLineUpCleared = false;
+            AtcTakeoffCleared = false;
+            AtcLandingCleared = false;
+            AtcGoAroundOrdered = false;
+            AtcSpeedCapKt = null;
+            AtcTargetAltitudeFt = null;
+            AtcTargetHeadingDeg = null;
+            AtcTargetSpeedKt = null;
+            AtcSquawkOverride = null;
+            AtcPriority = false;
+            _pushbackDone = false;
+            _shutdownAtStand = false;
+            _marshallerReleased = false;
+            FullPattern = true;
+            _state = AircraftState.Parked;
+            _stateEntryTime = DateTime.UtcNow;
+            _logger.LogInformation(
+                "🗼 {Callsign} listo para siguiente salida " +
+                "({Count} nodos taxi)", Callsign, taxiPath.Count);
+            return true;
+        }
+    }
+
     public void StartTaxiOut()
     {
         lock (_sync)
@@ -2222,7 +2438,7 @@ public class AircraftManager
             _gate1000Checked = _gate500Checked = false;
             SetGear(true);
             SetFlaps(4);
-            if (_currentSpeedKts < 80) _currentSpeedKts = APPROACH_SPEED_KTS;
+            if (_currentSpeedKts < 80) _currentSpeedKts = Profile.ApproachSpeedKts;
             _state = AircraftState.FinalApproach;
             _stateEntryTime = DateTime.UtcNow;
             _logger.LogInformation("▶ State: FinalApproach to ({Lat:F6}, {Lon:F6}), hdg {Hdg:F1}",
@@ -2409,6 +2625,7 @@ public class AircraftManager
                     _yawRateDegSec = 0;
                     if (FullPattern &&
                         (DateTime.UtcNow - _stateEntryTime).TotalSeconds > 2 &&
+                        (!AtcControlled || AtcLineUpCleared) &&
                         !RunwayBusy() && LineUpPathVerified())
                     {
                         _state = AircraftState.LineUp;
@@ -2656,6 +2873,7 @@ public class AircraftManager
             if (Math.Abs(WrapAngle(_runwayHeading - _currentHeading)) < 2)
             {
                 if (RunwayBusy()) return;
+                if (AtcControlled && !AtcTakeoffCleared) return;
                 _lineUpPath = null;
                 StartTakeoff();
             }
@@ -2696,6 +2914,7 @@ public class AircraftManager
                         "✋ Holding for traffic: runway busy / arrival close");
                     return;
                 }
+                if (AtcControlled && !AtcTakeoffCleared) return;
                 StartTakeoff();
             }
             return;
@@ -2912,8 +3131,16 @@ public class AircraftManager
                                    _state, snapshot.ActiveLeg.Name);
         }
 
+        var targetVs = snapshot.TargetVerticalSpeedFpm;
+        if (AtcTargetAltitudeFt.HasValue &&
+            Math.Abs(AtcTargetAltitudeFt.Value - _currentAlt) < 100)
+            AtcTargetAltitudeFt = null;
+        if (AtcTargetAltitudeFt.HasValue)
+            targetVs = Math.Clamp(
+                (AtcTargetAltitudeFt.Value - _currentAlt) * 2.0,
+                -1800, 2200);
         _verticalSpeedFpm = Approach(
-            _verticalSpeedFpm, snapshot.TargetVerticalSpeedFpm, 500.0 * dt);
+            _verticalSpeedFpm, targetVs, 500.0 * dt);
         if (_missedApproachRejoin && _verticalSpeedFpm < 0)
             _verticalSpeedFpm = 0;
         _currentAlt += _verticalSpeedFpm / 60.0 * dt;
@@ -2925,8 +3152,12 @@ public class AircraftManager
             180.0 / Math.PI, -3.0, 13.0);
         _currentPitch = Approach(_currentPitch, targetPitch, 1.5 * dt);
 
-        MoveWithDesiredHeading(
-            snapshot.DesiredHeadingDeg, snapshot.TargetSpeedKts, dt,
+        var desiredHeading = AtcTargetHeadingDeg.HasValue &&
+                DateTime.UtcNow < AtcHeadingUntilUtc
+            ? AtcTargetHeadingDeg.Value
+            : snapshot.DesiredHeadingDeg;
+        MoveWithDesiredHeading(desiredHeading,
+            AtcTargetSpeedKt ?? snapshot.TargetSpeedKts, dt,
             onGround: false);
 
         if (snapshot.ActiveLeg.Name == "DWIND")
@@ -2982,12 +3213,16 @@ public class AircraftManager
             return;
         }
         
-        _currentSpeedKts = Approach(_currentSpeedKts, CLIMB_SPEED_KTS, 5.0 * dt);
-        _verticalSpeedFpm = 1500.0;
+        _currentSpeedKts = Approach(_currentSpeedKts,
+            AtcTargetSpeedKt ?? Math.Clamp(Profile.V2SpeedKts + 55, 120, 250), 5.0 * dt);
+        _verticalSpeedFpm = AtcTargetAltitudeFt.HasValue
+            ? Math.Clamp((AtcTargetAltitudeFt.Value - _currentAlt) * 2.0,
+                -1800, 2200)
+            : 1500.0;
         _currentAlt += _verticalSpeedFpm / 60.0 * dt;
         _currentPitch = Approach(_currentPitch, 12.0, 2.0 * dt);
 
-        var speed = CLIMB_SPEED_KTS * 0.514444;  // m/s
+        var speed = _currentSpeedKts * 0.514444;  // m/s
         var distMeters = speed * dt;
         
         var dLat = (distMeters / 111320.0) * Math.Cos(_currentHeading * Math.PI / 180.0);
@@ -3017,10 +3252,24 @@ public class AircraftManager
             return;
         }
         
-        _currentSpeedKts = Approach(_currentSpeedKts, CRUISE_SPEED_KTS, 5.0 * dt);
-        _verticalSpeedFpm = 0;
+        _currentSpeedKts = Approach(_currentSpeedKts,
+            AtcTargetSpeedKt ?? Math.Clamp(Profile.V2SpeedKts + 95, 140, 300), 5.0 * dt);
+        _verticalSpeedFpm = AtcTargetAltitudeFt.HasValue
+            ? Math.Clamp((AtcTargetAltitudeFt.Value - _currentAlt) * 2.0,
+                -1800, 2200)
+            : 0;
+        _currentAlt += _verticalSpeedFpm / 60.0 * dt;
+        // Descenso custom sin guidance no baja del suelo.
+        if (_currentAlt < GroundPlaneAltitudeFt + 500)
+            _currentAlt = GroundPlaneAltitudeFt + 500;
         _currentPitch = Approach(_currentPitch, 0, 3.0 * dt);
-        MoveAlongHeading(dt, applyWind: true);
+        if (AtcTargetHeadingDeg.HasValue &&
+            DateTime.UtcNow < AtcHeadingUntilUtc)
+            MoveWithDesiredHeading(AtcTargetHeadingDeg.Value,
+                AtcTargetSpeedKt ?? Math.Clamp(Profile.V2SpeedKts + 95, 140, 300), dt,
+                onGround: false);
+        else
+            MoveAlongHeading(dt, applyWind: true);
     }
 
     private void UpdateDownwind(double dt)
@@ -3059,7 +3308,7 @@ public class AircraftManager
             Math.Clamp(Math.Abs(downwindAltError) * 0.04, 8.0, 22.0) * dt);
         _currentPitch = Approach(_currentPitch,
             Math.Clamp(downwindAltError * 0.01, -3.0, 8.0), 2.0 * dt);
-        MoveWithDesiredHeading(desired, 180.0, dt, onGround: false);
+        MoveWithDesiredHeading(desired, Math.Clamp(Profile.ApproachSpeedKts + 45, 100, 220), dt, onGround: false);
     }
 
     private void UpdateBase(double dt)
@@ -3097,7 +3346,7 @@ public class AircraftManager
             Math.Clamp(Math.Abs(baseAltError) * 0.04, 10.0, 22.0) * dt);
         _currentPitch = Approach(_currentPitch,
             Math.Clamp(baseAltError * 0.01, -3.0, 5.0), 2.0 * dt);
-        MoveWithDesiredHeading(desired, 160.0, dt, onGround: false);
+        MoveWithDesiredHeading(desired, Math.Clamp(Profile.ApproachSpeedKts + 25, 90, 200), dt, onGround: false);
     }
 
     private void UpdateFinal(double dt)
@@ -3123,11 +3372,17 @@ public class AircraftManager
         }
         
         var bearing = Bearing(_currentLat, _currentLon, _finalPoint.Value.Lat, _finalPoint.Value.Lon);
-        MoveToward(_finalPoint.Value.Lat, _finalPoint.Value.Lon, bearing, APPROACH_SPEED_KTS, dt, onGround: false);
+        MoveToward(_finalPoint.Value.Lat, _finalPoint.Value.Lon, bearing, Profile.ApproachSpeedKts, dt, onGround: false);
     }
     
     private void UpdateFinalApproach(double dt)
     {
+        if (AtcControlled && AtcGoAroundOrdered)
+        {
+            AtcGoAroundOrdered = false;
+            StartGoAround("ATC ordered: " + AtcReason);
+            return;
+        }
         if (CurrentFlightPlan != null) ActiveFlightPlanLeg = "FINAL";
         if (!_runwayThreshold.HasValue)
         {
@@ -3867,6 +4122,17 @@ public class AircraftManager
     private void MoveWithDesiredHeading(double desiredHeading, double speedKts,
                                         double dt, bool onGround)
     {
+        // Test 185 ATC ground block reservation: progressive
+        // stop, never a snap. Plane awareness below remains the
+        // independent safety net.
+        if (onGround && AtcControlled && AtcGroundHold &&
+            _state is AircraftState.TaxiOut or AircraftState.TaxiIn)
+            speedKts = 0;
+        else if (onGround && AtcControlled &&
+                 AtcSpeedCapKt.HasValue &&
+                 _state is AircraftState.TaxiOut or
+                     AircraftState.TaxiIn)
+            speedKts = Math.Min(speedKts, AtcSpeedCapKt.Value);
         // Nose-to-nose deadlock (Test 147): two aircraft head-on
         // on one taxiway both used to stop forever. The lower
         // priority one is towed backwards ~90 m along its own
@@ -4364,6 +4630,18 @@ public class AircraftManager
             _groundPowerConnected = false;
             _shutdownAtStand = false;
             ArrivalStandPose = null;
+            AtcGroundHold = false;
+            AtcCustomHold = false;
+            AtcLineUpCleared = false;
+            AtcTakeoffCleared = false;
+            AtcLandingCleared = false;
+            AtcGoAroundOrdered = false;
+            AtcSpeedCapKt = null;
+            AtcTargetAltitudeFt = null;
+            AtcTargetHeadingDeg = null;
+            AtcTargetSpeedKt = null;
+            AtcSquawkOverride = null;
+            AtcPriority = false;
         }
 
         if (UseLiveTrafficBridge)

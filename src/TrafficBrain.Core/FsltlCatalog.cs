@@ -204,7 +204,10 @@ internal static class FsltlCatalog
         {
             IcaoType = type,
             Role = type.EndsWith("F")
-                ? AircraftRole.CargoAirliner : profile.Role
+                ? AircraftRole.CargoAirliner : profile.Role,
+            // Un carguero no lleva pasajeros aunque herede el
+            // perfil base de pasaje (B738F no son 189 pax).
+            Seats = type.EndsWith("F") ? 0 : profile.Seats
         };
     }
 
@@ -435,4 +438,105 @@ internal static class FsltlCatalog
         (string.IsNullOrWhiteSpace(airlineIcao)
             ? "ZZZZ"
             : airlineIcao.Trim().ToUpperInvariant());
+
+    // ---- Operational fleet choice (Test 185 surprise round) ----
+    // GATE/TAXI/TAKEOFF/LANDING used to be A20N/Generic forever:
+    // identity rotated airlines but the model/profile did not.
+    // Choose from titles that really exist in Jon's FSLTL install
+    // (type + airline together), weighted like a real airport
+    // (narrowbodies common, heavies rare, cargo/GA occasional),
+    // and let the caller reject candidates that do not fit the
+    // runway/stand/wind. The profile, load, identity, exact
+    // SimConnect titles and ATC wake/speeds then all describe
+    // the same aircraft.
+    public sealed record OperationalChoice(
+        AircraftInstance Instance, string[] Titles,
+        string Type, string Airline);
+
+    /// True only when the type has an explicit profile (catalog
+    /// or extra GA/biz list, cargo variant of a known base).
+    /// Unknown scanned types must not fly with an A320 profile
+    /// under another name (auditoría 185).
+    public static bool HasRealProfile(string type)
+    {
+        type = type.ToUpperInvariant();
+        if (ExtraTypes.ContainsKey(type) ||
+            AircraftProfileCatalog.All.ContainsKey(type))
+            return true;
+        var baseType = type.EndsWith("F") ? type[..^1] : type;
+        if (baseType == "B77L") baseType = "B77F";
+        return type.EndsWith("F") &&
+               AircraftProfileCatalog.All.ContainsKey(baseType);
+    }
+
+    public static OperationalChoice? ChooseOperational(
+        Random random, double sectorKm,
+        Func<AircraftInstance, bool>? fits = null,
+        int attempts = 80)
+    {
+        // Auditoría 184: sin índice escaneado NO se inventan
+        // títulos FSLTL_<tipo>_<aerolínea> (Test 179 demostró
+        // que la mayoría no existen). Sin escaneo, no hay
+        // vuelo operacional y el caller lo dice.
+        if (!IndexLoaded) return null;
+        var pool = new List<(string Type, string Airline,
+            int Weight)>();
+        foreach (var g in _installed
+                     .Where(t => t.Type.Length >= 3 &&
+                                 t.Airline.Length == 3 &&
+                                 t.Airline != "ZZZZ" &&
+                                 HasRealProfile(t.Type))
+                     .GroupBy(t => (t.Type, t.Airline)))
+            pool.Add((g.Key.Type, g.Key.Airline,
+                Math.Min(12, g.Count())));
+        if (pool.Count == 0) return null;
+
+        double TypeWeight(string type)
+        {
+            var p = TypeProfile(type);
+            return p.Role switch
+            {
+                AircraftRole.GeneralAviation => 0.35,
+                AircraftRole.CargoAirliner => 0.8,
+                _ when p.WingspanMeters >= 60 => 0.55,
+                _ when p.WingspanMeters >= 45 => 1.1,
+                _ when p.WingspanMeters <= 30 => 1.5,
+                _ => 3.2,
+            };
+        }
+
+        for (var i = 0; i < attempts; i++)
+        {
+            var total = pool.Sum(x =>
+                x.Weight * TypeWeight(x.Type));
+            var roll = random.NextDouble() * total;
+            var pick = pool[^1];
+            foreach (var x in pool)
+            {
+                roll -= x.Weight * TypeWeight(x.Type);
+                if (roll <= 0) { pick = x; break; }
+            }
+            var profile = TypeProfile(pick.Type) with
+            {
+                Airline = pick.Airline
+            };
+            var instance = new AircraftInstance(profile,
+                FlightLoad.Random(profile, random, sectorKm));
+            // Solo títulos de ESA aerolínea+tipo: si el título
+            // de aerolínea falla no debe spawnear el genérico
+            // ZZZZ manteniendo callsign/logo de la aerolínea.
+            var titles = ResolveTitles(pick.Type, pick.Airline)
+                .Where(t => !t.Contains("_ZZZZ",
+                    StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+            if (titles.Length == 0) continue;
+            var choice = new OperationalChoice(
+                instance, titles, pick.Type, pick.Airline);
+            if (fits == null || fits(instance)) return choice;
+        }
+        // Auditoría 184: si ningún candidato cabe (pista,
+        // viento, stand) se devuelve null. Antes se devolvía
+        // el primer candidato que NO cabía y spawneaba igual.
+        return null;
+    }
 }

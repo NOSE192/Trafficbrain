@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 182;
+    private const int TestNumber = 185;
 
     private static SimConnectClient? _simConnect;
     // Test 173: last read-only GSX snapshot of the USER aircraft
@@ -49,6 +49,18 @@ public partial class ProgramH4
     // fleet's own visible turnaround.
     private static GsxServiceSnapshot? _gsxSnapshot;
     private static GroundHandlingManager? _groundHandling;
+    // Test 185 ATC: pure engine + local voice. Enabled by
+    // default for Jon's small-airport-first test; toggle in the
+    // panel returns instantly to plane-awareness-only behaviour.
+    private static readonly AtcEngine _atc = new();
+    private static readonly AtcVoice _atcVoice = new();
+    private static bool _atcEnabled = true;
+    private static bool _atcVoiceEnabled = true;
+    private static readonly Dictionary<AircraftManager, DateTime>
+        _staticTurnaroundReadyUtc = new();
+    private static readonly List<string> _atcRadioLog = new();
+    private static bool _atcLearningLoaded;
+    private static DateTime _atcLearningSavedUtc = DateTime.MinValue;
     // Flight card (Test 149): shown on map click / traffic pick.
     internal static bool _flightCardVisible;
     private static readonly List<AircraftManager> _fleet = new();
@@ -261,7 +273,7 @@ public partial class ProgramH4
             FsltlCatalog.LoadIndex(communityRoots,
                 System.IO.Path.Combine(
                     AppDomain.CurrentDomain.BaseDirectory,
-                    "fsltl-titles-cache-v182.json"));
+                    "fsltl-titles-cache-v185.json"));
             _ = System.Threading.Tasks.Task.Run(() =>
                 GsxAircraftProfiles.Load(communityRoots));
             // Test 181: door/cargo stations from the FSLTL
@@ -280,7 +292,7 @@ public partial class ProgramH4
                         AppDomain.CurrentDomain.BaseDirectory,
                         // v153: new roles (ACU/ASU/cobus/ULD/
                         // chocks) force a fresh GSX scan.
-                        "ground-vehicles-cache-v182.json")));
+                        "ground-vehicles-cache-v185.json")));
             var firstManager = new AircraftManager(
                 loggerFactory.CreateLogger<AircraftManager>(), _simConnect, _nextRequestOffset);
             _nextRequestOffset += 10;
@@ -316,7 +328,11 @@ public partial class ProgramH4
                 {
                     var fleet = _fleet.ToArray();
                     for (var i = 0; i < fleet.Length; i++)
-                        fleet[i].GroundPriority = i;
+                        // Priority/emergency custom no se borra
+                        // cada frame con el índice de flota.
+                        fleet[i].GroundPriority =
+                            fleet[i].AtcSquawkOverride == 7700 ? -2
+                            : fleet[i].AtcPriority ? -1 : i;
                     // Test 176 (folded from the prepared 175
                     // audit): build each traffic snapshot once
                     // and share it. The old per-aircraft LINQ
@@ -600,9 +616,9 @@ public partial class ProgramH4
                 {
                     // RTO / emergency recovery: tow to a free
                     // suitable stand, clearing the runway.
-                    var pos = m.GetPosition();
+                    var depPos = m.GetPosition();
                     var route = AssignArrivalStand(
-                        pos.Lat, pos.Lon, m.Profile,
+                        depPos.Lat, depPos.Lon, m.Profile,
                         recovery: true);
                     if (route == null)
                     {
@@ -624,11 +640,32 @@ public partial class ProgramH4
             };
             phaseRow.Children.Add(pushbackButton);
             var fullTurnaroundButton =
-                MakeButton("🧰 FULL TURNAROUND");
+                MakeButton("⏸ TURNAROUND ESTÁTICO");
+            fullTurnaroundButton.Width = 190;
             fullTurnaroundButton.Click += (s, e) =>
             {
                 var m = _aircraftManager;
                 if (m == null || _groundHandling == null) return;
+                // Test 185 (Jon): vehicles parked for now. First
+                // click re-enables the old FULL sequence; next
+                // click parks it again and aircraft stay static
+                // for a realistic scale.
+                if (_groundHandling.StaticTurnaroundMode)
+                {
+                    _groundHandling.StaticTurnaroundMode = false;
+                    fullTurnaroundButton.Content =
+                        "🧰 FULL TURNAROUND";
+                }
+                else
+                {
+                    _groundHandling.StaticTurnaroundMode = true;
+                    fullTurnaroundButton.Content =
+                        "⏸ TURNAROUND ESTÁTICO";
+                    statusText.Text +=
+                        "\n\n⏸ Turnaround estático: sin vehículos; " +
+                        "los aviones esperan la escala real.";
+                    return;
+                }
                 var jetway = StandHasJetway(m);
                 var ok = _groundHandling.StartFullTurnaround(
                     m, jetway,
@@ -636,6 +673,7 @@ public partial class ProgramH4
                     _simPrecipState);
                 statusText.Text += ok
                     ? $"\n\n🧰 FULL TURNAROUND {m.Callsign}: " +
+                      $"jetwayStand={jetway}; " +
                       "servicios GSX/nativos en orden, deicing " +
                       "solo frío/nieve, pushback al final. " +
                       "Ground handling con referencia " +
@@ -644,6 +682,23 @@ public partial class ProgramH4
                       "debe estar Parked en gate.";
             };
             phaseRow.Children.Add(fullTurnaroundButton);
+            var jetwayTestButton =
+                MakeButton("🧰 JETWAY TEST");
+            jetwayTestButton.Click += (s, e) =>
+            {
+                var m = _aircraftManager;
+                if (m == null || _groundHandling == null)
+                {
+                    statusText.Text +=
+                        "\n\n🧰 JETWAY TEST: sin avión " +
+                        "seleccionado.";
+                    return;
+                }
+                statusText.Text += "\n\n🧰 JETWAY TEST " +
+                    _groundHandling.ToggleJetwayTest(
+                        m, StandHasJetway(m));
+            };
+            phaseRow.Children.Add(jetwayTestButton);
             phaseRow.Children.Add(new TextBlock
             {
                 Text = "Ground handling: referencia " +
@@ -667,6 +722,132 @@ public partial class ProgramH4
                     _forceFollowMe);
             };
             phaseRow.Children.Add(followMeButton);
+            // ---------------- Test 185 ATC panel ----------------
+            var atcTitle = new TextBlock
+            {
+                Text = "🗼 ATC — DEL/GND/TWR/APP/DEP/ACC",
+                FontSize = 13, FontWeight = FontWeights.Bold,
+                Foreground = UiAccent,
+                Margin = new Thickness(0, 12, 0, 4)
+            };
+            var atcStatusText = new TextBlock
+            {
+                Text = "ATC listo: prueba primero en aeropuerto " +
+                       "pequeño y escala a hubs.",
+                TextWrapping = TextWrapping.Wrap, FontSize = 11,
+                Foreground = UiMuted,
+                Margin = new Thickness(0, 0, 0, 6)
+            };
+            var atcToggleButton = MakeButton("🗼 ATC ON");
+            atcToggleButton.Width = 110;
+            var atcVoiceButton = MakeButton("🔊 VOZ ATC ON");
+            atcVoiceButton.Width = 130;
+            atcToggleButton.Click += (s2, e2) =>
+            {
+                _atcEnabled = !_atcEnabled;
+                _atc.Enabled = _atcEnabled;
+                atcToggleButton.Content =
+                    _atcEnabled ? "🗼 ATC ON" : "🗼 ATC OFF";
+                foreach (var m in _fleet)
+                {
+                    m.AtcControlled = _atcEnabled;
+                    if (!_atcEnabled) m.ClearAtcOverrides();
+                }
+                atcStatusText.Text = _atcEnabled
+                    ? "ATC activo: strips, secuencia y separación anticipada."
+                    : "ATC OFF: solo plane awareness, como antes.";
+                Log.Information("🗼 ATC {State}",
+                    _atcEnabled ? "ON" : "OFF");
+            };
+            atcVoiceButton.Click += (s2, e2) =>
+            {
+                _atcVoiceEnabled = !_atcVoiceEnabled;
+                _atcVoice.Enabled = _atcVoiceEnabled;
+                atcVoiceButton.Content = _atcVoiceEnabled
+                    ? "🔊 VOZ ATC ON" : "🔇 VOZ ATC OFF";
+            };
+            var atcRequestBox = new TextBox
+            {
+                Text = "request pushback", Width = 230,
+                Margin = new Thickness(0, 0, 6, 6)
+            };
+            var atcRequestButton = MakeButton("🎙 REQUEST");
+            atcRequestButton.Width = 105;
+            var atcStripsText = new TextBox
+            {
+                Text = "Strips ATC…", IsReadOnly = true,
+                Height = 150, Width = 360,
+                FontFamily = new FontFamily("Consolas"),
+                FontSize = 10, TextWrapping = TextWrapping.NoWrap,
+                VerticalScrollBarVisibility =
+                    ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility =
+                    ScrollBarVisibility.Auto,
+                Margin = new Thickness(0, 0, 0, 6)
+            };
+            var atcRadioText = new TextBox
+            {
+                Text = "Radio ATC…", IsReadOnly = true,
+                Height = 130, Width = 360,
+                FontFamily = new FontFamily("Consolas"),
+                FontSize = 10, TextWrapping = TextWrapping.Wrap,
+                VerticalScrollBarVisibility =
+                    ScrollBarVisibility.Auto,
+                Margin = new Thickness(0, 0, 0, 6)
+            };
+            atcRequestButton.Click += (s2, e2) =>
+            {
+                var m = _aircraftManager;
+                if (m == null) return;
+                ConfigureAtcAirport();
+                var decision = _atc.HandleCustomRequest(
+                    DateTime.UtcNow, AtcSnapshotFor(m),
+                    atcRequestBox.Text);
+                atcStatusText.Text =
+                    (decision.Approved ? "✅ " : "⛔ ") +
+                    decision.Response + "  [" + decision.Reason + "]";
+                Log.Information("🎙 Custom request {Callsign}: " +
+                    "{Request} -> {Response} ({Reason})",
+                    m.Callsign, atcRequestBox.Text,
+                    decision.Response, decision.Reason);
+                if (!decision.Approved) return;
+                switch (decision.Action)
+                {
+                    case AtcClearanceKind.Pushback:
+                    case AtcClearanceKind.Taxi:
+                        if (m.GetState() ==
+                            AircraftManager.AircraftState.Parked)
+                            m.StartTaxiOut();
+                        else
+                            atcStatusText.Text +=
+                                " (sin efecto físico: la siguiente" +
+                                " salida se arma al terminar la" +
+                                " escala estática)";
+                        break;
+                    case AtcClearanceKind.LineUp:
+                        m.AtcLineUpCleared = true;
+                        break;
+                    case AtcClearanceKind.Speed:
+                        m.ApplyAtcInstruction(decision.Action,
+                            decision.Value, decision.TextValue,
+                            decision.Kind);
+                        break;
+                    case AtcClearanceKind.GoAround:
+                        m.StartGoAround("custom request");
+                        break;
+                    default:
+                        if (!m.ApplyAtcInstruction(decision.Action,
+                                decision.Value, decision.TextValue,
+                                decision.Kind))
+                            atcStatusText.Text +=
+                                " (aprobado en radio; sin efecto " +
+                                "físico en este estado)";
+                        break;
+                }
+            };
+            phaseRow.Children.Add(atcToggleButton);
+            phaseRow.Children.Add(atcVoiceButton);
+
             foreach (var level in new[] { 1, 2, 3 })
             {
                 var emergButton = MakeButton($"🚒 EMERG {level}");
@@ -1072,6 +1253,14 @@ public partial class ProgramH4
             leftPanel.Children.Add(catalogAirlineScroll);
             leftPanel.Children.Add(catalogVariantTitle);
             leftPanel.Children.Add(catalogVariantScroll);
+            leftPanel.Children.Add(atcTitle);
+            leftPanel.Children.Add(atcStatusText);
+            var atcRequestRow = new WrapPanel();
+            atcRequestRow.Children.Add(atcRequestBox);
+            atcRequestRow.Children.Add(atcRequestButton);
+            leftPanel.Children.Add(atcRequestRow);
+            leftPanel.Children.Add(atcStripsText);
+            leftPanel.Children.Add(atcRadioText);
 
             leftPanel.Children.Add(phaseRow);
             leftPanel.Children.Add(controlRow);
@@ -2069,8 +2258,11 @@ public partial class ProgramH4
                     RefreshCatalogButtons();
                     return;
                 }
-                spawned.OriginStand =
-                    StandAllocator.Describe(chosen);
+                spawned.OriginStand = StandNameOf(chosen);
+                spawned.StandParkingId = chosen.ParkingId;
+                spawned.ArrivalStandPose =
+                    (chosen.Latitude, chosen.Longitude,
+                     chosen.Heading);
                 ReserveStand(spawned, chosen, atStand: true);
                 RefreshCatalogButtons();
                 catalogStatus.Text =
@@ -2158,12 +2350,88 @@ public partial class ProgramH4
                 Click(patternButton);
                 ScheduleStart(() => Click(patternButton), 45);
             };
-            AircraftManager NewFleetManager()
+            // Any installed FSLTL type/airline can fly the
+            // operational tests now, not only A20N/Generic.
+            // Candidates that do not fit this runway/wind/stands
+            // are rejected before identity/title are reserved.
+            FsltlCatalog.OperationalChoice? ChooseFlight(
+                double sectorKm, bool landing = false,
+                bool needsStand = true)
+            {
+                // Foto pura de la cabecera activa: evaluar
+                // candidatos NUNCA cambia la configuración ni
+                // manda go-around a tráfico real (auditoría 185).
+                if (!_activeRunway.HasValue && _runwayEnds.Count > 0)
+                    SelectRunwayInUse(new AircraftInstance(
+                        AircraftTypeProfile.A320Neo,
+                        FlightLoad.Random(
+                            AircraftTypeProfile.A320Neo,
+                            new Random(), sectorKm)));
+                var rwySnap = _activeRunway;
+                var choice = FsltlCatalog.ChooseOperational(
+                    new Random(), sectorKm, inst =>
+                    {
+                        if (!rwySnap.HasValue) return false;
+                        var rwy = rwySnap.Value;
+                        var lengthM = rwy.Length > 6000
+                            ? rwy.Length * 0.3048 : rwy.Length;
+                        var required = (landing
+                            ? inst.RequiredLandingDistanceMeters
+                            : inst.RequiredTakeoffDistanceMeters)
+                            * 1.15;
+                        if (lengthM < required) return false;
+                        var windDir = _simEnvReceived
+                            ? _simWindDirectionDeg : 270;
+                        var windKt = _simEnvReceived
+                            ? _simWindVelocityKt : 0;
+                        var rel = (windDir - rwy.Heading) *
+                                  Math.PI / 180.0;
+                        if (-windKt * Math.Cos(rel) >
+                                inst.Type.MaxTailwindKts ||
+                            Math.Abs(windKt * Math.Sin(rel)) >
+                                inst.Type.MaxCrosswindKts)
+                            return false;
+                        return !needsStand || _parkings == null ||
+                            StandAllocator.RankedStands(
+                                _parkings, inst,
+                                _occupiedParkingIds).Any();
+                    });
+                if (choice != null)
+                {
+                    Log.Information(
+                        "✈ Vuelo operacional {Type}/{Airline} " +
+                        "título {Title}: {Sheet}",
+                        choice.Type, choice.Airline,
+                        choice.Titles[0],
+                        choice.Instance.LoadSheet());
+                    return choice;
+                }
+                // Sin índice FSLTL escaneado o sin candidato que
+                // quepa: no se inventa avión/título. El caller
+                // lo dice y no spawnea.
+                Log.Warning("✈ Sin vuelo operacional: índice " +
+                    "FSLTL no escaneado o ningún tipo cabe en " +
+                    "pista/viento/stands de este aeropuerto.");
+                statusText.Text += "\n\n✈ Sin avión FSLTL " +
+                    "compatible (índice sin escanear o ninguno " +
+                    "cabe en pista/viento/stand). No spawneo " +
+                    "un sustituto inventado.";
+                return null;
+            }
+
+            AircraftManager NewFleetManager(
+                FsltlCatalog.OperationalChoice? choice = null)
             {
                 var manager = new AircraftManager(
                     loggerFactory.CreateLogger<AircraftManager>(),
                     _simConnect, _nextRequestOffset);
                 _nextRequestOffset += 10;
+                if (choice != null)
+                {
+                    manager.Profile = choice.Instance;
+                    manager.ExactSpawnTitles = choice.Titles;
+                    manager.ExactSpawnTitle = choice.Titles[0];
+                }
                 manager.Identity = _codeEngine.Reserve(manager.Profile.Type);
                 manager.Callsign = manager.Identity.Callsign;
                 Log.Information("🪪 Identidad {Identity}", manager.Identity.Summary);
@@ -2192,10 +2460,9 @@ public partial class ProgramH4
                 // This flight's aircraft and load: every GATE->GATE
                 // weighs different, so VR, VAPP, acceleration, climb
                 // and gust response differ too.
-                var aircraft = new AircraftInstance(
-                    AircraftTypeProfile.A320Neo,
-                    FlightLoad.Random(AircraftTypeProfile.A320Neo,
-                                      new Random(), sectorKm: 300));
+                var choice = ChooseFlight(300);
+                if (choice == null) return;
+                var aircraft = choice.Instance;
                 Log.Information("🧾 Load sheet: {Sheet}", aircraft.LoadSheet());
                 // Runway in use chosen by the airport, not the user:
                 // wind into the nose, crosswind/tailwind within the
@@ -2276,9 +2543,8 @@ public partial class ProgramH4
                 var heading = Bearing(path[0].Latitude, path[0].Longitude,
                                       path[Math.Min(2, path.Count - 1)].Latitude,
                                       path[Math.Min(2, path.Count - 1)].Longitude);
-                var m = NewFleetManager();
+                var m = NewFleetManager(choice);
                 m.FullPattern = true;
-                m.Profile = aircraft;
                 ReserveStand(m, stand, atStand: true);
                 m.RunwayExitProvider = (lat, lon, heading) =>
                     FindRunwayExitRoute(lat, lon, heading, aircraft);
@@ -2398,10 +2664,9 @@ public partial class ProgramH4
             {
                 if (_taxiGraph == null || _aircraftManager == null) return;
 
-                var aircraft = new AircraftInstance(
-                    AircraftTypeProfile.A320Neo,
-                    FlightLoad.Random(AircraftTypeProfile.A320Neo,
-                                      new Random(), sectorKm: 300));
+                var choice = ChooseFlight(300);
+                if (choice == null) return;
+                var aircraft = choice.Instance;
                 Log.Information("🧾 Load sheet: {Sheet}", aircraft.LoadSheet());
                 var taxiRwy = SelectRunwayInUse(aircraft);
                 var route = FindTestTaxiRoute(_taxiGraph, aircraft, taxiRwy.Lat, taxiRwy.Lon, taxiRwy.Heading);
@@ -2420,8 +2685,7 @@ public partial class ProgramH4
                 Log.Information("TAXI: {Start} ({StartType}) -> {End} ({EndType}), {Count} nodes",
                     startNode.NodeId, startNode.NodeType, endNode.NodeId, endNode.NodeType, path.Count);
 
-                var m = NewFleetManager();
-                m.Profile = aircraft;
+                var m = NewFleetManager(choice);
                 ReserveStand(m, stand, atStand: true);
                 m.OriginStand = stand == null
                     ? startNode.NodeId
@@ -2448,7 +2712,9 @@ public partial class ProgramH4
                     return;
                 }
 
-                var rwy = SelectRunwayInUse(new AircraftInstance(AircraftTypeProfile.A320Neo, FlightLoad.Random(AircraftTypeProfile.A320Neo,new Random(),300)));
+                var choice = ChooseFlight(600, needsStand: false);
+                if (choice == null) return;
+                var rwy = SelectRunwayInUse(choice.Instance);
                 // Queue the spawn itself while the runway is busy:
                 // spawning first and holding meant the second
                 // aircraft sat ON the threshold, stacked on the
@@ -2486,7 +2752,7 @@ public partial class ProgramH4
                 Log.Information("TAKEOFF: runway {Name}, spawn {Lat:F6}, {Lon:F6}, hdg {Hdg:F1}",
                     rwy.Name, spawnLat, spawnLon, rwy.Heading);
 
-                var m = NewFleetManager();
+                var m = NewFleetManager(choice);
                 m.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading, rwy.Length, rwy.ThrElevFt, rwy.FarElevFt);
                 CentreMapOn(spawnLat, spawnLon, pixelsPerMeter: 0.08);
                 m.SpawnAtParking(spawnLat, spawnLon, rwy.Heading);
@@ -2521,21 +2787,27 @@ public partial class ProgramH4
                     return;
                 }
 
-                var rwy = SelectRunwayInUse(new AircraftInstance(AircraftTypeProfile.A320Neo, FlightLoad.Random(AircraftTypeProfile.A320Neo,new Random(),300)));
+                var choice = ChooseFlight(800, landing: true,
+                    needsStand: false);
+                if (choice == null) return;
+                var aircraft = choice.Instance;
+                var rwy = SelectRunwayInUse(aircraft);
                 var arrivalsAhead = ArrivalsAhead();
                 var finalDistanceM = 5000 + arrivalsAhead * 2500.0;
                 var (spawnLat, spawnLon) = OffsetMeters(rwy.Lat, rwy.Lon, rwy.Heading, -finalDistanceM);
-                var spawnAltFt = rwy.ThrElevFt + AircraftTypeProfile.A320Neo.WheelThresholdCrossingHeightFt +
+                var spawnAltFt = rwy.ThrElevFt + aircraft.Type.WheelThresholdCrossingHeightFt +
                                  finalDistanceM * Math.Tan(3.0 * Math.PI / 180.0) * 3.28084;
 
                 Log.Information("LANDING: runway {Name}, spawn {Lat:F6}, {Lon:F6}, alt {Alt:F0} ft, hdg {Hdg:F1}",
                     rwy.Name, spawnLat, spawnLon, spawnAltFt, rwy.Heading);
 
-                var m = NewFleetManager();
+                var m = NewFleetManager(choice);
                 m.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading, rwy.Length, rwy.ThrElevFt, rwy.FarElevFt);
                 CentreMapOn(spawnLat, spawnLon, pixelsPerMeter: 0.03);
                 m.Spawn(spawnLat, spawnLon, rwy.Heading,
-                        spawnAltFt, onGround: false, speedKts: 140);
+                        spawnAltFt, onGround: false,
+                        speedKts: (int)Math.Min(195,
+                            aircraft.ApproachSpeedKts + 12));
 
                 BeginPhase(Phase.Landing,
                     $"LANDING Phase: {m.Callsign} runway {rwy.Name}, {finalDistanceM / 1000:F1} km final");
@@ -2553,10 +2825,9 @@ public partial class ProgramH4
                     statusText.Text += "\n\nNo runways from MSFS yet; wait for the facility layout.";
                     return;
                 }
-                var aircraft = new AircraftInstance(
-                    AircraftTypeProfile.A320Neo,
-                    FlightLoad.Random(AircraftTypeProfile.A320Neo,
-                                      new Random(), 800));
+                var choice = ChooseFlight(800, landing: true);
+                if (choice == null) return;
+                var aircraft = choice.Instance;
                 var rwy = SelectRunwayInUse(aircraft);
                 // Queue behind arrivals already on final instead of
                 // spawning stacked on the same point.
@@ -2566,8 +2837,7 @@ public partial class ProgramH4
                     rwy.Lat, rwy.Lon, rwy.Heading, -finalDistanceM);
                 var spawnAltFt = rwy.ThrElevFt + aircraft.Type.WheelThresholdCrossingHeightFt +
                     finalDistanceM * Math.Tan(3.0 * Math.PI / 180.0) * 3.28084;
-                var m = NewFleetManager();
-                m.Profile = aircraft;
+                var m = NewFleetManager(choice);
                 m.FullPattern = true;
                 m.RunwayExitProvider = (lat, lon, heading) =>
                     FindRunwayExitRoute(lat, lon, heading, aircraft);
@@ -2580,7 +2850,7 @@ public partial class ProgramH4
                 m.SetRunwayAxis(rwy.Lat, rwy.Lon, rwy.Heading, rwy.Length, rwy.ThrElevFt, rwy.FarElevFt);
                 CentreMapOn(spawnLat, spawnLon, pixelsPerMeter: 0.03);
                 m.Spawn(spawnLat, spawnLon, rwy.Heading,
-                        spawnAltFt, onGround: false, speedKts: 160);
+                        spawnAltFt, onGround: false, speedKts: (int)Math.Min(195, aircraft.ApproachSpeedKts + 18));
                 BeginPhase(Phase.Pattern,
                     $"LANDING→GATE: RWY {RunwayDesignator(rwy)} → land → exit → await → stand");
                 ScheduleStart(() =>
@@ -2746,6 +3016,7 @@ public partial class ProgramH4
 
             var profileTick = 0;
             var gsxUiTick = 0;
+            var atcTick = 0;
             kinematicTimer.Tick += (s, e) =>
             {
                 // Test 173: real GSX counters/states of Jon's own
@@ -2797,6 +3068,264 @@ public partial class ProgramH4
                         var cross = east * Math.Cos(hdgRad) - north * Math.Sin(hdgRad);
                         return along > -100 && along < 4000 && Math.Abs(cross) < 60;
                     });
+                }
+
+
+                // Test 185 ATC at 2 Hz on the UI timer: snapshot,
+                // strips/decisions, radio text + local voice. The
+                // SimConnect pump and kinematics are untouched.
+                if (++atcTick % 15 == 0)
+                {
+                    // Completed arrival + static scale elapsed:
+                    // arm its next departure from the same stand
+                    // (fresh route to holding + line-up), then
+                    // ATC clearance/taxi proceeds normally.
+                    if (_atcEnabled && _taxiGraph != null &&
+                        _activeRunway.HasValue)
+                        foreach (var m in _fleet.ToArray())
+                        {
+                            var ready =
+                                StaticTurnaroundReadyUtc(m);
+                            if (!ready.HasValue ||
+                                ready.Value > DateTime.UtcNow)
+                                continue;
+                            var depPos = m.GetPosition();
+                            var start = _taxiGraph.Nodes
+                                .OrderBy(n =>
+                                    PreparedTaxiGraph.DistanceMeters(
+                                        depPos.Lat, depPos.Lon,
+                                        n.Latitude, n.Longitude))
+                                .FirstOrDefault();
+                            var hold = _taxiGraph.Nodes
+                                .Where(n => n.NodeType == "HSND")
+                                .OrderBy(n =>
+                                    PreparedTaxiGraph.DistanceMeters(
+                                        _activeRunway.Value.Lat,
+                                        _activeRunway.Value.Lon,
+                                        n.Latitude, n.Longitude))
+                                .FirstOrDefault();
+                            if (start == null || hold == null)
+                                continue;
+                            // Nodo inicial lejos = taxi desde
+                            // otro sitio: no armar salida.
+                            if (PreparedTaxiGraph.DistanceMeters(
+                                    depPos.Lat, depPos.Lon,
+                                    start.Latitude,
+                                    start.Longitude) > 150)
+                                continue;
+                            var path = _taxiGraph.FindPathNodes(
+                                start.NodeId, hold.NodeId);
+                            if (path == null || path.Count < 2)
+                                continue;
+                            // La ruta no puede cruzar la pista
+                            // activa rodando (regla taxi Jon).
+                            if (CountRunwayCrossings(path) > 0)
+                            {
+                                Log.Warning("🗼 Siguiente salida " +
+                                    "{Callsign}: ruta cruza pista, " +
+                                    "no se arma", m.Callsign);
+                                continue;
+                            }
+                            var lineUp = BuildLineUpRoute(path,
+                                _activeRunway.Value, m.Profile);
+                            if (lineUp.Decision.Reason ==
+                                    "sin entrada" ||
+                                lineUp.Route.Count < 2)
+                            {
+                                // No consumir el ready: se
+                                // reintenta, no queda bloqueando
+                                // el holding para siempre.
+                                Log.Warning("🗼 Siguiente salida " +
+                                    "{Callsign}: sin entrada a " +
+                                    "pista fiable, no se arma",
+                                    m.Callsign);
+                                continue;
+                            }
+                            m.SetRunwayAxis(
+                                _activeRunway.Value.Lat,
+                                _activeRunway.Value.Lon,
+                                _activeRunway.Value.Heading,
+                                _activeRunway.Value.Length,
+                                _activeRunway.Value.ThrElevFt,
+                                _activeRunway.Value.FarElevFt);
+                            if (m.PrepareNextDeparture(
+                                    path, lineUp.Route))
+                            {
+                                _staticTurnaroundReadyUtc
+                                    .Remove(m);
+                                ScheduleStart(
+                                    () => m.StartTaxiOut(),
+                                    manager: m);
+                            }
+                        }
+                    ConfigureAtcAirport();
+                    var snapshots = _fleet
+                        .Select(AtcSnapshotFor).ToList();
+                    // External sim traffic + Jon are ATC
+                    // obstacles/strips: a real aircraft on the
+                    // runway or final protects the sequence,
+                    // even though TrafficBrain does not fly it.
+                    var fleetCalls = _fleet.Select(m =>
+                            m.Callsign).ToHashSet(
+                            StringComparer.OrdinalIgnoreCase);
+                    List<(SimConnectClient.SimTrafficInfo Info,
+                        DateTime Seen)> external;
+                    lock (_simTraffic)
+                        external = _simTraffic.Values.ToList();
+                    foreach (var (info, seen) in external)
+                    {
+                        if ((DateTime.UtcNow - seen)
+                                .TotalSeconds > 15 ||
+                            fleetCalls.Contains(info.Callsign))
+                            continue;
+                        var dist = _activeRunway.HasValue
+                            ? PreparedTaxiGraph.DistanceMeters(
+                                info.Latitude, info.Longitude,
+                                _activeRunway.Value.Lat,
+                                _activeRunway.Value.Lon)
+                            : double.MaxValue;
+                        if (dist > 30000) continue;
+                        // Sobre la pista = ocupante aunque vaya
+                        // a 0-35 kt (antes Parked/TaxiOut y no
+                        // protegía separación). Caja sobre el
+                        // eje de la cabecera activa.
+                        var onRunway = false;
+                        if (info.OnGround &&
+                            _activeRunway.HasValue)
+                        {
+                            var ar = _activeRunway.Value;
+                            var east = (info.Longitude - ar.Lon) *
+                                111320.0 * Math.Cos(
+                                    ar.Lat * Math.PI / 180.0);
+                            var north = (info.Latitude - ar.Lat) *
+                                        111320.0;
+                            var hr = ar.Heading * Math.PI / 180.0;
+                            var along = east * Math.Sin(hr) +
+                                        north * Math.Cos(hr);
+                            var cross = east * Math.Cos(hr) -
+                                        north * Math.Sin(hr);
+                            var lenM = ar.Length > 6000
+                                ? ar.Length * 0.3048 : ar.Length;
+                            onRunway = along > -100 &&
+                                along < lenM + 100 &&
+                                Math.Abs(cross) < 45;
+                        }
+                        var extState = onRunway
+                            ? AircraftManager.AircraftState.Rollout
+                            : info.OnGround
+                            ? info.GroundSpeedKt > 35
+                                ? AircraftManager.AircraftState.Rollout
+                                : info.GroundSpeedKt > 3
+                                    ? AircraftManager.AircraftState.TaxiOut
+                                    : AircraftManager.AircraftState.Parked
+                            : dist < 14000
+                                ? AircraftManager.AircraftState.FinalApproach
+                                : AircraftManager.AircraftState.Cruise;
+                        var type = info.Title.Split(
+                                new[] { ' ', '_', '-' },
+                                StringSplitOptions.RemoveEmptyEntries)
+                            .FirstOrDefault(t => t.Length is >= 3
+                                and <= 5 && t.All(char.IsLetterOrDigit)
+                                && t != "FSLTL") ?? "UNK";
+                        var eta = extState ==
+                                AircraftManager.AircraftState.FinalApproach
+                            ? dist / Math.Max(35,
+                                info.GroundSpeedKt * 0.514444)
+                            : (double?)null;
+                        snapshots.Add(new AtcFlightSnapshot(
+                            "EXT|" + info.ObjectId,
+                            string.IsNullOrWhiteSpace(info.Callsign)
+                                ? "EXT" + info.ObjectId
+                                : info.Callsign,
+                            info.Callsign, "", type.ToUpperInvariant(),
+                            AircraftProfileCatalog.GetOrDefault(type)
+                                .WakeCategory,
+                            extState, info.Latitude, info.Longitude,
+                            info.AltitudeFt, info.GroundSpeedKt,
+                            info.HeadingDeg, _airportIdent,
+                            _airportIdent, "external", info.Squawk,
+                            dist, eta, null, null, 500, null,
+                            Emergency: info.Squawk == 7700,
+                            External: true));
+                    }
+                    if (_userPosition.HasValue &&
+                        _activeRunway.HasValue &&
+                        UserOnRunway(_activeRunway.Value))
+                        snapshots.Add(new AtcFlightSnapshot(
+                            "USER|JON", "JON", "Jon", "", "USER",
+                            'M',
+                            AircraftManager.AircraftState.Rollout,
+                            _userPosition.Value.Lat,
+                            _userPosition.Value.Lon,
+                            _groundAltitudeFt, 0, 0,
+                            _airportIdent, _airportIdent, "user",
+                            7000, 0, null, null, null, 0, null,
+                            UserAircraft: true));
+                    var result = _atc.Tick(DateTime.UtcNow,
+                        snapshots);
+                    foreach (var d in result.Decisions)
+                    {
+                        var m = _fleet.FirstOrDefault(x =>
+                            AtcKey(x) == d.Key);
+                        if (m == null) continue;
+                        m.AtcControlled = _atcEnabled;
+                        m.AtcGroundHold = d.GroundHold ||
+                                          m.AtcCustomHold;
+                        m.AtcLineUpCleared = d.LineUpCleared;
+                        m.AtcTakeoffCleared = d.TakeoffCleared;
+                        m.AtcLandingCleared = d.LandingCleared;
+                        if (d.GoAroundOrdered)
+                            m.AtcGoAroundOrdered = true;
+                        if (m.AtcTargetSpeedKt.HasValue &&
+                            DateTime.UtcNow > m.AtcSpeedUntilUtc)
+                            m.AtcTargetSpeedKt = null;
+                        // Speed custom no lo pisa el cap del tick.
+                        m.AtcSpeedCapKt = m.AtcTargetSpeedKt ??
+                                          d.SpeedCapKt;
+                        m.AtcReason = d.Reason;
+                    }
+                    if (result.Transmissions.Count > 0)
+                    {
+                        foreach (var t in result.Transmissions)
+                        {
+                            _atcRadioLog.Add(t.Display);
+                            Log.Information("🗼 {Transmission}",
+                                t.Display);
+                        }
+                        while (_atcRadioLog.Count > 80)
+                            _atcRadioLog.RemoveAt(0);
+                        _atcVoice.Enqueue(result.Transmissions);
+                        atcRadioText.Text = string.Join("\n",
+                            _atcRadioLog.TakeLast(28));
+                        atcRadioText.ScrollToEnd();
+                    }
+                    if (DateTime.UtcNow - _atcLearningSavedUtc >
+                        TimeSpan.FromSeconds(30))
+                    {
+                        _atcLearningSavedUtc = DateTime.UtcNow;
+                        try
+                        {
+                            var dir = System.IO.Path.Combine(
+                                Environment.GetFolderPath(
+                                    Environment.SpecialFolder
+                                        .LocalApplicationData),
+                                "TrafficBrain");
+                            System.IO.Directory.CreateDirectory(dir);
+                            System.IO.File.WriteAllText(
+                                System.IO.Path.Combine(dir,
+                                    "atc-learning.json"),
+                                _atc.ExportLearningJson());
+                        }
+                        catch { /* learning is best-effort local */ }
+                    }
+                    atcStatusText.Text = result.Summary + " · " +
+                        _atcVoice.LastStatus;
+                    atcStripsText.Text = result.Strips.Count == 0
+                        ? "Sin strips: spawnea un avión."
+                        : string.Join("\n", result.Strips
+                            .OrderBy(x => x.Position)
+                            .ThenBy(x => x.Sequence)
+                            .Select(x => x.Display));
                 }
 
                 if (!_paused)
@@ -4192,6 +4721,134 @@ public partial class ProgramH4
         return cur;
     }
 
+
+    // ---------------- Test 185 ATC helpers ----------------
+    private static string AtcKey(AircraftManager m) =>
+        m.Callsign + "|" + (m.Identity?.Registration ?? "");
+
+    private static void ConfigureAtcAirport()
+    {
+        if (!_atcLearningLoaded)
+        {
+            _atcLearningLoaded = true;
+            try
+            {
+                var path = System.IO.Path.Combine(
+                    Environment.GetFolderPath(
+                        Environment.SpecialFolder.LocalApplicationData),
+                    "TrafficBrain", "atc-learning.json");
+                if (System.IO.File.Exists(path))
+                    _atc.ImportLearningJson(
+                        System.IO.File.ReadAllText(path));
+            }
+            catch { /* priors remain if file is unreadable */ }
+        }
+        var rwy = _activeRunway ??
+            (_runwayEnds.Count > 0 ? _runwayEnds[0] : default);
+        _atc.Enabled = _atcEnabled;
+        _atc.ConfigureAirport(new AtcAirportSnapshot(
+            _airportIdent, _airportName,
+            rwy.Name == null ? "" : RunwayDesignator(rwy),
+            _runwayEnds.Count, _parkings?.Count ?? 0,
+            _taxiEdges?.Count ?? 0,
+            _simWindDirectionDeg, _simWindVelocityKt,
+            _simEnvReceived ? _simQnhHpa : 1013,
+            _simEnvReceived ? _simVisibilityMeters : 10000,
+            _simTemperatureC));
+    }
+
+    private static DateTime? StaticTurnaroundReadyUtc(
+        AircraftManager m)
+    {
+        if (_groundHandling?.StaticTurnaroundMode != true)
+            return null;
+        if (m.GetState() !=
+                AircraftManager.AircraftState.Complete ||
+            !m.MarshallerReleased)
+            return null;
+        // Solo en su stand asignado y parado: un Complete en
+        // pista o en el aire no tiene escala ni siguiente
+        // salida (auditoría 185).
+        var pose = m.ArrivalStandPose;
+        var posNow = m.GetCurrentPosition();
+        if (!pose.HasValue || !posNow.HasValue ||
+            m.GetSpeedKts() > 1 ||
+            PreparedTaxiGraph.DistanceMeters(
+                posNow.Value.Lat, posNow.Value.Lon,
+                pose.Value.Lat, pose.Value.Lon) > 80)
+            return null;
+        if (_staticTurnaroundReadyUtc.TryGetValue(m, out var ready))
+            return ready;
+        // Realistic static scale by size/load, deterministic per
+        // flight so the strip does not jump between ticks.
+        var seats = m.Profile.Type.Seats;
+        var pax = m.Profile.Load.Passengers;
+        var minutes = seats >= 350 ? 85
+            : seats >= 220 ? 65
+            : seats >= 120 ? 48
+            : seats > 0 ? 38 : 70;
+        minutes += Math.Clamp(pax / 25, 0, 8);
+        var hash = Math.Abs(m.Callsign.Aggregate(11,
+            (a, c) => a * 31 + c));
+        minutes += hash % 11 - 5;
+        ready = DateTime.UtcNow.AddMinutes(minutes);
+        _staticTurnaroundReadyUtc[m] = ready;
+        Log.Information(
+            "⏸ Turnaround estático {Callsign}: escala real " +
+            "{Minutes} min, listo {Ready:HH:mm}Z, sin vehículos",
+            m.Callsign, minutes, ready);
+        return ready;
+    }
+
+    private static AtcFlightSnapshot AtcSnapshotFor(
+        AircraftManager m)
+    {
+        var pos = m.GetCurrentPosition();
+        var state = m.GetState();
+        double? distance = null;
+        double? eta = null;
+        var rwy = _activeRunway ??
+            (_runwayEnds.Count > 0 ? _runwayEnds[0] : default);
+        if (pos.HasValue && rwy.Name != null &&
+            state is AircraftManager.AircraftState.FinalApproach or
+                AircraftManager.AircraftState.Final or
+                AircraftManager.AircraftState.Base or
+                AircraftManager.AircraftState.Downwind)
+        {
+            distance = PreparedTaxiGraph.DistanceMeters(
+                pos.Value.Lat, pos.Value.Lon, rwy.Lat, rwy.Lon);
+            // Circuit legs fly farther than the straight line.
+            var pathM = distance.Value + state switch
+            {
+                AircraftManager.AircraftState.Downwind => 9000,
+                AircraftManager.AircraftState.Base => 4500,
+                _ => 0,
+            };
+            // GetSpeedKts ya es velocidad sobre el suelo de la
+            // cinemática: restar el viento otra vez falseaba
+            // el ETA (pesimista con viento de cara).
+            var groundKt = Math.Max(55, m.GetSpeedKts());
+            eta = pathM / (groundKt * 0.514444);
+        }
+        var blocks = m.GetAtcGroundBlocks();
+        var wake = AircraftProfileCatalog
+            .GetOrDefault(m.Profile.Type.IcaoType).WakeCategory;
+        return new AtcFlightSnapshot(
+            AtcKey(m), m.Callsign,
+            m.Identity?.RadioCallsign ?? m.Callsign,
+            m.Identity?.AirlineIcao ?? "",
+            m.Profile.Type.IcaoType, wake, state,
+            pos?.Lat ?? 0, pos?.Lon ?? 0, m.GetAltitudeFt(),
+            m.GetSpeedKts(), m.GetHeading(),
+            m.RouteFrom, m.RouteTo, m.OriginStand,
+            m.AtcSquawkOverride ?? m.Identity?.Squawk ?? 2000,
+            distance, eta, blocks.Current, blocks.Next,
+            m.GroundPriority, StaticTurnaroundReadyUtc(m),
+            Emergency: m.AtcSquawkOverride == 7700,
+            PlanLegs: m.CurrentFlightPlan?.Legs
+                .Select(l => l.Name).ToArray());
+    }
+
     // Transition on runway change: final goes around and
     // re-sequences to the new end; taxi-out re-routes to the new
     // holding; line-up waits; takeoff roll and rollout continue.
@@ -4320,9 +4977,12 @@ public partial class ProgramH4
         if (_parkings == null) return false;
         bool Gate(Parking pk) => pk.HasJetway ||
             (pk.Type?.StartsWith("GATE") ?? false);
+        var exact = _parkings.FirstOrDefault(pk =>
+            pk.ParkingId == m.StandParkingId ||
+            pk.ParkingId == m.ArrivalParkingId);
+        if (exact != null) return Gate(exact);
         if (_parkings.Any(pk => Gate(pk) &&
-                (pk.ParkingId == m.ArrivalParkingId ||
-                 StandNameOf(pk) == m.OriginStand)))
+                 StandNameOf(pk) == m.OriginStand))
             return true;
         // Test 159: cobus only at remote stands. If the stand
         // id/name did not match (spawned/static aircraft), the
@@ -4330,13 +4990,17 @@ public partial class ProgramH4
         // within 70 m means jetway, never a bus at a finger.
         var pos = m.GetPosition();
         if (pos.Lat == 0) return false;
-        var nearest = _parkings
+        // Nearest GATE, not nearest parking overall: an
+        // adjacent ramp point a metre closer used to veto
+        // the jetway stand the aircraft is actually on.
+        var nearestGate = _parkings.Where(Gate)
             .OrderBy(pk => PreparedTaxiGraph.DistanceMeters(
                 pos.Lat, pos.Lon, pk.Latitude, pk.Longitude))
             .FirstOrDefault();
-        return nearest != null && Gate(nearest) &&
+        return nearestGate != null &&
             PreparedTaxiGraph.DistanceMeters(pos.Lat, pos.Lon,
-                nearest.Latitude, nearest.Longitude) <= 70;
+                nearestGate.Latitude,
+                nearestGate.Longitude) <= 90;
     }
 
     private static (double X, double Y) ToWorldMeters(double lat, double lon)

@@ -33,6 +33,12 @@ public sealed partial class GroundHandlingManager
     private readonly ILogger _logger;
     private readonly SimConnectClient _sim;
     public const double BubbleMeters = 1500;
+    // Test 185 (Jon): turnaround vehicles are parked for now.
+    // Aircraft stay static for a realistic scale duration while
+    // he looks for a solution; ATC owns the ready time. Manual
+    // one-service test buttons still work, and flipping this
+    // flag restores the full GSX/native sequence unchanged.
+    public bool StaticTurnaroundMode { get; set; } = true;
 
     private enum VehiclePhase
     { DrivingIn, Working, Withdrawing, Gone }
@@ -167,6 +173,8 @@ public sealed partial class GroundHandlingManager
         // access only counts once the bridge has had time to
         // actually swing/dock, not the frame it was asked.
         public double JetwayConnectElapsedSec = -1;
+        public DateTime JetwayRequestedUtc =
+            DateTime.MinValue;
         public DateTime StartedUtc = DateTime.UtcNow;
         // Test 158: distance to the user (people bubble
         // 600 m), access release (step 13, before deicing),
@@ -458,6 +466,14 @@ public sealed partial class GroundHandlingManager
     public bool StartFullTurnaround(AircraftManager m, bool jetway,
         double? outsideTempC, int precipState)
     {
+        if (StaticTurnaroundMode)
+        {
+            _logger.LogInformation(
+                "🧰 Turnaround estático {Callsign}: sin vehículos, " +
+                "avión parado durante la escala real (Test 185)",
+                m.Callsign);
+            return false;
+        }
         if (m.GetState() != AircraftManager.AircraftState.Parked ||
             m.ObjectId == null)
         {
@@ -492,13 +508,15 @@ public sealed partial class GroundHandlingManager
             "🧰 FULL TURNAROUND {Callsign}: {Count} services in " +
             "order, deicing {Deice}, ACU {Acu}, ULD {Uld}, " +
             "APU {Apu} ({Temp} C, snow={Snow}); GPU last out, " +
-            "pushback last; service points: {Source}",
+            "pushback last; jetwayStand={Jetway}; " +
+            "service points: {Source}",
             m.Callsign, t.Services.Count,
             deice ? "YES" : "not required",
             acu ? "YES" : "not required",
             t.UldRequired ? "YES" : "belt loader",
             t.ApuInop ? "INOP -> ASU" : "ok",
             outsideTempC?.ToString("F0") ?? "?", snow,
+            jetway,
             ServicePointProfiles.SourceFor(
                 m.Profile.Type.IcaoType));
         return true;
@@ -560,6 +578,15 @@ public sealed partial class GroundHandlingManager
                 if (_active.TryGetValue(key, out var old))
                 {
                     WithdrawAll(old, immediate: true);
+                    _active.Remove(key);
+                }
+                continue;
+            }
+            if (StaticTurnaroundMode)
+            {
+                if (_active.TryGetValue(key, out var oldStatic))
+                {
+                    WithdrawAll(oldStatic, immediate: true);
                     _active.Remove(key);
                 }
                 continue;
@@ -1838,18 +1865,140 @@ public sealed partial class GroundHandlingManager
                 s.Vehicle == null);
     }
 
-    /// Arrival power sequence: once chocks are on and the GPU
-    /// is docked (or logically connected outside the bubble),
-    /// engines and lights go off, then the jetway connects.
-    /// GPU first, shutdown second — never the other way round.
+    // Test 183: why the bridge never moved. Our aircraft are
+    // AICreateNonATCAircraft; MSFS only docks TOGGLE_JETWAY
+    // for the user aircraft and ATC-parked traffic
+    // (DevSupport 17529), so the event is sent to the right
+    // ObjectId and ignored. Two local faults hid that: the
+    // toggle waited for chocks+GPU (minutes, or forever if a
+    // vehicle stuck) and JetwayDocked then assumed success
+    // after 12 s. Now: toggle early once stopped, log the
+    // exact stand/alignment, and if nothing is verified in
+    // 20 s fall back to visible rear stairs instead of
+    // pretending the bridge docked. A ParkedATC helper is
+    // the only known workaround and needs an invisible
+    // helper model package; not faked here.
+    private void AddJetwayFallbackStairs(Turnaround t,
+        string detail)
+    {
+        if (t.JetwayFallbackStairs) return;
+        t.JetwayFallbackStairs = true;
+        foreach (var js in t.Services.Where(x => x.Jetway))
+            js.Completed = true;
+        t.Services.Add(new Service
+        {
+            Phase = 0, Name = "Escalera trasera",
+            Detail = "sin pasarela verificada",
+            DurationSec = 60,
+            Role = GroundVehicleRole.BoardingStairs,
+            PersistentUntilDeparture = true
+        });
+        _logger.LogWarning(
+            "🧰 Jetway NO acoplada {Callsign} stand {Stand} " +
+            "({Detail}) -> escalera trasera visible. " +
+            "TOGGLE_JETWAY no actúa en aviones NonATC.",
+            t.Aircraft.Callsign, t.Aircraft.OriginStand,
+            detail);
+    }
+
+    private void TryConnectJetway(Turnaround t,
+        bool force = false)
+    {
+        var m = t.Aircraft;
+        if (!t.Jetway || t.JetwayConnected ||
+            t.JetwayRequested || t.JetwayFallbackStairs)
+            return;
+        if (m.ObjectId is not { } oid)
+        {
+            if (force)
+                _logger.LogWarning(
+                    "🧰 JETWAY TEST {Callsign}: sin ObjectId " +
+                    "todavía, no se envió nada", m.Callsign);
+            return;
+        }
+        var age = (DateTime.UtcNow - t.StartedUtc)
+            .TotalSeconds;
+        if (!force && (age < 3 || m.GetSpeedKts() > 1))
+            return;
+        var aligned = false;
+        var detail = "sin pose de stand";
+        if (m.ArrivalStandPose is { } pose)
+        {
+            var pos = m.GetPosition();
+            var dist = DistanceM(pos.Lat, pos.Lon,
+                pose.Lat, pose.Lon);
+            var hdgErr = Math.Abs(Wrap(
+                m.GetHeading() - pose.HeadingDeg));
+            aligned = dist <= 14 && hdgErr <= 10;
+            detail = $"{dist:F1} m del stand, rumbo " +
+                $"error {hdgErr:F0}°";
+        }
+        if (!aligned && m.ArrivalStandPose != null &&
+            !force)
+        {
+            // Give the final entry a chance to settle; only
+            // after 30 s is misalignment a verdict.
+            if (age >= 30)
+                AddJetwayFallbackStairs(t,
+                    "desalineado: " + detail);
+            return;
+        }
+        t.JetwayRequested = true;
+        t.JetwayToggled = true;
+        t.JetwayConnectElapsedSec = 0;
+        t.JetwayRequestedUtc = DateTime.UtcNow;
+        _sim.ToggleJetway(oid);
+        _logger.LogInformation(
+            "🧰 Jetway solicitada {Callsign} stand {Stand} " +
+            "parkingId={ParkingId} ObjectId={ObjectId} " +
+            "({Detail}); si en 20 s no se verifica, " +
+            "escalera trasera",
+            m.Callsign, m.OriginStand,
+            m.StandParkingId >= 0
+                ? m.StandParkingId : m.ArrivalParkingId,
+            oid, detail);
+    }
+
+    /// Manual isolation test (test panel): one click sends
+    /// exactly one TOGGLE_JETWAY to the selected aircraft
+    /// and reports stand/ObjectId/alignment. Repeated clicks
+    /// toggle again, like the sim event itself.
+    public string ToggleJetwayTest(AircraftManager m,
+        bool standHasJetway)
+    {
+        if (m.ObjectId is not { } oid)
+            return $"{m.Callsign}: sin ObjectId, nada enviado";
+        var detail = "sin pose de stand";
+        if (m.ArrivalStandPose is { } pose)
+        {
+            var pos = m.GetPosition();
+            detail = $"{DistanceM(pos.Lat, pos.Lon, pose.Lat, pose.Lon):F1} m del stand, " +
+                $"rumbo error {Math.Abs(Wrap(m.GetHeading() - pose.HeadingDeg)):F0}°";
+        }
+        _sim.ToggleJetway(oid);
+        if (_active.TryGetValue(KeyOf(m), out var t) &&
+            t.Jetway)
+        {
+            t.JetwayRequested = true;
+            t.JetwayToggled = true;
+            t.JetwayConnectElapsedSec = 0;
+            t.JetwayRequestedUtc = DateTime.UtcNow;
+        }
+        var msg = $"{m.Callsign} stand {m.OriginStand} " +
+            $"parkingId={(m.StandParkingId >= 0 ? m.StandParkingId : m.ArrivalParkingId)} " +
+            $"ObjectId={oid} jetwayStand={standHasJetway} " +
+            $"({detail}): TOGGLE_JETWAY enviado. En NonATC " +
+            "MSFS lo ignora; mira si se mueve en 20 s.";
+        _logger.LogWarning("🧰 JETWAY TEST {Detail}", msg);
+        return msg;
+    }
+
+    /// Arrival power sequence: chocks + GPU -> engines and
+    /// lights off. Jetway is requested early by
+    /// TryConnectJetway, no longer gated on GPU/chocks.
     private void TickArrivalShutdown(Turnaround t)
     {
         var m = t.Aircraft;
-        // Test 154 sequence: marshaller leaves -> engines and
-        // lights off -> ground handling (this turnaround,
-        // GPU included) begins. Shutdown no longer waits for
-        // the GPU on an arrival; FULL from Parked keeps the
-        // GPU-first rule below.
         if (!t.ArrivalShutdownDone && !t.Full &&
             m.GetState() ==
                 AircraftManager.AircraftState.Complete &&
@@ -1858,16 +2007,21 @@ public sealed partial class GroundHandlingManager
             m.ShutdownEnginesAndLightsAtStand();
             t.ArrivalShutdownDone = true;
         }
+        if (t.JetwayRequested && !t.JetwayConnected &&
+            !t.JetwayFallbackStairs &&
+            t.JetwayRequestedUtc != DateTime.MinValue &&
+            (DateTime.UtcNow - t.JetwayRequestedUtc)
+                .TotalSeconds >= 20)
+            AddJetwayFallbackStairs(t,
+                "20 s sin acople verificado");
+        if (t.Full || m.GetState() ==
+                AircraftManager.AircraftState.Complete)
+            TryConnectJetway(t);
         bool Ready(GroundVehicleRole role)
         {
             var s = t.Services.FirstOrDefault(x =>
                 x.Role == role);
             if (s == null) return true;
-            // Docked, deployed and settled for a few seconds
-            // (chocks placed / cable on), or elapsed connection
-            // time when culled outside the bubble. Working
-            // alone shut the engines down and swung the jetway
-            // the frame the GPU reached its point.
             return (s.Vehicle is
                         { Phase: VehiclePhase.Working } v &&
                     v.Anim01 >= 0.99 && VisualSettled(v) &&
@@ -1878,83 +2032,13 @@ public sealed partial class GroundHandlingManager
             !Ready(GroundVehicleRole.GroundPowerUnit))
             return;
         m.SetGroundPowerConnected(true);
-        if (t.ArrivalShutdownDone &&
-            (t.JetwayConnected || t.JetwayRequested ||
-             t.JetwayFallbackStairs))
+        if (t.ArrivalShutdownDone)
             return;
-        // Shutdown only on arrival (marshaller -> Complete)
-        // or inside FULL TURNAROUND. An aircraft spawned
-        // Parked ready to depart keeps engines/lights until
-        // the user actually runs the full sequence.
         if (t.Full || m.GetState() ==
                 AircraftManager.AircraftState.Complete)
             m.ShutdownEnginesAndLightsAtStand();
         t.ArrivalShutdownDone = true;
-        if (t.Jetway && !t.JetwayConnected &&
-            !t.JetwayRequested &&
-            m.ObjectId is { } oid)
-        {
-            // Test 156: verify geometry before toggling. The
-            // sim only docks a bridge when the L1 door is where
-            // the stand expects it; toggling a misaligned
-            // aircraft just swings the bridge at nothing (and
-            // a second toggle would retract a good dock).
-            // Aligned on stand -> one toggle, guarded forever
-            // by JetwayToggled. Misaligned -> rear-left stairs
-            // clear of the retracted bridge, no bus at a
-            // contact gate.
-            var aligned = false;
-            var detail = "no stand pose: toggle sent, " +
-                "docking unverified";
-            if (m.ArrivalStandPose is { } pose)
-            {
-                var pos = m.GetPosition();
-                var dist = DistanceM(pos.Lat, pos.Lon,
-                    pose.Lat, pose.Lon);
-                var hdgErr = Math.Abs(Wrap(
-                    m.GetHeading() - pose.HeadingDeg));
-                aligned = dist <= 14 && hdgErr <= 10;
-                detail = $"{dist:F1} m off stand, " +
-                    $"heading error {hdgErr:F0} deg";
-            }
-            if (!t.JetwayToggled &&
-                (aligned || m.ArrivalStandPose == null))
-            {
-                // No pose: still toggle (gate type says a
-                // bridge exists) but state stays requested/
-                // unverified; aligned pose is the only
-                // geometry check we have, and even that does
-                // not prove the bridge docked.
-                t.JetwayRequested = true;
-                t.JetwayToggled = true;
-                t.JetwayConnectElapsedSec = 0;
-                _sim.ToggleJetway(oid);
-                _logger.LogInformation(
-                    "🧰 Jetway requested {Callsign} stand " +
-                    "{Stand} ({Detail}); docking not " +
-                    "physically verified",
-                    m.Callsign, m.OriginStand, detail);
-            }
-            else if (!aligned)
-            {
-                t.JetwayFallbackStairs = true;
-                foreach (var js in t.Services.Where(x => x.Jetway))
-                    js.Completed = true;
-                t.Services.Add(new Service
-                {
-                    Phase = 0, Name = "Escalera trasera",
-                    Detail = "sin pasarela: avión desalineado",
-                    DurationSec = 60,
-                    Role = GroundVehicleRole.BoardingStairs,
-                    PersistentUntilDeparture = true
-                });
-                _logger.LogWarning(
-                    "🧰 No jetway for {Callsign} ({Detail}) " +
-                    "-> rear stairs, clear of the bridge",
-                    m.Callsign, detail);
-            }
-        }
-        else if (!t.Jetway && !t.JetwayConnected)
+        if (!t.Jetway && !t.JetwayConnected)
         {
             t.JetwayConnected = true; // access connected
             _logger.LogInformation(
@@ -2466,6 +2550,11 @@ public sealed partial class GroundHandlingManager
             (t.JetwayConnected || t.JetwayRequested) &&
                 t.JetwayToggled)
             t.JetwayConnectElapsedSec += dt;
+        if (t.JetwayRequested && !t.JetwayConnected &&
+            !t.JetwayFallbackStairs &&
+            t.JetwayConnectElapsedSec >= 20)
+            AddJetwayFallbackStairs(t,
+                "20 s sin acople verificado");
         foreach (var s in t.Services)
         {
             if (s.Vehicle is { } v)

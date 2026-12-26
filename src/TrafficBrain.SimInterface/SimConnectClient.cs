@@ -1672,6 +1672,15 @@ public class SimConnectClient : IDisposable
     public void ToggleJetway(uint aircraftObjectId) =>
         Enqueue(sc =>
         {
+            // Test 183: log the exact target. MSFS only docks
+            // TOGGLE_JETWAY for the user / ATC-parked aircraft;
+            // our fleet is AICreateNonATCAircraft, so this event
+            // is expected to be ignored by the sim (DevSupport
+            // 17529). The log proves we sent it to the right id.
+            _logger.LogInformation(
+                "🧰 TOGGLE_JETWAY -> ObjectId {ObjectId} " +
+                "(NonATC: MSFS puede ignorarlo)",
+                aircraftObjectId);
             RegisterGroundVehicleDefinitions(sc);
             sc.TransmitClientEvent(aircraftObjectId,
                 GvEvent.ToggleJetway, 1, TruckGroup.Highest,
