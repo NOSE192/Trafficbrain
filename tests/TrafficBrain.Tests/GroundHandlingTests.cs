@@ -164,6 +164,28 @@ public class GroundHandlingTests
             alreadyPreparing: false));
     }
 
+    [Fact]
+    public void JetwayDockDecision_WaitsForPositionsBounded()
+    {
+        // Log 204622: 40 claimed, 0 positions, direct lottery.
+        Assert.False(GroundLogic.JetwayDockDecisionReady(
+            helpersAtAirport: 40, helpersWithPosition: 0,
+            waitedSeconds: 2));
+        Assert.False(GroundLogic.JetwayDockDecisionReady(
+            helpersAtAirport: 40, helpersWithPosition: 39,
+            waitedSeconds: 2));
+        Assert.True(GroundLogic.JetwayDockDecisionReady(
+            helpersAtAirport: 40, helpersWithPosition: 40,
+            waitedSeconds: 2));
+        Assert.True(GroundLogic.JetwayDockDecisionReady(
+            helpersAtAirport: 40, helpersWithPosition: 0,
+            waitedSeconds: 15));
+        Assert.True(GroundLogic.JetwayDockDecisionReady(
+            helpersAtAirport: 0, helpersWithPosition: 0,
+            waitedSeconds: 0));
+        Assert.True(GroundLogic.JetwayPlaceholderCap > 40);
+    }
+
     [Theory]
     [InlineData(45, 30, false)]   // in gate tolerance
     [InlineData(300, 5, false)]   // allocator may settle

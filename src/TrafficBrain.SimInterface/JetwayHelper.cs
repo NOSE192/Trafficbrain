@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using Microsoft.FlightSimulator.SimConnect;
 
 namespace TrafficBrain.SimInterface;
 
@@ -43,6 +44,7 @@ public partial class SimConnectClient
         public double LoggedLat, LoggedLon;
         public bool PositionLogged;
         public bool Cancelled;
+        public DateTime LastPositionPollUtc;
     }
 
     private readonly Dictionary<uint, JetwayHelperState>
@@ -50,6 +52,17 @@ public partial class SimConnectClient
     private readonly Dictionary<uint, JetwayHelperState>
         _jetwayRequests = new();
     private uint _nextJetwayRequest = 2400;
+    // Test 204: position asked directly on each helper
+    // ObjectId (request range 3000-3999, one id per poll,
+    // reply removes it). The traffic snapshot this used to
+    // ride on never reported a helper in Jon's logs, so
+    // every placeholder stayed position-unknown and dock
+    // decisions were allocator lottery (log 204622).
+    private readonly Dictionary<uint, (uint ObjectId,
+        DateTime AskedUtc)> _jetwayPositionRequests = new();
+    private uint _nextJetwayPositionRequest = 3000;
+    private DateTime _jetwayLastPositionPollUtc =
+        DateTime.MinValue;
     private string _jetwayPreparedIcao = "";
     private bool _jetwayPreparing;
     // Test 203: layout can arrive before the background
@@ -76,6 +89,10 @@ public partial class SimConnectClient
         public DateTime SpawnAtUtc;
         public bool Spawned;
         public uint HelperObjectId;
+        // Test 204: decision deferred until placeholder
+        // positions are known (bounded, see GroundLogic).
+        public bool DecisionPending;
+        public DateTime DecisionWaitStartedUtc;
     }
 
     private readonly Dictionary<string, PendingDock>
@@ -284,8 +301,10 @@ public partial class SimConnectClient
     /// Claim jetway gates with invisible placeholders, one at
     /// a time (the sim parks each on a free gate; spawning all
     /// at once races its parking allocator). Stops when a
-    /// create fails or 40 placeholders exist. Call once per
-    /// airport after layout load; no-op without the package.
+    /// create fails (gates full) or the safety cap exists
+    /// (Test 204: 40 left LEBL target gates unclaimed). Call
+    /// once per airport after layout load; no-op without the
+    /// package.
     public void PrepareJetwayPlaceholders(
         string icao, string type = "A20N")
     {
@@ -456,7 +475,8 @@ public partial class SimConnectClient
             }
         }
         else if (_jetwayPreparing &&
-                 ++_jetwaySpawnCount < 40)
+                 ++_jetwaySpawnCount <
+                 GroundLogic.JetwayPlaceholderCap)
             SpawnJetwayHelper(state.Icao, state.Type, "");
         else
         {
@@ -470,7 +490,8 @@ public partial class SimConnectClient
         return true;
     }
 
-    /// Traffic snapshot positions for helper objects.
+    /// Helper positions, from the direct per-object poll
+    /// below (traffic snapshot kept as a second source).
     internal void NoteJetwayHelperPosition(
         uint objectId, string title, double lat, double lon)
     {
@@ -507,6 +528,64 @@ public partial class SimConnectClient
             lat, lon, dockNote);
     }
 
+    /// Test 204: ask each helper where the allocator parked
+    /// it, directly on its ObjectId, once a second while its
+    /// position is unknown, freshly known (allocator may
+    /// still settle it) or a dock verdict depends on it.
+    /// Settled placeholders are not polled again.
+    private void PollJetwayHelperPositions()
+    {
+        var now = DateTime.UtcNow;
+        if ((now - _jetwayLastPositionPollUtc)
+                .TotalSeconds < 1)
+            return;
+        _jetwayLastPositionPollUtc = now;
+        // Prune polls the sim never answered.
+        foreach (var stale in _jetwayPositionRequests
+                     .Where(kv => (now - kv.Value.AskedUtc)
+                         .TotalSeconds > 10)
+                     .Select(kv => kv.Key).ToList())
+            _jetwayPositionRequests.Remove(stale);
+        foreach (var h in _jetwayHelpers.Values.ToList())
+        {
+            var dockPending = h.DockKey.Length > 0 &&
+                _pendingDocks.ContainsKey(h.DockKey);
+            var fresh = h.PositionKnown &&
+                (now - h.PositionSinceUtc).TotalSeconds < 5;
+            if (h.PositionKnown && !dockPending && !fresh)
+                continue;
+            if ((now - h.LastPositionPollUtc)
+                    .TotalSeconds < 1)
+                continue;
+            h.LastPositionPollUtc = now;
+            var request = _nextJetwayPositionRequest;
+            _nextJetwayPositionRequest =
+                request >= 3999 ? 3000 : request + 1;
+            var objectId = h.ObjectId;
+            _jetwayPositionRequests[request] =
+                (objectId, now);
+            Enqueue(sc => sc.RequestDataOnSimObject(
+                (DataRequest)request,
+                DataDefinition.JetwayHelperPosition,
+                objectId, SIMCONNECT_PERIOD.ONCE,
+                SIMCONNECT_DATA_REQUEST_FLAG.DEFAULT,
+                0, 0, 0));
+        }
+    }
+
+    /// Reply to PollJetwayHelperPositions. The ObjectId in
+    /// the packet is authoritative; the request map only
+    /// retires the poll id.
+    internal void NoteJetwayHelperPositionReply(
+        uint requestId, uint objectId, double lat, double lon)
+    {
+        _jetwayPositionRequests.Remove(requestId);
+        if (!double.IsFinite(lat) || !double.IsFinite(lon) ||
+            Math.Abs(lat) > 90 || Math.Abs(lon) > 180)
+            return;
+        NoteJetwayHelperPosition(objectId, "", lat, lon);
+    }
+
     /// Dock the bridge to the aircraft parked at the stand:
     /// remove that gate's placeholder, wait 3 s, create the
     /// helper of the aircraft's type on the freed gate.
@@ -521,41 +600,83 @@ public partial class SimConnectClient
             done(false, "paquete helper no instalado");
             return;
         }
+        var dock = new PendingDock
+        {
+            Key = key, Icao = icao.Trim().ToUpperInvariant(),
+            Type = type,
+            StandLat = standLat, StandLon = standLon,
+            Done = done,
+            SpawnAtUtc = DateTime.UtcNow.AddSeconds(3),
+            DecisionPending = true,
+            DecisionWaitStartedUtc = DateTime.UtcNow
+        };
+        _pendingDocks[key] = dock;
+        // Decide now if positions already allow it; otherwise
+        // UpdateJetwayHelpers decides when they land (Test
+        // 204: deciding blind was the one-yes-one-no lottery).
+        if (JetwayDockDecisionReady(dock))
+            DecideDock(dock);
+        else
+            _logger.LogInformation(
+                "🧰 Jetway helper: decisión de acople {Key} " +
+                "esperando posiciones de placeholders " +
+                "(máx 15 s)", key);
+    }
+
+    private bool JetwayDockDecisionReady(PendingDock dock)
+    {
+        var helpers = _jetwayHelpers.Values
+            .Where(h => h.Icao == dock.Icao && !h.Docked)
+            .ToList();
+        // While the claim chain is still parking placeholders
+        // the target gate may yet be claimed; same 15 s bound.
+        if ((_jetwayPreparing || _jetwayClaimPending) &&
+            (DateTime.UtcNow - dock.DecisionWaitStartedUtc)
+                .TotalSeconds < 15)
+            return false;
+        return GroundLogic.JetwayDockDecisionReady(
+            helpers.Count,
+            helpers.Count(h => h.PositionKnown),
+            (DateTime.UtcNow - dock.DecisionWaitStartedUtc)
+                .TotalSeconds);
+    }
+
+    /// Adopt the placeholder already under the aircraft,
+    /// free its gate for a helper of the aircraft's type,
+    /// or (no placeholder held this gate) try direct and let
+    /// the position verdict decide honestly.
+    private void DecideDock(PendingDock dock)
+    {
+        dock.DecisionPending = false;
         var airportHelpers = _jetwayHelpers.Values
-            .Where(h => h.Icao ==
-                icao.Trim().ToUpperInvariant() && !h.Docked)
+            .Where(h => h.Icao == dock.Icao && !h.Docked)
             .ToList();
         var placeholders = airportHelpers
             .Where(h => h.PositionKnown).ToList();
         var idx = GroundLogic.NearestPlaceholderIndex(
             placeholders.Select(h => (h.Lat, h.Lon)).ToList(),
-            standLat, standLon, 60);
-        var dock = new PendingDock
-        {
-            Key = key, Icao = icao, Type = type,
-            StandLat = standLat, StandLon = standLon,
-            Done = done,
-            SpawnAtUtc = DateTime.UtcNow.AddSeconds(3)
-        };
+            dock.StandLat, dock.StandLon, 60);
         if (idx >= 0)
         {
             var ph = placeholders[idx];
             var dist = GroundLogic.PlaceholderDistanceM(
-                ph.Lat, ph.Lon, standLat, standLon);
+                ph.Lat, ph.Lon, dock.StandLat, dock.StandLon);
             if (GroundLogic.AdoptPlaceholderAsDocked(
-                    ph.Type, type, dist))
+                    ph.Type, dock.Type, dist))
             {
                 ph.Docked = true;
-                ph.DockKey = key;
+                ph.DockKey = dock.Key;
+                _pendingDocks.Remove(dock.Key);
                 _logger.LogInformation(
                     "🧰 Jetway helper acoplado {Key}: placeholder " +
                     "{Type} ya bajo el avión ({Dist:F1} m del " +
                     "stand), adoptado sin re-spawn",
-                    key, type, dist);
-                done(true, "placeholder adoptado bajo el avión");
+                    dock.Key, dock.Type, dist);
+                dock.Done(true,
+                    "placeholder adoptado bajo el avión");
                 return;
             }
-            _pendingDocks[key] = dock;
+            dock.SpawnAtUtc = DateTime.UtcNow.AddSeconds(3);
             _jetwayHelpers.Remove(ph.ObjectId);
             var removeRequest = _nextJetwayRequest++;
             Enqueue(sc => sc.AIRemoveObject(ph.ObjectId,
@@ -564,27 +685,26 @@ public partial class SimConnectClient
                 "🧰 Jetway helper: placeholder {ObjectId} " +
                 "fuera del gate de {Key} ({Dist:F1} m del " +
                 "stand, {Lat:F6},{Lon:F6}), helper {Type} en 3 s",
-                ph.ObjectId, key, dist, ph.Lat, ph.Lon, type);
+                ph.ObjectId, dock.Key, dist, ph.Lat, ph.Lon,
+                dock.Type);
         }
         else
         {
-            // No placeholder held this gate: still try, the
-            // sim may park the helper on it if it is the free
-            // jetway gate; position check decides honestly.
-            _pendingDocks[key] = dock;
             dock.SpawnAtUtc = DateTime.UtcNow;
             var nearest = placeholders.Count == 0
                 ? -1
                 : placeholders.Min(h =>
                     GroundLogic.PlaceholderDistanceM(
-                        h.Lat, h.Lon, standLat, standLon));
+                        h.Lat, h.Lon,
+                        dock.StandLat, dock.StandLon));
             _logger.LogWarning(
                 "🧰 Jetway helper: sin placeholder en el gate " +
                 "de {Key}; intento directo (helpers={Helpers}, " +
                 "con posición={Known}, placeholder más cercano=" +
                 "{Nearest:F1} m, stand={Lat:F6},{Lon:F6})",
-                key, airportHelpers.Count, placeholders.Count,
-                nearest, standLat, standLon);
+                dock.Key, airportHelpers.Count,
+                placeholders.Count, nearest,
+                dock.StandLat, dock.StandLon);
         }
     }
 
@@ -659,9 +779,18 @@ public partial class SimConnectClient
     public void UpdateJetwayHelpers()
     {
         TryStartJetwayClaim();
+        PollJetwayHelperPositions();
         if (_pendingDocks.Count == 0) return;
         foreach (var dock in _pendingDocks.Values.ToList())
         {
+            if (dock.DecisionPending)
+            {
+                if (JetwayDockDecisionReady(dock))
+                    DecideDock(dock);
+                // Adopted inside DecideDock removes the dock;
+                // a deferred decision never spawns blind.
+                continue;
+            }
             if (!dock.Spawned &&
                 DateTime.UtcNow >= dock.SpawnAtUtc)
             {

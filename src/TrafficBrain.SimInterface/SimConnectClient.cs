@@ -49,6 +49,11 @@ public partial class SimConnectClient : IDisposable
         Traffic = 3,
         // Test 173: GSX Pro public L: variables, read-only.
         GsxState = 4,
+        // Test 204: jetway helper position asked directly on
+        // each helper ObjectId; the 50 km traffic snapshot
+        // never reported them (log 204622: 40 claimed,
+        // 0 with position).
+        JetwayHelperPosition = 5,
         FacilityAirport = 100,
         FacilityWaypoint = 101
     }
@@ -338,6 +343,15 @@ public partial class SimConnectClient : IDisposable
         public string AtcId;
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)]
         public string Title;
+    }
+
+    // Test 204: field order must match the JetwayHelperPosition
+    // definition registered below (lat, lon only).
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct JetwayHelperPositionData
+    {
+        public double Latitude;
+        public double Longitude;
     }
     public event EventHandler<AircraftSpawnedEventArgs>? AircraftSpawned;
     public event EventHandler<string>? ExceptionReceived;
@@ -3152,6 +3166,11 @@ public partial class SimConnectClient : IDisposable
         _simConnect.AddToDataDefinition(DataDefinition.ObjectInfo, "SIM ON GROUND", "bool", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
         _simConnect.RegisterDataDefineStruct<ObjectInfoData>(DataDefinition.ObjectInfo);
 
+        // Test 204: helper position by ObjectId (see enum).
+        _simConnect.AddToDataDefinition(DataDefinition.JetwayHelperPosition, "PLANE LATITUDE", "degrees", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+        _simConnect.AddToDataDefinition(DataDefinition.JetwayHelperPosition, "PLANE LONGITUDE", "degrees", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+        _simConnect.RegisterDataDefineStruct<JetwayHelperPositionData>(DataDefinition.JetwayHelperPosition);
+
         // All sim traffic within 50 km (yellow dots + surveillance).
         // Field order must match TrafficData. RequestDataOnSimObjectType
         // answers once per object, so the pump re-asks every second.
@@ -4385,6 +4404,26 @@ public partial class SimConnectClient : IDisposable
             return;
         }
 
+        // Test 204: jetway helper position replies (dedicated
+        // request range, see JetwayHelper.cs polling).
+        if (data.dwRequestID >= 3000 && data.dwRequestID < 4000)
+        {
+            try
+            {
+                var pos = (JetwayHelperPositionData)data.dwData[0];
+                NoteJetwayHelperPositionReply(
+                    data.dwRequestID, data.dwObjectID,
+                    pos.Latitude, pos.Longitude);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex,
+                    "Jetway helper position packet dropped " +
+                    "(object {ObjectId})", data.dwObjectID);
+            }
+            return;
+        }
+
         if (data.dwRequestID >= 200 && data.dwRequestID < 1000)
         {
             var info = (ObjectInfoData)data.dwData[0];
@@ -4570,6 +4609,8 @@ public partial class SimConnectClient : IDisposable
             // owners are reset app-side, no callbacks fire here.
             _jetwayHelpers.Clear();
             _jetwayRequests.Clear();
+            _jetwayPositionRequests.Clear();
+            _nextJetwayPositionRequest = 3000;
             _pendingDocks.Clear();
             _jetwayPreparedIcao = "";
             _jetwayPreparing = false;

@@ -315,6 +315,26 @@ public static class GroundLogic
         bool alreadyPreparing) =>
         packagePresent && claimPending && !alreadyPreparing;
 
+    /// Test 204 (log 204622): 40 placeholders were claimed at
+    /// LEBL but none reported a position, so neither target
+    /// gate could be identified and both docks fell to the
+    /// allocator lottery (one jetway docked, one did not).
+    /// Claim until the sim refuses (gates full) with a safety
+    /// cap, so the target gate is held and can be adopted or
+    /// freed deterministically instead of by luck.
+    public const int JetwayPlaceholderCap = 200;
+
+    /// A dock decision made while placeholder positions are
+    /// still unknown is a lottery: wait for every helper at
+    /// the airport to report, bounded so a dead position feed
+    /// still falls through to the honest direct attempt.
+    public static bool JetwayDockDecisionReady(
+        int helpersAtAirport, int helpersWithPosition,
+        double waitedSeconds) =>
+        helpersAtAirport == 0 ||
+        helpersWithPosition >= helpersAtAirport ||
+        waitedSeconds >= 15;
+
     /// ParkedATC allocator verdict: parked stable >60 m from
     /// the stand for 10 s means another gate was chosen; it
     /// will not relocate by waiting.
