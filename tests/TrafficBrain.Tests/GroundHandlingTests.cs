@@ -114,13 +114,36 @@ public class GroundHandlingTests
         using var layout = System.Text.Json.JsonDocument.Parse(
             GroundLogic.JetwayHelperLayoutJson(new[]
             {
-                ("SimObjects\\Airplanes\\X\\aircraft.cfg", 123L)
+                ("SimObjects\\Airplanes\\X\\aircraft.cfg",
+                    123L, 134373301053697098L)
             }));
         var entry = layout.RootElement
             .GetProperty("content")[0];
         Assert.Equal("SimObjects/Airplanes/X/aircraft.cfg",
             entry.GetProperty("path").GetString());
         Assert.Equal(123, entry.GetProperty("size").GetInt64());
+        Assert.Equal(134373301053697098L,
+            entry.GetProperty("date").GetInt64());
+        Assert.Equal("0.3.0", manifest.RootElement
+            .GetProperty("package_version").GetString());
+    }
+
+    [Fact]
+    public void JetwayHelper_ModelCfgNamesXmlNotGltf()
+    {
+        // Test 201: model.cfg [models] normal must be the
+        // model XML; naming the glTF directly got the
+        // container rejected (OBJECT_CONTAINER).
+        var cfg = GroundLogic.JetwayHelperModelCfg();
+        Assert.Contains("normal=empty.xml", cfg);
+        Assert.DoesNotContain("normal=empty.gltf", cfg);
+        var xml = GroundLogic.JetwayHelperModelXml();
+        Assert.Contains("<ModelInfo>", xml);
+        Assert.Contains("ModelFile=\"empty.gltf\"", xml);
+        using var gltf = System.Text.Json.JsonDocument.Parse(
+            GroundLogic.JetwayHelperEmptyGltf());
+        Assert.Equal(1, gltf.RootElement
+            .GetProperty("nodes").GetArrayLength());
     }
 
     [Fact]

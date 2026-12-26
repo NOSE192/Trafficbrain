@@ -145,7 +145,8 @@ public static class GroundLogic
         "trafficbrain-jetway-helper";
 
     /// manifest.json for the helper Community package.
-    public static string JetwayHelperManifestJson() =>
+    public static string JetwayHelperManifestJson(
+        long totalPackageSize = 0) =>
         JsonSerializer.Serialize(new
         {
             dependencies = Array.Empty<object>(),
@@ -153,8 +154,10 @@ public static class GroundLogic
             title = "TrafficBrain Jetway Helper",
             manufacturer = "TrafficBrain",
             creator = "TrafficBrain",
-            package_version = "0.2.0",
-            minimum_game_version = "1.0.0",
+            package_version = "0.3.0",
+            minimum_game_version = "1.18.6",
+            total_package_size =
+                totalPackageSize.ToString("D20"),
             release_notes = new
             {
                 neutral = new
@@ -167,16 +170,48 @@ public static class GroundLogic
 
     /// layout.json entries (path/size/date) for package files.
     public static string JetwayHelperLayoutJson(
-        IEnumerable<(string Path, long Size)> files) =>
+        IEnumerable<(string Path, long Size, long Date)> files) =>
         JsonSerializer.Serialize(new
         {
             content = files.Select(f => new
             {
                 path = f.Path.Replace('\\', '/'),
                 size = f.Size,
-                date = 0
+                // Test 201: real Windows FILETIME, as every
+                // shipped package carries; date=0 (1601) is
+                // not a file the VFS can trust.
+                date = f.Date
             }).ToArray()
         }, new JsonSerializerOptions { WriteIndented = true });
+
+    /// Test 201: model.cfg must name a model XML, never a
+    /// glTF directly (MSFS docs, model.cfg [models] normal =
+    /// "the model XML file to use for the exterior"; every
+    /// FSLTL model.CFG points at its .xml). Test 195-200
+    /// shipped normal=empty.gltf and MSFS answered
+    /// OBJECT_CONTAINER on the first placeholder in both
+    /// logs (192126 and 194755, package 0.2.0 complete).
+    public static string JetwayHelperModelCfg() =>
+        "[model.options]\r\n" +
+        "withExterior_showInterior=false\r\n" +
+        "withExterior_showInterior_hideFirstLod=false\r\n" +
+        "withInterior_forceFirstLod=false\r\n" +
+        "withInterior_showExterior=false\r\n\r\n" +
+        "[models]\r\nnormal=empty.xml\r\n";
+
+    /// Model XML for the invisible helper: one LOD whose
+    /// glTF has a single empty node and no mesh.
+    public static string JetwayHelperModelXml() =>
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n" +
+        "<ModelInfo>\r\n  <LODS>\r\n" +
+        "    <LOD minSize=\"0\" ModelFile=\"empty.gltf\"/>\r\n" +
+        "  </LODS>\r\n</ModelInfo>\r\n";
+
+    /// Empty glTF: one named root node, no mesh/material.
+    public static string JetwayHelperEmptyGltf() =>
+        "{\"asset\":{\"version\":\"2.0\"}," +
+        "\"scene\":0,\"scenes\":[{\"nodes\":[0]}]," +
+        "\"nodes\":[{\"name\":\"empty\"}]}";
 
     /// aircraft.cfg for one invisible helper type. No model
     /// LODs are referenced (model.cfg points at an empty glTF),
@@ -246,10 +281,16 @@ public static class GroundLogic
         return head.TrimEnd() + "\r\n\r\n[FLTSIM.0]\r\n" +
             "title=\"" + JetwayHelperTitle(type) + "\"\r\n" +
             "model=\"\"\r\ntexture=\"\"\r\npanel=\"\"\r\n" +
-            "sound=\"\"\r\natc_airline=\"\"\r\n" +
+            "sound=\"\"\r\n" +
             "ui_manufacturer=\"TrafficBrain\"\r\n" +
             "ui_type=\"Jetway Helper " + type + "\"\r\n" +
             "ui_variation=\"Helper\"\r\n" +
+            "atc_id=\"TBJW\"\r\natc_airline=\"\"\r\n" +
+            "atc_flight_number=\"\"\r\n" +
+            "description=\"Invisible ParkedATC placeholder " +
+            "so MSFS docks the jetway to the TrafficBrain " +
+            "aircraft on this gate.\"\r\n" +
+            "kb_checklists=\"\"\r\nkb_reference=\"\"\r\n" +
             "atc_parking_types=\"GATE,RAMP\"\r\n" +
             "isAirTraffic=1\r\nisUserSelectable=0\r\n";
     }

@@ -89,7 +89,7 @@ public partial class SimConnectClient
                 return "sin carpeta Community: helper no escrito";
             var pkg = Path.Combine(root,
                 GroundLogic.JetwayHelperPackageFolder);
-            var written = new List<(string, long)>();
+            var written = new List<(string, long, long)>();
             var typeList = types
                 .GroupBy(t => t.Type.ToUpperInvariant())
                 .Select(g => g.First()).ToList();
@@ -112,7 +112,9 @@ public partial class SimConnectClient
                         "SimObjects/Airplanes/" +
                         "TrafficBrainJetwayHelper_" + type +
                         "/" + rel.Replace('\\', '/'),
-                        new FileInfo(path).Length));
+                        new FileInfo(path).Length,
+                        File.GetLastWriteTimeUtc(path)
+                            .ToFileTimeUtc()));
                 }
                 // Test 200: clone the type's FULL cfg set
                 // from its FSLTL base folder (local copy).
@@ -131,14 +133,19 @@ public partial class SimConnectClient
                         File.ReadAllText(srcCfg), type)
                     : GroundLogic.JetwayHelperAircraftCfg(
                         type, span));
-                // Empty model: no LOD geometry = invisible.
+                // Test 201: invisible model the way MSFS
+                // expects it: model.cfg names a model XML
+                // (normal=empty.xml), the XML declares one
+                // LOD, the glTF is one empty node, no mesh.
+                // 195-200 named the glTF directly in
+                // model.cfg and the container was rejected
+                // (OBJECT_CONTAINER, logs 192126/194755).
                 Write("model/model.cfg",
-                    "[models]\r\nnormal=empty.gltf\r\n" +
-                    "interior=\r\n");
+                    GroundLogic.JetwayHelperModelCfg());
+                Write("model/empty.xml",
+                    GroundLogic.JetwayHelperModelXml());
                 Write("model/empty.gltf",
-                    "{\"asset\":{\"version\":\"2.0\"}," +
-                    "\"scene\":0,\"scenes\":[{\"nodes\":[]}]," +
-                    "\"nodes\":[]}");
+                    GroundLogic.JetwayHelperEmptyGltf());
                 foreach (var name in new[]
                     { "ai.cfg", "engines.cfg", "systems.cfg",
                       "flight_model.cfg", "cameras.cfg" })
@@ -155,31 +162,61 @@ public partial class SimConnectClient
                             "SimObjects/Airplanes/" +
                             "TrafficBrainJetwayHelper_" + type +
                             "/" + name,
-                            new FileInfo(dst).Length));
+                            new FileInfo(dst).Length,
+                            File.GetLastWriteTimeUtc(dst)
+                                .ToFileTimeUtc()));
                     }
                     else if (name == "ai.cfg")
                         Write(name,
                             GroundLogic.JetwayHelperAiCfg());
                 }
-                // panel/soundai/texture folders the cfg set
-                // may reference; empty = silent/invisible.
+                // Test 201: panel.cfg cloned from the base
+                // folder when it has one; soundai/texture
+                // stay empty folders. 195-200 invented
+                // panel/soundai/texture .cfg files with a
+                // bare [VERSION] section, a format none of
+                // those files has; stale copies from that
+                // package are removed so layout and disk
+                // agree.
+                Directory.CreateDirectory(
+                    Path.Combine(dir, "panel"));
+                var panelSrc = baseDir == null ? null
+                    : Path.Combine(baseDir, "panel",
+                        "panel.cfg");
+                Write("panel/panel.cfg",
+                    panelSrc != null && File.Exists(panelSrc)
+                        ? File.ReadAllText(panelSrc)
+                        : "// TrafficBrain jetway helper: " +
+                          "no panel\r\n");
                 foreach (var sub in new[]
-                    { "panel", "soundai", "texture" })
+                    { "soundai", "texture" })
                 {
                     Directory.CreateDirectory(
                         Path.Combine(dir, sub));
-                    Write(sub + "/" + sub + ".cfg",
-                        "[VERSION]\r\nmajor=1\r\nminor=0\r\n");
+                    var stale = Path.Combine(dir, sub,
+                        sub + ".cfg");
+                    if (File.Exists(stale)) File.Delete(stale);
                 }
             }
-            File.WriteAllText(Path.Combine(pkg, "manifest.json"),
-                GroundLogic.JetwayHelperManifestJson());
-            File.WriteAllText(Path.Combine(pkg, "layout.json"),
+            // Write-if-changed: touching manifest/layout on
+            // every app start makes the package look modified
+            // to a running sim for no reason.
+            void WritePkg(string name, string content)
+            {
+                var path = Path.Combine(pkg, name);
+                if (!File.Exists(path) ||
+                    File.ReadAllText(path) != content)
+                    File.WriteAllText(path, content);
+            }
+            WritePkg("manifest.json",
+                GroundLogic.JetwayHelperManifestJson(
+                    written.Sum(w => w.Item2)));
+            WritePkg("layout.json",
                 GroundLogic.JetwayHelperLayoutJson(written));
             var isNew = _jetwayPackageRoot != pkg ||
                 written.Count > 0; // Test 200: cfg set changed
             _jetwayPackageRoot = pkg;
-            var msg = $"paquete helper en {pkg} " +
+            var msg = $"paquete helper 0.3.0 en {pkg} " +
                 $"({typeList.Count} tipos)" +
                 (isNew
                     ? "; si es nuevo, reinicia MSFS para que " +
