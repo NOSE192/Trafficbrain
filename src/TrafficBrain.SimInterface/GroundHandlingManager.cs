@@ -68,6 +68,9 @@ public sealed partial class GroundHandlingManager
         // driving. A warning never authorizes forced movement.
         public double GateWaitSec;
         public bool GateTimeoutLogged;
+        // Exact candidate list the stop point was computed
+        // for (stair platform geometry); retry reuses it.
+        public string[]? Candidates;
     }
 
     private sealed class Service
@@ -2149,9 +2152,16 @@ public sealed partial class GroundHandlingManager
             ServicePointProfiles.TryGet(type.IcaoType, key, out pt);
         switch (role)
         {
+            // Test 182: Coupling returns the DOOR for stairs,
+            // not a vehicle stop point. Attach() backs the
+            // model origin off by the chosen staircase's own
+            // platform extension and parks it parallel to the
+            // fuselage; the old perpendicular stop at
+            // doorRight-3.2 put the platform metres inboard,
+            // under the A380 wing (Jon screenshot).
             case GroundVehicleRole.BoardingStairs
-                when P("stairs", out var st):
-                return (st.Fwd, st.Right, 90);
+                when P("doorL1", out var st):
+                return (st.Fwd, st.Right, 0);
             case GroundVehicleRole.Catering
                 when P("cateringRear", out var ca):
                 return (ca.Fwd,
@@ -2194,7 +2204,7 @@ public sealed partial class GroundHandlingManager
         {
             // Front-left door (stairs; jetway is scenery)
             GroundVehicleRole.BoardingStairs =>
-                (0.36 * len, -(span * 0.16 + 4), 90),
+                (0.36 * len, -(span * 0.16), 0),
             // Rear-right door
             GroundVehicleRole.Catering =>
                 (-0.34 * len, span * 0.16 + 4, -90),
@@ -2280,12 +2290,12 @@ public sealed partial class GroundHandlingManager
                         (dr1.Fwd,
                          Math.Max(dr1.Right + 3.2, 4.6), -90),
                     GroundVehicleRole.BoardingStairs
-                        when Q("rearStairs", out var rs) =>
-                        (rs.Fwd, rs.Right, 90),
+                        when Q("doorL2", out var rs) =>
+                        (rs.Fwd, rs.Right, 0),
                     GroundVehicleRole.Catering =>
                         (0.34 * len, span * 0.16 + 4, -90),
                     GroundVehicleRole.BoardingStairs =>
-                        (-0.30 * len, -(span * 0.16 + 4), 90),
+                        (-0.30 * len, -(span * 0.16), 0),
                     GroundVehicleRole.Cobus =>
                         (fwd - 22, right, hOff),
                     _ => (fwd, right, hOff)
@@ -2293,6 +2303,49 @@ public sealed partial class GroundHandlingManager
                 suffix += "-2";
             }
             right *= mirrorRight;
+            var candidates = CandidatesFor(m, role);
+            if (role == GroundVehicleRole.BoardingStairs &&
+                candidates.Length > 0)
+            {
+                // Stop point = door minus platform geometry of
+                // the exact first candidate (same-family
+                // liveries share it; a different-family retry
+                // is filtered out below so the compensation
+                // stays true). Vehicle parallel to fuselage,
+                // platform top at the door, body trailing aft
+                // beside the fuselage -- never perpendicular
+                // under the wing.
+                var ctx = ContextFor(m);
+                var exitAlt = ctx.ExitAltMeters ?? 3.3;
+                var (ext, latOff, verified) =
+                    GroundVehicleCatalog.Shared
+                        .StairPlatformOffset(candidates[0],
+                            exitAlt);
+                var doorFwd = fwd;
+                var doorRight = right;
+                fwd = doorFwd - ext;
+                // Platform edge at the fuselage skin: centre
+                // ~1.55 m outboard of the door point (work
+                // zone half-width), plus model lateral offset.
+                right = doorRight - 1.55 - latOff;
+                hOff = 0;
+                var family = GroundVehicleCatalog.Shared
+                    .ModelFor(candidates[0])?.Folder;
+                if (family != null)
+                    candidates = candidates.Where(c =>
+                        GroundVehicleCatalog.Shared.ModelFor(c)
+                            ?.Folder == family).ToArray();
+                _logger.LogInformation(
+                    "🧰 Escalera {Callsign}: '{Title}' puerta " +
+                    "({DoorFwd:F1},{DoorRight:F1}) exitAlt=" +
+                    "{ExitAlt:F2} m plataforma +{Ext:F2} m " +
+                    "({Verified}); frenada origen " +
+                    "({Fwd:F1},{Right:F1}) paralelo al fuselaje",
+                    m.Callsign, candidates[0], doorFwd,
+                    doorRight, exitAlt, ext,
+                    verified ? "sim.cfg" : "estimado nativo",
+                    fwd, right);
+            }
             var target = Offset(pos.Lat, pos.Lon, hdg, fwd, right);
             var v = new Vehicle
             {
@@ -2301,9 +2354,10 @@ public sealed partial class GroundHandlingManager
                 TargetLat = target.Lat, TargetLon = target.Lon,
                 TargetHeadingDeg = (hdg + hOff + 360) % 360
             };
+            v.Candidates = candidates;
             PlanDrive(v, m);
             _sim.SpawnGroundVehicle(v.Key,
-                CandidatesFor(m, role),
+                candidates,
                 v.Lat, v.Lon, m.GroundAltitudeFt, v.HeadingDeg);
             v.Spawned = true;
             return v;
@@ -2636,7 +2690,8 @@ public sealed partial class GroundHandlingManager
                         ? new List<(double, double, double)>
                           {
                             Pt(busFwd, busRight, groundFt),
-                            Pt(doorFwd, doorRight - 6, groundFt),
+                            Pt(doorFwd - 9, doorRight - 1.55,
+                                groundFt),
                             Pt(doorFwd, doorRight, doorFt),
                             Pt(doorFwd, doorRight + 2, doorFt)
                           }
@@ -2644,7 +2699,8 @@ public sealed partial class GroundHandlingManager
                           {
                             Pt(doorFwd, doorRight + 2, doorFt),
                             Pt(doorFwd, doorRight, doorFt),
-                            Pt(doorFwd, doorRight - 6, groundFt),
+                            Pt(doorFwd - 9, doorRight - 1.55,
+                                groundFt),
                             Pt(busFwd, busRight, groundFt)
                           };
                     SpawnPerson(GroundVehicleRole.Passenger,
@@ -2789,6 +2845,7 @@ public sealed partial class GroundHandlingManager
                     _sim.GroundVehicleDiagnostic(v.Key));
                 _sim.RemoveGroundVehicle(v.Key);
                 _sim.SpawnGroundVehicle(v.Key,
+                    v.Candidates ??
                     CandidatesFor(t.Aircraft, v.Role),
                     v.Lat, v.Lon,
                     t.Aircraft.GroundAltitudeFt, v.HeadingDeg);

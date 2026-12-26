@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 181;
+    private const int TestNumber = 182;
 
     private static SimConnectClient? _simConnect;
     // Test 173: last read-only GSX snapshot of the USER aircraft
@@ -261,7 +261,7 @@ public partial class ProgramH4
             FsltlCatalog.LoadIndex(communityRoots,
                 System.IO.Path.Combine(
                     AppDomain.CurrentDomain.BaseDirectory,
-                    "fsltl-titles-cache-v181.json"));
+                    "fsltl-titles-cache-v182.json"));
             _ = System.Threading.Tasks.Task.Run(() =>
                 GsxAircraftProfiles.Load(communityRoots));
             // Test 181: door/cargo stations from the FSLTL
@@ -280,7 +280,7 @@ public partial class ProgramH4
                         AppDomain.CurrentDomain.BaseDirectory,
                         // v153: new roles (ACU/ASU/cobus/ULD/
                         // chocks) force a fresh GSX scan.
-                        "ground-vehicles-cache-v181.json")));
+                        "ground-vehicles-cache-v182.json")));
             var firstManager = new AircraftManager(
                 loggerFactory.CreateLogger<AircraftManager>(), _simConnect, _nextRequestOffset);
             _nextRequestOffset += 10;

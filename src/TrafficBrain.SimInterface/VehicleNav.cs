@@ -255,7 +255,8 @@ internal static class VehicleNav
     public static (List<Leg> In, List<Leg> Out)? Plan(
         IReadOnlyList<(V A, V B)> roads, V dock, double dockHdg,
         double radius, double lane, double spawnM, Func<V, bool> forbidden,
-        IReadOnlyList<double>? junctionPenalty = null)
+        IReadOnlyList<double>? junctionPenalty = null,
+        double leadM = 6, double backM = 7)
     {
         var adj = new Dictionary<V, List<V>>();
         void Link(V a, V b)
@@ -266,8 +267,8 @@ internal static class VehicleNav
         foreach (var (a, b) in roads) { Link(a, b); Link(b, a); }
 
         var h = Dir(dockHdg);
-        var lead = dock - h * 6; // last 6 m dead straight
-        var back = dock - h * 7; // reverse this far on the way out
+        var lead = dock - h * leadM; // final straight
+        var back = dock - h * backM; // reverse out this far
         List<V>? inPath = null, outPath = null;
         double inCost = double.MaxValue, outCost = double.MaxValue;
         var enough = spawnM * 0.7;
@@ -503,9 +504,17 @@ public sealed partial class GroundHandlingManager
              taxi.Any(s => VehicleNav.SegDist(p, s.A, s.B) < 5));
 
         var kind = "VEHICLE";
+        // Stairs dock parallel beside the fuselage: a 6 m
+        // final straight / 7 m reverse would drive the tall
+        // vehicle under the wing root. Short final, short
+        // reverse, curve in/out from ahead-left instead.
+        var leadM = v.Role == GroundVehicleRole.BoardingStairs
+            ? 2.5 : 6;
+        var backM = v.Role == GroundVehicleRole.BoardingStairs
+            ? 3 : 7;
         var plan = vehSegs.Count == 0 ? null
             : VehicleNav.Plan(vehSegs, dock, h, radius, 1.6, spawnM,
-                Forbidden);
+                Forbidden, leadM: leadM, backM: backM);
         if ((plan == null || vehLen < spawnM) && roadSegs.Count > 0)
         {
             // VEHICLE missing/sparse: add filtered ROAD as fallback,
@@ -514,7 +523,8 @@ public sealed partial class GroundHandlingManager
             var penalties = vehSegs.Select(_ => 0.0)
                 .Concat(roadSegs.Select(_ => 300.0)).ToList();
             var withRoad = VehicleNav.Plan(mixed, dock, h, radius,
-                1.6, spawnM, Forbidden, penalties);
+                1.6, spawnM, Forbidden, penalties,
+                leadM: leadM, backM: backM);
             if (withRoad != null)
             {
                 plan = withRoad;
@@ -537,7 +547,8 @@ public sealed partial class GroundHandlingManager
                     .Concat(roadSegs.Select(_ => 300.0))
                     .Concat(bridge.Select(_ => 150.0)).ToList();
                 plan = VehicleNav.Plan(mixed, dock, h, radius, 1.6,
-                    spawnM, Forbidden, penalties);
+                    spawnM, Forbidden, penalties,
+                    leadM: leadM, backM: backM);
                 if (plan != null)
                     kind = "VEHICLE+ROAD+PARKING (puente 60 m)";
             }
@@ -555,7 +566,7 @@ public sealed partial class GroundHandlingManager
                 (At(-60), At(type.LengthMeters / 2 + 15))
             };
             plan = VehicleNav.Plan(lane, dock, h, radius, 0, spawnM,
-                HitsAircraft);
+                HitsAircraft, leadM: leadM, backM: backM);
         }
         if (plan == null)
         {

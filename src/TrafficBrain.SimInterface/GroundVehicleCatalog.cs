@@ -45,7 +45,17 @@ public sealed record GroundVehicleModel(
     double? CruiseSpeedMps = null,
     double? FrontWheelsM = null,
     double? RearWheelsM = null,
-    string? FuelmanTitle = null);
+    string? FuelmanTitle = null,
+    // Test 182: staircase platform geometry from Couatl.
+    // Extension/height are paired interpolation tables: the
+    // top platform sits Extension metres ahead of the model
+    // origin at that door-sill height. Parking the ORIGIN at
+    // the door (pre-182) drove the platform metres past it,
+    // under the wing on an A380.
+    string? Tags = null,
+    double[]? StairExtensionM = null,
+    double[]? StairHeightM = null,
+    double? StairLateralOffsetM = null);
 
 /// Aircraft context Couatl conditions are evaluated against
 /// (Test 165 lupa): pushback by aircraftWeight (lb, verified
@@ -58,7 +68,11 @@ public sealed record GroundVehicleContext(
     double? CargoDoorWidthMeters = null, string? UldCode = null,
     double? FuelPointHeightMeters = null,
     bool? UndergroundRefueling = null,
-    int? CrewMembers = null);
+    int? CrewMembers = null,
+    // Couatl staircase gates: Aviramp is opt-in only, never
+    // the default classic stair; cargo stands likewise.
+    bool IsAviramp = false,
+    bool IsCargoStand = false);
 
 /// <summary>
 /// Catalog of ground vehicles actually installed on Jon's machine.
@@ -327,7 +341,9 @@ public sealed class GroundVehicleCatalog
                 "FSDT_Traffic_Cone_Caddy",
                 StringComparison.OrdinalIgnoreCase)).ToList();
         var ordered = gsx
-            .OrderBy(m => role == GroundVehicleRole.GroundPowerUnit
+            .OrderBy(m => role == GroundVehicleRole.BoardingStairs
+                ? StairRank(m, ctx.ExitAltMeters)
+                : role == GroundVehicleRole.GroundPowerUnit
                 // GPUWagon (hose channel + towbar geometry)
                 // towed by an articulated tractor companion is
                 // the complete assembly; TugGPU_LW is one static
@@ -369,6 +385,60 @@ public sealed class GroundVehicleCatalog
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
         return ordered;
+    }
+
+    /// Classic staircase first (Jon 2026-12-26: the Swissport
+    /// TLD in his screenshot, not the Aviramp double ramp).
+    /// Verified folders/conditions on his PC: TLD ABS-580/
+    /// 1740 large (exitAlt>=2.915, identical geometry), CDS
+    /// 2445 medium (2.30-4.33), CDS 2438 small (1.92-3.60),
+    /// FW2458PE platform-operated (2.90-5.05), Aviramp only
+    /// when isAviramp is explicitly true (condition below).
+    private static int StairRank(GroundVehicleModel m,
+        double? exitAlt)
+    {
+        var folder = (m.Folder ?? "").ToUpperInvariant();
+        var alt = exitAlt ?? 3.3;
+        if (folder.Contains("AVIRAMP")) return 90;
+        if (folder.Contains("TLD_ABS"))
+            return alt >= 2.915 ? 0 : 40;
+        if (folder.Contains("CDS_2445"))
+            return alt is >= 2.30 and <= 4.33 ? 1 : 41;
+        if (folder.Contains("CDS_2438"))
+            return alt is >= 1.92 and <= 3.60 ? 2 : 42;
+        if (folder.Contains("FW2458")) return 3;
+        return 10;
+    }
+
+    /// Platform offset of the staircase title that will be
+    /// created first: (metres ahead of model origin, lateral
+    /// metres to its right) at this door-sill height, from
+    /// the model's own Couatl extension/height tables.
+    /// Native titles declare no table: conservative classic
+    /// estimate, logged by the caller as unverified.
+    public (double ForwardM, double RightM, bool Verified)
+        StairPlatformOffset(string title, double exitAlt)
+    {
+        var m = ModelFor(title);
+        if (m?.StairExtensionM is { Length: > 0 } ext &&
+            m.StairHeightM is { Length: > 0 } hgt)
+        {
+            var n = Math.Min(ext.Length, hgt.Length);
+            double value;
+            if (exitAlt <= hgt[0]) value = ext[0];
+            else if (exitAlt >= hgt[n - 1]) value = ext[n - 1];
+            else
+            {
+                var i = 1;
+                while (i < n - 1 && hgt[i] < exitAlt) i++;
+                var f = (exitAlt - hgt[i - 1]) /
+                    Math.Max(0.001, hgt[i] - hgt[i - 1]);
+                value = ext[i - 1] +
+                    (ext[i] - ext[i - 1]) * Math.Clamp(f, 0, 1);
+            }
+            return (value, m.StairLateralOffsetM ?? 0, true);
+        }
+        return (4.2, 0, false);
     }
 
     /// Capability report: does installed GSX cover this role
@@ -647,6 +717,11 @@ public sealed class GroundVehicleCatalog
             "undergroundrefueling" =>
                 ctx.UndergroundRefueling is { } ug
                     ? ug ? "True" : "False" : null,
+            // Without these, isAviramp evaluated unknown and
+            // the Aviramp passed every staircase filter.
+            "isaviramp" => ctx.IsAviramp ? "True" : "False",
+            "iscargostand" =>
+                ctx.IsCargoStand ? "True" : "False",
             _ => null
         };
     }
@@ -807,7 +882,9 @@ public sealed class GroundVehicleCatalog
         public string? Title, Airline, Model, Texture,
             CouatlType, Trailer, Attach;
         public double? TowFront, TowBack, WorkLen, WorkWid,
-            Cruise, FrontWheels, RearWheels;
+            Cruise, FrontWheels, RearWheels, StairLateral;
+        public string? Tags;
+        public double[]? StairExt, StairHgt;
         public List<string> Conditions = new();
     }
 
@@ -835,7 +912,14 @@ public sealed class GroundVehicleCatalog
             fuelman = null;
         double? towFront = null, towBack = null,
             workLen = null, workWid = null, cruise = null,
-            frontWheels = null, rearWheels = null;
+            frontWheels = null, rearWheels = null,
+            stairLateral = null;
+        string? tags = null;
+        double[]? stairExt = null, stairHgt = null;
+        double[]? NumList(string v) => v.Split(',')
+            .Select(x => CfgNum(x)).Where(x => x.HasValue)
+            .Select(x => x!.Value).ToArray() is { Length: > 0 } a
+                ? a : null;
         var conditions = new List<string>();
         double[]? attachXyz = null;
         var channels = new Dictionary<string,
@@ -892,6 +976,14 @@ public sealed class GroundVehicleCatalog
                     cur.FrontWheels = CfgNum(value);
                 else if (key == "couatl.rear_wheels")
                     cur.RearWheels = CfgNum(value);
+                else if (key == "couatl.tags") cur.Tags = value;
+                else if (key == "couatl.extension")
+                    cur.StairExt = NumList(value);
+                else if (key == "couatl.height")
+                    cur.StairHgt = NumList(value);
+                else if (key is "couatl.lateraladjust" or
+                         "couatl.staircase_lateral_offset")
+                    cur.StairLateral = CfgNum(value);
                 else if (IsConditionKey(key))
                     cur.Conditions.Add(value);
                 else if (key.StartsWith("couatl.anim_"))
@@ -922,6 +1014,14 @@ public sealed class GroundVehicleCatalog
                     frontWheels = CfgNum(value);
                 else if (key == "rear_wheels")
                     rearWheels = CfgNum(value);
+                else if (key == "tags") tags = value;
+                else if (key == "extension")
+                    stairExt = NumList(value);
+                else if (key == "height")
+                    stairHgt = NumList(value);
+                else if (key is "lateraladjust" or
+                         "staircase_lateral_offset")
+                    stairLateral = CfgNum(value);
                 else if (key == "attach_xyz")
                     attachXyz = value.Split(',')
                         .Select(x => double.TryParse(
@@ -1012,7 +1112,11 @@ public sealed class GroundVehicleCatalog
                     e.Cruise ?? cruise,
                     e.FrontWheels ?? frontWheels,
                     e.RearWheels ?? rearWheels,
-                    HasPlaceholder(fuelman) ? null : fuelman));
+                    HasPlaceholder(fuelman) ? null : fuelman,
+                    e.Tags ?? tags,
+                    e.StairExt ?? stairExt,
+                    e.StairHgt ?? stairHgt,
+                    e.StairLateral ?? stairLateral));
             }
         }
     }

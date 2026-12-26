@@ -242,8 +242,22 @@ public static class ServicePointProfiles
             FsltlServiceProfiles.TryGet(icaoType, key,
                 out point))
             return true;
-        return Table.TryGetValue(id, out var pts) &&
-            pts.TryGetValue(key, out point);
+        if (Table.TryGetValue(id, out var pts) &&
+            pts.TryGetValue(key, out point))
+            return true;
+        // GSX.cfg exit2 is the second door, mapped to
+        // "stairs" pre-182; never lose a door to the rename.
+        if (key == "doorL1" &&
+            (GsxAircraftProfiles.TryGet(id, "stairs",
+                 out point) ||
+             FsltlServiceProfiles.TryGet(id, "stairs",
+                 out point)))
+            return true;
+        if (key == "doorL2" &&
+            FsltlServiceProfiles.TryGet(id, "rearStairs",
+                out point))
+            return true;
+        return false;
     }
 
     internal static bool TryGetTableOnly(string icaoType,
@@ -407,9 +421,26 @@ public static class FsltlServiceProfiles
             .OrderByDescending(d => d.Fwd).ToList();
         if (left.Count > 0)
         {
-            pts["doorL1"] = left[0];
-            pts["stairs"] = left[0] with
-                { Right = left[0].Right - 3.2 };
+            // A388 declares ONE left point at 19.8 m labelled
+            // "front main": that is L2 beside the wing root
+            // (nose gear 31.3 m, L1 ~28 m). When the single
+            // left door sits far behind the nose gear, it is
+            // L2 and L1 is synthesised 3 m behind the gear,
+            // clear of the wing; the declared point stays L2.
+            var front = left[0];
+            if (left.Count == 1 &&
+                ServicePointProfiles.TryGetTableOnly(type,
+                    "pushback", out var gear) &&
+                gear.Fwd - front.Fwd > 8)
+            {
+                pts["doorL2"] = front;
+                front = new ServicePointProfiles.Point(
+                    gear.Fwd - 3, front.Right);
+            }
+            pts["doorL1"] = front;
+            // "stairs" is the door now; the vehicle stop
+            // point is computed from platform geometry.
+            pts["stairs"] = front;
             // Rear-left door: declared, or mirrored from
             // the rear-right catering door (the common
             // 3-point FSLTL layout: L1, R-rear, cargo fwd).
@@ -418,9 +449,9 @@ public static class FsltlServiceProfiles
                     ? right[^1] with
                         { Right = -Math.Abs(right[^1].Right) }
                     : left[0];
-            pts["doorL2"] = rearLeft;
-            pts["rearStairs"] = rearLeft with
-                { Right = rearLeft.Right - 3.2 };
+            if (!pts.ContainsKey("doorL2"))
+                pts["doorL2"] = rearLeft;
+            pts["rearStairs"] = pts["doorL2"];
             pts["bus"] = new(left[0].Fwd - 2,
                 left[0].Right - 13);
         }
@@ -555,7 +586,7 @@ public static class GsxAircraftProfiles
                 ("aircraft", "lavatorypos") => "lavatory",
                 ("aircraft", "nosegear") => "pushback",
                 ("exit1", "pos") => "doorL1",
-                ("exit2", "pos") => "stairs",
+                ("exit2", "pos") => "doorL2",
                 ("service1", "pos") => "cateringRear",
                 ("cargo1", "pos") => "cargoForward",
                 ("cargo2", "pos") => "cargoAft",
