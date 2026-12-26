@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 188;
+    private const int TestNumber = 189;
 
     private static SimConnectClient? _simConnect;
     // Test 173: last read-only GSX snapshot of the USER aircraft
@@ -158,6 +158,11 @@ public partial class ProgramH4
     private static string _runwayConfigKey = "";
     private static DateTime _runwayConfigPendingLogAt;
     private static DateTime _runwayCandidateSince;
+    // Test 189 explicit configuration transition states.
+    private static AtcRunwayConfigState _runwayConfigState =
+        AtcRunwayConfigState.Active;
+    private static string _proposedArrivalRunway = "";
+    private static string _proposedDepartureRunway = "";
     private static DateTime _runwayEvalAt;
 
     // Map state: world coordinates are metres east/north of the airport
@@ -304,7 +309,7 @@ public partial class ProgramH4
             FsltlCatalog.LoadIndex(communityRoots,
                 System.IO.Path.Combine(
                     AppDomain.CurrentDomain.BaseDirectory,
-                    "fsltl-titles-cache-v188.json"));
+                    "fsltl-titles-cache-v189.json"));
             _ = System.Threading.Tasks.Task.Run(() =>
                 GsxAircraftProfiles.Load(communityRoots));
             // Test 181: door/cargo stations from the FSLTL
@@ -323,7 +328,7 @@ public partial class ProgramH4
                         AppDomain.CurrentDomain.BaseDirectory,
                         // v153: new roles (ACU/ASU/cobus/ULD/
                         // chocks) force a fresh GSX scan.
-                        "ground-vehicles-cache-v188.json")));
+                        "ground-vehicles-cache-v189.json")));
             var firstManager = new AircraftManager(
                 loggerFactory.CreateLogger<AircraftManager>(), _simConnect, _nextRequestOffset);
             _nextRequestOffset += 10;
@@ -854,6 +859,8 @@ public partial class ProgramH4
                 {
                     case AtcClearanceKind.Pushback:
                     case AtcClearanceKind.Taxi:
+                        m.AtcCustomHold = false;
+                        m.AtcGroundHold = false;
                         if (m.GetState() ==
                             AircraftManager.AircraftState.Parked)
                             m.StartTaxiOut();
@@ -864,14 +871,20 @@ public partial class ProgramH4
                                 " escala estática)";
                         break;
                     case AtcClearanceKind.LineUp:
+                        // No 60 s latch (P1): the next ATC tick
+                        // re-validates sequence/weather and is
+                        // the only authority that keeps it.
                         m.AtcLineUpCleared = true;
-                        m.AtcCustomLineUpUntilUtc =
-                            DateTime.UtcNow.AddSeconds(60);
+                        m.AtcCustomLineUpUntilUtc = DateTime.MinValue;
                         break;
                     case AtcClearanceKind.Landing:
-                        m.AtcLandingCleared = true;
-                        m.AtcCustomLandingUntilUtc =
-                            DateTime.UtcNow.AddSeconds(60);
+                        // Custom landing = continue approach,
+                        // expect late clearance. It is NOT a
+                        // landing clearance until tower issues it.
+                        m.AtcCustomLandingUntilUtc = DateTime.MinValue;
+                        atcStatusText.Text +=
+                            " (continue approach; clearance la " +
+                            "emite torre por separación)";
                         break;
                     case AtcClearanceKind.Speed:
                         m.ApplyAtcInstruction(decision.Action,
@@ -1859,6 +1872,9 @@ public partial class ProgramH4
                     _activeRunway = null; _arrivalRunway = null; _departureRunway = null; _dependentRunways.Clear(); _runwayConfigKey = "";
                     _activeRunwayAirport = "";
                     _runwayCandidate = "";
+                    _runwayConfigState = AtcRunwayConfigState.Active;
+                    _proposedArrivalRunway = "";
+                    _proposedDepartureRunway = "";
                     _nearbyAirports = null;
                     _simEnvReceived = false;
                     _userPosition = null;
@@ -3354,11 +3370,9 @@ public partial class ProgramH4
                         m.AtcControlled = _atcEnabled;
                         m.AtcGroundHold = d.GroundHold ||
                                           m.AtcCustomHold;
-                        m.AtcLineUpCleared = d.LineUpCleared ||
-                            DateTime.UtcNow < m.AtcCustomLineUpUntilUtc;
+                        m.AtcLineUpCleared = d.LineUpCleared;
                         m.AtcTakeoffCleared = d.TakeoffCleared;
-                        m.AtcLandingCleared = d.LandingCleared ||
-                            DateTime.UtcNow < m.AtcCustomLandingUntilUtc;
+                        m.AtcLandingCleared = d.LandingCleared;
                         if (d.GoAroundOrdered)
                             m.AtcGoAroundOrdered = true;
                         if (m.AtcTargetSpeedKt.HasValue &&
@@ -5023,6 +5037,8 @@ public partial class ProgramH4
             _dependentRunways.Clear();
             foreach (var d in candDepSet) _dependentRunways.Add(d);
             _activeRunwayAirport = _airportIdent;
+            _runwayConfigState = AtcRunwayConfigState.Active;
+            _proposedArrivalRunway = _proposedDepartureRunway = "";
             Log.Information("🛫 Configuración pistas: ARR {Arr} DEP {Dep}{Seg} " +
                 "(viento {Dir:F0}°/{Kt:F0} kt)",
                 RunwayDesignator(candArr), RunwayDesignator(candDep),
@@ -5033,7 +5049,11 @@ public partial class ProgramH4
             return Role(candArr, candDep);
         }
         if (candKey == _runwayConfigKey)
+        {
+            _runwayConfigState = AtcRunwayConfigState.Active;
+            _proposedArrivalRunway = _proposedDepartureRunway = "";
             return Role(_arrivalRunway.Value, _departureRunway.Value);
+        }
         (double Head,double Cross) Comp(
             (string,double,double,double,double,double,double) r)
         {
@@ -5053,10 +5073,18 @@ public partial class ProgramH4
         if (windKt < 5 || (!outside && !better))
         {
             _runwayCandidate = "";
+            _runwayConfigState = AtcRunwayConfigState.Active;
+            _proposedArrivalRunway = _proposedDepartureRunway = "";
             return Role(_arrivalRunway.Value, _departureRunway.Value);
         }
+        _proposedArrivalRunway = RunwayDesignator(candArr);
+        _proposedDepartureRunway = RunwayDesignator(candDep);
+        _runwayConfigState = outside
+            ? AtcRunwayConfigState.Applying
+            : AtcRunwayConfigState.Evaluating;
         if (_runwayCandidate != candKey)
-        { _runwayCandidate = candKey; _runwayCandidateSince = DateTime.UtcNow; }
+        { _runwayCandidate = candKey; _runwayCandidateSince = DateTime.UtcNow;
+          _runwayConfigState = AtcRunwayConfigState.Proposed; }
         if (!outside &&
             (DateTime.UtcNow - _runwayCandidateSince).TotalSeconds < 120)
             return Role(_arrivalRunway.Value, _departureRunway.Value);
@@ -5074,6 +5102,8 @@ public partial class ProgramH4
             AircraftManager.AircraftState.Rollout);
         if (committed && !outside)
         {
+            _runwayConfigState =
+                AtcRunwayConfigState.ProtectingCommitted;
             if ((DateTime.UtcNow - _runwayConfigPendingLogAt)
                     .TotalSeconds > 30)
             {
@@ -5092,12 +5122,28 @@ public partial class ProgramH4
             RunwayDesignator(_departureRunway.Value),
             RunwayDesignator(candDep), windDir, windKt,
             outside ? ", actual fuera de límites" : "");
+        _runwayConfigState = AtcRunwayConfigState.Applying;
+        var oldDesignators = ActiveRunwayDesignators();
         _arrivalRunway = candArr; _departureRunway = candDep;
         _activeRunway = candDep; _runwayConfigKey = candKey;
         _dependentRunways.Clear();
         foreach (var d in candDepSet) _dependentRunways.Add(d);
         _runwayCandidate = "";
         ApplyRunwayChange(candArr, candDep, outside);
+        // Union of dependencies while old-epoch occupants
+        // remain: a crossing old runway still protects the new
+        // arrival timeline until it vacates.
+        if (_fleet.Any(m => m.AssignedRunway != null &&
+                oldDesignators.Contains(m.AssignedRunway) &&
+                !ActiveRunwayDesignators().Contains(
+                    m.AssignedRunway)))
+        {
+            foreach (var d in oldDesignators.Concat(
+                         ActiveRunwayDesignators()))
+                _dependentRunways.Add(d);
+        }
+        _runwayConfigState = AtcRunwayConfigState.Active;
+        _proposedArrivalRunway = _proposedDepartureRunway = "";
         return Role(candArr, candDep);
     }
 
@@ -5105,6 +5151,30 @@ public partial class ProgramH4
     // ---------------- Test 185 ATC helpers ----------------
     private static string AtcKey(AircraftManager m) =>
         m.Callsign + "|" + (m.Identity?.Registration ?? "");
+
+    private static AtcRunwayWeather[] BuildRunwayWeather()
+    {
+        // Per-runway-end components from the sim wind. No
+        // convective cell position exists in env data, so none
+        // is invented; precip/vis ride along per runway and the
+        // engine restricts operation/type on that end.
+        return new[] { _arrivalRunway, _departureRunway }
+            .Where(r => r.HasValue).Select(r => r!.Value)
+            .GroupBy(r => RunwayDesignator(r))
+            .Select(g => g.First()).Select(r =>
+            {
+                var rel = (_simWindDirectionDeg - r.Heading) *
+                          Math.PI / 180.0;
+                var head = _simWindVelocityKt * Math.Cos(rel);
+                return new AtcRunwayWeather(
+                    RunwayDesignator(r), r.Heading, head,
+                    Math.Abs(_simWindVelocityKt * Math.Sin(rel)),
+                    Math.Max(0, -head), _simWindGustKt,
+                    _simEnvReceived ? _simPrecipState : 2,
+                    _simPrecipRate,
+                    _simEnvReceived ? _simVisibilityMeters : 10000);
+            }).ToArray();
+    }
 
     private static void ConfigureAtcAirport()
     {
@@ -5143,7 +5213,11 @@ public partial class ProgramH4
             DependentRunways: _dependentRunways.ToArray(),
             PrecipState: _simEnvReceived ? _simPrecipState : 2,
             PrecipRate: _simPrecipRate,
-            WindGustKt: _simWindGustKt));
+            WindGustKt: _simWindGustKt,
+            ConfigurationState: _runwayConfigState,
+            ProposedArrivalRunway: _proposedArrivalRunway,
+            ProposedDepartureRunway: _proposedDepartureRunway,
+            RunwayWeather: BuildRunwayWeather()));
     }
 
     private static DateTime? StaticTurnaroundReadyUtc(
@@ -5221,6 +5295,15 @@ public partial class ProgramH4
             eta = pathM / (groundKt * 0.514444);
         }
         var blocks = m.GetAtcGroundBlocks();
+        double? heightAboveThr = pos.HasValue && rwy.Name != null
+            ? m.GetAltitudeFt() - rwy.ThrElevFt : null;
+        // Local approach minima until Facility publishes DA/MDA
+        // per procedure: 200 ft DH in good vis, higher as vis
+        // drops. Labelled local, never claimed published.
+        var decisionHeight = !_simEnvReceived ||
+                _simVisibilityMeters >= 3000 ? 200.0
+            : _simVisibilityMeters >= 1500 ? 250.0 : 300.0;
+        m.AtcDecisionHeightFt = decisionHeight;
         var wake = AircraftProfileCatalog
             .GetOrDefault(m.Profile.Type.IcaoType).WakeCategory;
         return new AtcFlightSnapshot(
@@ -5237,7 +5320,17 @@ public partial class ProgramH4
             Emergency: m.AtcSquawkOverride == 7700,
             PlanLegs: m.CurrentFlightPlan?.Legs
                 .Select(l => l.Name).ToArray(),
-            AssignedRunway: m.AssignedRunway ?? "");
+            AssignedRunway: m.AssignedRunway ?? "",
+            HeightAboveThresholdFt: heightAboveThr,
+            VerticalSpeedFpm: m.GetVerticalSpeedFpm(),
+            DecisionHeightFt: decisionHeight,
+            MissedApproachPointDistanceM: distance,
+            ApproachName: m.CurrentFlightPlan
+                ?.ArrivalProcedureName ?? "",
+            MissedApproachLegs: m.CurrentFlightPlan
+                ?.MissedApproachLegs.Select(l => l.Name).ToArray(),
+            MaxCrosswindKt: m.Profile.Type.MaxCrosswindKts,
+            MaxTailwindKt: m.Profile.Type.MaxTailwindKts);
     }
 
     // Transition on configuration change: arrivals re-sequence
@@ -5265,11 +5358,14 @@ public partial class ProgramH4
             {
               case AircraftManager.AircraftState.Final:
               case AircraftManager.AircraftState.FinalApproach:
+                m.AtcLandingCleared = false;
+                m.AtcCustomLandingUntilUtc = DateTime.MinValue;
+                // Go around on the OLD axis first; only then
+                // re-sequence to the new arrival runway.
+                if (unsafeOld) m.StartGoAround("runway configuration change");
                 m.SetRunwayAxis(target.Lat,target.Lon,target.Heading,
                     target.Length,target.ThrElevFt,target.FarElevFt);
                 m.AssignedRunway = RunwayDesignator(target);
-                m.AtcLandingCleared = false;
-                if (unsafeOld) m.StartGoAround("runway configuration change");
                 break;
               case AircraftManager.AircraftState.Base:
               case AircraftManager.AircraftState.Downwind:
@@ -5291,7 +5387,11 @@ public partial class ProgramH4
                 break;
               case AircraftManager.AircraftState.LineUp:
                 m.AtcLineUpCleared = false; m.AtcTakeoffCleared = false;
+                m.AtcCustomLineUpUntilUtc = DateTime.MinValue;
                 m.SetLineUpPath(null);
+                m.AssignedRunway = RunwayDesignator(depRwy);
+                m.SetRunwayAxis(depRwy.Lat,depRwy.Lon,depRwy.Heading,
+                    depRwy.Length,depRwy.ThrElevFt,depRwy.FarElevFt);
                 Log.Warning("✋ {C} en line-up: autorización cancelada, " +
                     "espera nueva configuración DEP RWY {D}",
                     m.Callsign, RunwayDesignator(depRwy));

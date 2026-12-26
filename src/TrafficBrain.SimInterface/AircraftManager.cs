@@ -57,6 +57,10 @@ public class AircraftManager
     public DateTime AtcCustomLandingUntilUtc { get; set; }
     public double? AtcSpeedCapKt { get; set; }
     public string AtcReason { get; set; } = "";
+    /// DA/DH for the current approach (Test 189), set by
+    /// Program from visibility/procedure; local minima until
+    /// Facility publishes per-procedure DA/MDA.
+    public double AtcDecisionHeightFt { get; set; } = 200;
     // Physical custom-request overrides (surprise round):
     // approved climb/descend/heading/speed/direct/priority/
     // emergency now fly the aircraft, not only the strip.
@@ -2579,6 +2583,8 @@ public class AircraftManager
     public double GetHeading() { lock (_sync) return _currentHeading; }
     public double GetSpeedKts() { lock (_sync) return _currentSpeedKts; }
     public double GetAltitudeFt() { lock (_sync) return _currentAlt; }
+    public double GetVerticalSpeedFpm()
+    { lock (_sync) return _verticalSpeedFpm; }
 
     public void UpdateKinematics() => UpdateKinematics(null);
 
@@ -3632,10 +3638,16 @@ public class AircraftManager
             StartGoAround("runway occupied");
             return;
         }
+        // DA/DH gate (Test 189): no clearance at decision
+        // height = missed approach. Height, not a fixed ETA;
+        // the 6 s floor only guards a missing height signal.
         if (AtcControlled && !landingCleared &&
-            secondsToThreshold <= 20)
+            (heightAglFt <= Math.Max(50, AtcDecisionHeightFt) ||
+             secondsToThreshold <= 6))
         {
-            StartGoAround("no landing clearance");
+            StartGoAround(
+                $"no landing clearance at DA/DH " +
+                $"{AtcDecisionHeightFt:F0} ft");
             return;
         }
         _windshearTimer = windshearLossKt > 14
