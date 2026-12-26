@@ -45,9 +45,16 @@ public class AircraftManager
     public bool AtcControlled { get; set; }
     public bool AtcGroundHold { get; set; }
     public bool AtcLineUpCleared { get; set; }
+    /// Assigned runway designator in the active configuration
+    /// (segregated ARR/DEP, Test 186). Null = legacy single.
+    public string? AssignedRunway { get; set; }
     public bool AtcTakeoffCleared { get; set; }
     public bool AtcLandingCleared { get; set; }
     public bool AtcGoAroundOrdered { get; set; }
+    /// Custom-request latches: tick ATC must not overwrite an
+    /// approved custom line-up/landing for 60 s (audit 186).
+    public DateTime AtcCustomLineUpUntilUtc { get; set; }
+    public DateTime AtcCustomLandingUntilUtc { get; set; }
     public double? AtcSpeedCapKt { get; set; }
     public string AtcReason { get; set; } = "";
     // Physical custom-request overrides (surprise round):
@@ -253,6 +260,7 @@ public class AircraftManager
     private int _lastReplanWaypointIndex = -1;
     private bool _exitRouteRequested;
     private DateTime _exitRouteRetryAt = DateTime.MinValue;
+    private DateTime _lineUpNoEntryLogAt = DateTime.MinValue;
 
     public void SetFlightPlan(FlightPlan? plan)
     {
@@ -2468,14 +2476,23 @@ public class AircraftManager
         // Another aircraft taking off, landing or on final close
         // in: do not enter / do not start takeoff (Jon's rules,
         // ICAO: departure clear before arrival crosses threshold).
+        // With an ATC line-up/takeoff clearance, anticipated
+        // separation already protected the arrival gap: only a
+        // physical occupant blocks (audit 186 P0). Without ATC,
+        // Jon's 5.5 km rule below stays.
+        var atcProtected = AtcControlled &&
+            (AtcLineUpCleared || AtcTakeoffCleared ||
+             DateTime.UtcNow < AtcCustomLineUpUntilUtc);
         foreach (var t in _traffic)
         {
             if (t.State is AircraftState.TakingOff or
                 AircraftState.Takeoff or AircraftState.Rollout or
                 AircraftState.RunwayExit or AircraftState.Landing or
-                AircraftState.LineUp or AircraftState.RejectedTakeoff or
-                AircraftState.Towing or AircraftState.Pushback)
+                AircraftState.LineUp or AircraftState.RejectedTakeoff ||
+                (!atcProtected && t.State is
+                    AircraftState.Towing or AircraftState.Pushback))
                 return true;
+            if (atcProtected) continue;
             if (t.State is AircraftState.FinalApproach or
                 AircraftState.Final or AircraftState.Base or
                 AircraftState.Airborne)
@@ -2621,6 +2638,16 @@ public class AircraftManager
                     UpdateLineUp(dt);
                     break;
                 case AircraftState.HoldingShort:
+                    if (FullPattern && !LineUpPathVerified() &&
+                        (DateTime.UtcNow - _lineUpNoEntryLogAt)
+                            .TotalSeconds > 20)
+                    {
+                        _lineUpNoEntryLogAt = DateTime.UtcNow;
+                        _logger.LogWarning("✋ {Callsign} holding short " +
+                            "RWY {Rwy}: sin entrada por taxiway " +
+                            "verificada, no entra en línea recta",
+                            Callsign, AssignedRunway ?? "?");
+                    }
                     _currentSpeedKts = Approach(_currentSpeedKts, 0, 2.0 * dt);
                     _yawRateDegSec = 0;
                     if (FullPattern &&
@@ -2872,6 +2899,20 @@ public class AircraftManager
                     -8 * dt, 8 * dt));
             if (Math.Abs(WrapAngle(_runwayHeading - _currentHeading)) < 2)
             {
+                // Real centreline check, not only route end:
+                // never take off displaced from the axis.
+                var (thLat, thLon) = _runwayThreshold.Value;
+                var hr = _runwayHeading * Math.PI / 180.0;
+                var eastM = (_currentLon - thLon) * 111320.0 *
+                    Math.Cos(thLat * Math.PI / 180.0);
+                var northM = (_currentLat - thLat) * 111320.0;
+                var crossM = eastM * Math.Cos(hr) - northM * Math.Sin(hr);
+                if (Math.Abs(crossM) > 8.0)
+                {
+                    _logger.LogWarning("✋ Line-up {Cross:F0} m fuera " +
+                        "del eje: no despega desplazado", crossM);
+                    return;
+                }
                 if (RunwayBusy()) return;
                 if (AtcControlled && !AtcTakeoffCleared) return;
                 _lineUpPath = null;
@@ -2879,6 +2920,18 @@ public class AircraftManager
             }
             return;
         }
+        // Test 186: no line-up route = no straight/diagonal
+        // drive to threshold+60. Hold position; Program logs /
+        // rebuilds the taxiway entry. (Legacy chord removed.)
+        _currentSpeedKts = Approach(_currentSpeedKts, 0, 3.0 * dt);
+        if ((DateTime.UtcNow - _lineUpNoEntryLogAt).TotalSeconds > 20)
+        {
+            _lineUpNoEntryLogAt = DateTime.UtcNow;
+            _logger.LogWarning("✋ Line-up sin ruta por taxiway: " +
+                "esperando, no se conduce en línea recta a pista");
+        }
+        return;
+#pragma warning disable CS0162
         var (tLat, tLon) = _runwayThreshold.Value;
         var hdgRad = _runwayHeading * Math.PI / 180.0;
         var targetLat = tLat + 60 / 111320.0 * Math.Cos(hdgRad);
@@ -2931,6 +2984,7 @@ public class AircraftManager
         MoveToward(targetLat, targetLon, bearing, dist < 150 ? 5.0 : 8.0, dt, onGround: true);
     }
 
+#pragma warning restore CS0162
     private void UpdateTakeoff(double dt)
     {
         // A320 profile: rotate at VR 145 kt at 2.5 deg/s towards 11
@@ -3176,6 +3230,7 @@ public class AircraftManager
                 CurrentFlightPlan.ArrivalRunway.ThresholdLongitude);
             _runwayHeading = NormalizeHeading(
                 CurrentFlightPlan.ArrivalRunway.HeadingDeg);
+            AssignedRunway = CurrentFlightPlan.ArrivalRunway.Name;
             if (CurrentFlightPlan.ArrivalRunway.LengthMeters > 0)
                 _runwayLengthM =
                     CurrentFlightPlan.ArrivalRunway.LengthMeters;
@@ -3351,6 +3406,12 @@ public class AircraftManager
 
     private void UpdateFinal(double dt)
     {
+        if (AtcControlled && AtcGoAroundOrdered)
+        {
+            AtcGoAroundOrdered = false;
+            StartGoAround("ATC ordered: " + AtcReason);
+            return;
+        }
         if (!_finalPoint.HasValue) return;
         
         var dist = Distance(_currentLat, _currentLon, _finalPoint.Value.Lat, _finalPoint.Value.Lon);
@@ -3514,9 +3575,25 @@ public class AircraftManager
                 return;
             }
         }
-        if (RunwayOccupied && secondsToThreshold <= 30)
+        // Landing clearance is physical now (audit 186 P0):
+        // ATC anticipated separation authorizes landing while
+        // the occupant is predicted to vacate, so the old 30 s
+        // occupancy gate must not override that clearance; and
+        // with ATC, no clearance by the decision gate = go
+        // around, never land on strip/radio only.
+        var landingCleared = AtcLandingCleared ||
+            DateTime.UtcNow < AtcCustomLandingUntilUtc;
+        if (RunwayOccupied && secondsToThreshold <= 12 &&
+            !(AtcControlled && landingCleared &&
+              secondsToThreshold > 6))
         {
             StartGoAround("runway occupied");
+            return;
+        }
+        if (AtcControlled && !landingCleared &&
+            secondsToThreshold <= 20)
+        {
+            StartGoAround("no landing clearance");
             return;
         }
         _windshearTimer = windshearLossKt > 14
@@ -3551,6 +3628,12 @@ public class AircraftManager
 
     private void UpdateLanding(double dt)
     {
+        if (AtcControlled && AtcGoAroundOrdered)
+        {
+            AtcGoAroundOrdered = false;
+            StartGoAround("ATC ordered: " + AtcReason);
+            return;
+        }
         // Progressive flare from this type's flare height: sink
         // scheduled by RA to its touchdown sink, pitch easing up
         // to about 4.5 degrees, speed bleeding
@@ -3689,7 +3772,8 @@ public class AircraftManager
         }
         if (_currentAlt > _groundAltitudeFt + 2000)
         {
-            if (FullPattern || CurrentFlightPlan != null)
+            if (FullPattern || CurrentFlightPlan != null ||
+                _runwayThreshold.HasValue)
             {
                 // GATE->GATE: a go-around rejoins the circuit and tries
                 // again instead of ending the pattern hovering at
@@ -3723,7 +3807,7 @@ public class AircraftManager
             {
                 _state = AircraftState.Complete;
                 _stateEntryTime = DateTime.UtcNow;
-                _logger.LogInformation("▶ Go-around complete at 2000 ft AGL");
+                _logger.LogInformation("▶ Go-around complete at 2000 ft AGL (sin pista para circuito)");
             }
         }
     }

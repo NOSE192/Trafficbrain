@@ -44,14 +44,24 @@ public enum AtcRequestKind
 {
     Unknown, Pushback, Taxi, Takeoff, Landing, Climb, Descend,
     Heading, Speed, Direct, Runway, WeatherDeviation, Priority,
-    Emergency, Hold, FrequencyChange, SquawkIdent, Information
+    Emergency, Hold, FrequencyChange, SquawkIdent, Information,
+    GoAround
 }
 
 public sealed record AtcAirportSnapshot(
     string Ident, string Name, string Runway,
     int RunwayEnds, int ParkingCount, int TaxiEdgeCount,
     double WindDirectionDeg, double WindKt, double QnhHpa,
-    double VisibilityMeters, double TemperatureC);
+    double VisibilityMeters, double TemperatureC,
+    // Test 186: segregated parallel configuration. Runway stays
+    // the legacy primary; arrivals/departures may differ. A
+    // crossing/close-parallel pair is listed as dependent and
+    // shares one protected timeline despite different names.
+    string ArrivalRunway = "", string DepartureRunway = "",
+    string[]? ActiveRunways = null,
+    string[]? DependentRunways = null,
+    int PrecipState = 2, double PrecipRate = 0,
+    double WindGustKt = 0);
 
 public sealed record AtcFlightSnapshot(
     string Key, string Callsign, string RadioCallsign,
@@ -64,7 +74,8 @@ public sealed record AtcFlightSnapshot(
     string? GroundBlock, string? NextGroundBlock,
     int GroundPriority, DateTime? TurnaroundReadyUtc,
     bool Emergency = false, bool UserAircraft = false,
-    string[]? PlanLegs = null, bool External = false);
+    string[]? PlanLegs = null, bool External = false,
+    string AssignedRunway = "");
 
 public sealed record AtcVoiceProfile(
     string Accent, string Language, string PiperModelHint,
@@ -149,6 +160,34 @@ public sealed class AtcEngine
     public IReadOnlyDictionary<AtcPosition, double> Frequencies =>
         _frequencies;
     private Dictionary<AtcPosition, double> _frequencies = new();
+
+    public bool StormSuspended =>
+        (_airport.PrecipState == 4 && _airport.PrecipRate >= 3) ||
+        _airport.WindKt >= 35 || _airport.WindGustKt >= 45 ||
+        (_airport.PrecipState != 2 &&
+         _airport.VisibilityMeters < 550);
+    public string ArrivalRunway => string.IsNullOrWhiteSpace(
+        _airport.ArrivalRunway) ? _airport.Runway :
+        _airport.ArrivalRunway;
+    public string DepartureRunway => string.IsNullOrWhiteSpace(
+        _airport.DepartureRunway) ? _airport.Runway :
+        _airport.DepartureRunway;
+    private string RunwayFor(AtcFlightSnapshot f) =>
+        !string.IsNullOrWhiteSpace(f.AssignedRunway)
+            ? f.AssignedRunway
+            : IsArrival(f) ? ArrivalRunway : DepartureRunway;
+    private bool RunwaysDependent(string a, string b)
+    {
+        if (string.Equals(a, b, StringComparison.OrdinalIgnoreCase))
+            return true;
+        var dep = _airport.DependentRunways;
+        return dep != null && dep.Contains(a,
+                   StringComparer.OrdinalIgnoreCase) &&
+               dep.Contains(b, StringComparer.OrdinalIgnoreCase);
+    }
+    private bool SameTimeline(AtcFlightSnapshot a,
+        AtcFlightSnapshot b) =>
+        RunwaysDependent(RunwayFor(a), RunwayFor(b));
 
     public void ConfigureAirport(AtcAirportSnapshot airport)
     {
@@ -255,17 +294,34 @@ public sealed class AtcEngine
                 AircraftManager.AircraftState.LineUp)
             .OrderByDescending(f => f.Emergency)
             .ThenBy(f => f.GroundPriority).ToList();
-        for (var i = 0; i < arrivals.Count; i++)
-            _flights[arrivals[i].Key].Sequence = i + 1;
-        for (var i = 0; i < departures.Count; i++)
-            _flights[departures[i].Key].Sequence = i + 1;
-
+        // Sequence is per protected runway timeline: segregated
+        // parallels sequence independently; crossing/close pairs
+        // were marked dependent by Program and sequence together.
+        foreach (var group in arrivals.GroupBy(f =>
+                     string.Join("+", arrivals
+                         .Where(o => SameTimeline(f, o))
+                         .Select(RunwayFor)
+                         .Distinct(StringComparer.OrdinalIgnoreCase)
+                         .OrderBy(x => x))))
+        {
+            var ordered = group.ToList();
+            for (var i = 0; i < ordered.Count; i++)
+                _flights[ordered[i].Key].Sequence = i + 1;
+        }
+        foreach (var group in departures.GroupBy(f =>
+                     string.Join("+", departures
+                         .Where(o => SameTimeline(f, o))
+                         .Select(RunwayFor)
+                         .Distinct(StringComparer.OrdinalIgnoreCase)
+                         .OrderBy(x => x))))
+        {
+            var ordered = group.ToList();
+            for (var i = 0; i < ordered.Count; i++)
+                _flights[ordered[i].Key].Sequence = i + 1;
+        }
         var predictedRunwayClearSec = occupants.Count == 0
             ? 0
             : occupants.Max(f => PredictedRunwayClearSec(f, nowUtc));
-        var firstArrivalEta = arrivals.Count == 0
-            ? (double?)null
-            : EtaKey(arrivals[0]) < 0 ? 0 : EtaKey(arrivals[0]);
 
         foreach (var f in live)
         {
@@ -277,6 +333,20 @@ public sealed class AtcEngine
             var goAround = false;
             double? speedCap = null;
             var reason = "sequence normal";
+            var runway = RunwayFor(f);
+            var relOccupants = occupants
+                .Where(o => SameTimeline(f, o)).ToList();
+            var relArrivals = arrivals
+                .Where(o => SameTimeline(f, o)).ToList();
+            var relDepartures = departures
+                .Where(o => SameTimeline(f, o)).ToList();
+            var relClearSec = relOccupants.Count == 0 ? 0 :
+                relOccupants.Max(o =>
+                    PredictedRunwayClearSec(o, nowUtc));
+            var firstArrivalEta = relArrivals.Count == 0
+                ? (double?)null
+                : EtaKey(relArrivals[0]) < 0
+                    ? 0 : EtaKey(relArrivals[0]);
 
             if (groundHold)
                 reason = why!;
@@ -314,12 +384,12 @@ public sealed class AtcEngine
             else if (f.State ==
                      AircraftManager.AircraftState.HoldingShort)
             {
-                var first = departures.FirstOrDefault()?.Key == f.Key;
+                var first = relDepartures.FirstOrDefault()?.Key == f.Key;
                 var departureNeed = PredictedDepartureOccupancySec(f);
-                var wake = arrivals.FirstOrDefault() is { } arr
+                var wake = relArrivals.FirstOrDefault() is { } arr
                     ? WakeBufferSec(f.WakeCategory, arr.WakeCategory)
                     : 0;
-                lineUp = first && occupants.Count == 0 &&
+                lineUp = first && relOccupants.Count == 0 && !StormSuspended &&
                     (!firstArrivalEta.HasValue ||
                      firstArrivalEta.Value >
                      departureNeed + wake + SafetyBufferSec());
@@ -330,32 +400,33 @@ public sealed class AtcEngine
                     reason = "controller workload · short delay";
                 }
                 mem.Clearance = lineUp
-                    ? $"line up runway {_airport.Runway}"
-                    : $"hold short runway {_airport.Runway}";
+                    ?  $"line up runway {runway}"
+                    :  $"hold short runway {runway}";
                 reason = lineUp
                     ? "departure gap fits before arrival"
                     : !first ? "departure sequence"
-                    : occupants.Count > 0
+                    : StormSuspended ? "departures suspended · thunderstorm/windshear"
+                    : relOccupants.Count > 0
                         ? $"runway occupied · clear in " +
-                          $"{predictedRunwayClearSec:F0} s"
+                          $"{relClearSec:F0} s"
                         : $"arrival in {firstArrivalEta:F0} s · " +
                           $"departure needs {departureNeed:F0} s";
                 if (lineUp)
                     TransmitOnce(nowUtc, f, mem, "lineup",
                         $"{SpokenCallsign(f)}, runway " +
-                        $"{SpokenRunway(_airport.Runway)}, line up " +
+                        $"{SpokenRunway(runway)}, line up " +
                         "and wait.", AtcPosition.Tower, 80,
                         readback: $"Line up and wait runway " +
-                            $"{SpokenRunway(_airport.Runway)}, " +
+                            $"{SpokenRunway(runway)}, " +
                             $"{SpokenCallsign(f)}.");
             }
             else if (f.State == AircraftManager.AircraftState.LineUp)
             {
                 var departureNeed = PredictedDepartureOccupancySec(f);
-                var wakeDep = arrivals.FirstOrDefault() is { } arrDep
+                var wakeDep = relArrivals.FirstOrDefault() is { } arrDep
                     ? WakeBufferSec(f.WakeCategory, arrDep.WakeCategory)
                     : 0;
-                takeoff = occupants.All(o => o.Key == f.Key) &&
+                takeoff = !StormSuspended && relOccupants.All(o => o.Key == f.Key) &&
                     (!firstArrivalEta.HasValue ||
                      firstArrivalEta.Value >
                      departureNeed + wakeDep + SafetyBufferSec());
@@ -366,10 +437,12 @@ public sealed class AtcEngine
                     reason = "controller workload · short delay";
                 }
                 mem.Clearance = takeoff
-                    ? $"cleared for take-off runway {_airport.Runway}"
-                    : $"line up and wait runway {_airport.Runway}";
+                    ?  $"cleared for take-off runway {runway}"
+                    :  $"line up and wait runway {runway}";
                 reason = takeoff ? "runway sequence protected"
-                    : "waiting for protected departure gap";
+                    : StormSuspended
+                        ? "take-off clearance cancelled · thunderstorm/windshear"
+                        : "waiting for protected departure gap";
                 if (takeoff && !mem.TakeoffClearanceIssued)
                 {
                     mem.TakeoffClearanceIssued = true;
@@ -377,11 +450,11 @@ public sealed class AtcEngine
                         $"{SpokenCallsign(f)}, wind " +
                         $"{SpokenNumber(_airport.WindDirectionDeg, 3)} " +
                         $"degrees {SpokenNumber(_airport.WindKt)} " +
-                        $"knots, runway {SpokenRunway(_airport.Runway)}, " +
+                        $"knots, runway {SpokenRunway(runway)}, " +
                         "cleared for take-off.", false, 95,
                         readback:
                         $"Cleared for take-off runway " +
-                        $"{SpokenRunway(_airport.Runway)}, " +
+                        $"{SpokenRunway(runway)}, " +
                         $"{SpokenCallsign(f)}.");
                 }
             }
@@ -391,8 +464,8 @@ public sealed class AtcEngine
                                double.IsFinite(ek);
                 var eta = etaKnown ? f.EtaThresholdSec!.Value
                     : double.MaxValue;
-                var idx = arrivals.FindIndex(a => a.Key == f.Key);
-                var leader = idx > 0 ? arrivals[idx - 1] : null;
+                var idx = relArrivals.FindIndex(a => a.Key == f.Key);
+                var leader = idx > 0 ? relArrivals[idx - 1] : null;
                 var wakeOk = leader == null ||
                     (etaKnown &&
                      leader.EtaThresholdSec is { } le &&
@@ -403,7 +476,7 @@ public sealed class AtcEngine
                 // desde liftoff); una llegada que libera no
                 // impone 45 s extra o la separación anticipada
                 // no autorizaba nunca en final típica.
-                var wakeAfterOccupant = occupants
+                var wakeAfterOccupant = relOccupants
                     .Where(o => o.State is
                         AircraftManager.AircraftState.LineUp or
                         AircraftManager.AircraftState.Takeoff or
@@ -411,31 +484,33 @@ public sealed class AtcEngine
                     .Select(o => WakeBufferSec(
                         o.WakeCategory, f.WakeCategory))
                     .DefaultIfEmpty(0).Max();
-                var lineUpWillDepart = occupants.All(o =>
+                var lineUpWillDepart = relOccupants.All(o =>
                     o.State != AircraftManager.AircraftState.LineUp ||
                     eta > PredictedDepartureOccupancySec(o) +
                           SafetyBufferSec());
                 var clearByThreshold = lineUpWillDepart &&
-                    predictedRunwayClearSec + wakeAfterOccupant <=
+                    relClearSec + wakeAfterOccupant <=
                     eta - AnticipatedSeparationMarginSec();
-                landing = etaKnown && wakeOk && clearByThreshold &&
-                          arrivals.FirstOrDefault()?.Key == f.Key;
+                landing = !StormSuspended && etaKnown && wakeOk && clearByThreshold &&
+                          relArrivals.FirstOrDefault()?.Key == f.Key;
                 // Anticipated separation, stated in the reason so
                 // Jon can see why a landing clearance exists while
                 // another aircraft is still physically on the
                 // runway vacating.
                 reason = landing
-                    ? occupants.Count == 0
+                    ? relOccupants.Count == 0
                         ? "runway clear"
                         : $"anticipated separation · runway clear " +
-                          $"in {predictedRunwayClearSec:F0} s, " +
+                          $"in {relClearSec:F0} s, " +
                           $"threshold in {eta:F0} s"
                     : !wakeOk ? "wake-turbulence spacing"
-                    : $"continue approach · runway clear in " +
-                      $"{predictedRunwayClearSec:F0} s, " +
+                    : StormSuspended
+                        ? "thunderstorm/windshear · expect go-around"
+                        : $"continue approach · runway clear in " +
+                      $"{relClearSec:F0} s, " +
                       $"threshold in {eta:F0} s";
                 mem.Clearance = landing
-                    ? $"cleared to land runway {_airport.Runway}"
+                    ?  $"cleared to land runway {runway}"
                     : "continue approach";
                 if (landing && !mem.LandingClearanceIssued)
                 {
@@ -444,11 +519,11 @@ public sealed class AtcEngine
                         $"{SpokenCallsign(f)}, wind " +
                         $"{SpokenNumber(_airport.WindDirectionDeg, 3)} " +
                         $"degrees {SpokenNumber(_airport.WindKt)} " +
-                        $"knots, runway {SpokenRunway(_airport.Runway)}, " +
+                        $"knots, runway {SpokenRunway(runway)}, " +
                         "cleared to land.", false, 95,
                         readback:
                         $"Cleared to land runway " +
-                        $"{SpokenRunway(_airport.Runway)}, " +
+                        $"{SpokenRunway(runway)}, " +
                         $"{SpokenCallsign(f)}.");
                 }
                 var decisionGate = Math.Max(18,
@@ -462,12 +537,17 @@ public sealed class AtcEngine
                     goAround = true;
                     mem.GoAroundIssued = true;
                     mem.Clearance = "go around";
-                    reason = $"runway not predicted clear · " +
-                             $"clear {predictedRunwayClearSec:F0} s " +
+                    reason = StormSuspended
+                        ? "thunderstorm/windshear on final"
+                        : $"runway not predicted clear · " +
+                             $"clear {relClearSec:F0} s " +
                              $"vs threshold {eta:F0} s";
                     Transmit(nowUtc, f, AtcPosition.Tower,
-                        $"{SpokenCallsign(f)}, go around, runway " +
-                        "occupied. Climb straight ahead, contact " +
+                        $"{SpokenCallsign(f)}, go around, " +
+                        (StormSuspended
+                            ? "windshear reported on final. "
+                            : "runway occupied. ") +
+                        "Climb straight ahead, contact " +
                         $"Approach {SpokenFrequency(Frequency(AtcPosition.Approach))}.",
                         false, 100,
                         readback: $"Going around, {SpokenCallsign(f)}.");
@@ -509,7 +589,9 @@ public sealed class AtcEngine
             .ThenBy(t => t.AtUtc).ToList();
         _pending.Clear();
         var summary =
-            $"{Scale} · {_airport.Ident} RWY {_airport.Runway} · " +
+            $"{Scale} · {_airport.Ident} ARR {ArrivalRunway} " +
+            $"DEP {DepartureRunway}" +
+            (StormSuspended ? " · STORM SUSPENDED" : "") + " · " +
             $"{live.Count} strips · {arrivals.Count} arrivals · " +
             $"{departures.Count} departures · runway clear " +
             $"{predictedRunwayClearSec:F0} s";
@@ -530,6 +612,7 @@ public sealed class AtcEngine
                 "Say again, no aircraft selected.");
         _flights.TryGetValue(flight.Key, out var mem);
         var call = SpokenCallsign(flight);
+        var flightRunway = RunwayFor(flight);
         var ready = !flight.TurnaroundReadyUtc.HasValue ||
                     flight.TurnaroundReadyUtc.Value <= nowUtc;
 
@@ -576,10 +659,10 @@ public sealed class AtcEngine
                         "unable taxi, turnaround in progress.");
                 return Approved(AtcClearanceKind.Taxi,
                     $"{call}, taxi to holding point runway " +
-                    $"{SpokenRunway(_airport.Runway)}, QNH " +
+                    $"{SpokenRunway(flightRunway)}, QNH " +
                     $"{SpokenNumber(_airport.QnhHpa)}.",
                     $"Taxi holding point runway " +
-                    $"{SpokenRunway(_airport.Runway)}, {call}.");
+                    $"{SpokenRunway(flightRunway)}, {call}.");
             case AtcRequestKind.Takeoff:
                 if (flight.State is not (
                         AircraftManager.AircraftState.HoldingShort or
@@ -591,34 +674,55 @@ public sealed class AtcEngine
                 // unable, igual que la puerta automática.
                 var others = _flights.Values.Select(m2 => m2.Last)
                     .Where(o => o.Key != flight.Key).ToList();
-                if (others.Any(IsRunwayOccupant))
+                if (StormSuspended)
+                    return Denied("thunderstorm suspension",
+                        "unable line up, departures suspended due thunderstorm.");
+                if (others.Any(o => IsRunwayOccupant(o) &&
+                        SameTimeline(flight, o)))
                     return Denied("runway occupied",
                         "unable line up, runway occupied, hold short.");
                 var need = PredictedDepartureOccupancySec(flight) +
                            SafetyBufferSec();
-                var inbound = others.Where(IsArrival)
+                var inbound = others.Where(o => IsArrival(o) &&
+                        SameTimeline(flight, o))
                     .Select(o => o.EtaThresholdSec is { } e2 &&
                                  double.IsFinite(e2) ? e2 : 0)
                     .DefaultIfEmpty(double.MaxValue).Min();
                 if (inbound <= need +
-                    (others.FirstOrDefault(IsArrival) is { } ia
+                    (others.FirstOrDefault(o => IsArrival(o) &&
+                        SameTimeline(flight, o)) is { } ia
                         ? WakeBufferSec(flight.WakeCategory,
                             ia.WakeCategory) : 0))
                     return Denied("arrival gap",
                         "unable line up, arrival traffic, hold short.");
                 return Approved(AtcClearanceKind.LineUp,
                     $"{call}, line up and wait runway " +
-                    $"{SpokenRunway(_airport.Runway)}.",
+                    $"{SpokenRunway(flightRunway)}.",
                     $"Line up and wait runway " +
-                    $"{SpokenRunway(_airport.Runway)}, {call}.",
+                    $"{SpokenRunway(flightRunway)}, {call}.",
                     reason: "line-up first; tower protects sequence");
+            case AtcRequestKind.GoAround:
+                if (flight.State is not (AircraftManager.AircraftState.FinalApproach
+                        or AircraftManager.AircraftState.Final
+                        or AircraftManager.AircraftState.Landing
+                        or AircraftManager.AircraftState.Base))
+                    return Denied("not on approach",
+                        "unable go around, you are not on approach.");
+                return Approved(AtcClearanceKind.GoAround,
+                    $"{call}, go around, runway {SpokenRunway(flightRunway)}, " +
+                    "climb straight ahead, contact approach.",
+                    $"Going around, {call}.",
+                    reason: "pilot-requested go-around / missed approach");
             case AtcRequestKind.Landing:
+                if (StormSuspended)
+                    return Denied("thunderstorm suspension",
+                        "unable landing clearance, windshear reported, expect go-around.");
                 if (!IsArrival(flight))
                     return Denied("not on approach",
                         "unable landing clearance, you are not on approach.");
                 return Approved(AtcClearanceKind.Landing,
                     $"{call}, continue approach runway " +
-                    $"{SpokenRunway(_airport.Runway)}, expect late " +
+                    $"{SpokenRunway(flightRunway)}, expect late " +
                     "landing clearance.",
                     $"Continue approach, {call}.",
                     reason: "anticipated separation evaluated by tower");
@@ -712,12 +816,15 @@ public sealed class AtcEngine
                 var rwy = ExtractRunway(text);
                 if (rwy == null)
                     return Denied("no runway", "say requested runway.");
-                if (!string.Equals(rwy, _airport.Runway,
-                        StringComparison.OrdinalIgnoreCase))
-                    return Denied("single runway configuration",
-                        $"unable runway {SpokenRunway(rwy)}, runway " +
-                        $"{SpokenRunway(_airport.Runway)} is in use " +
-                        "for wind and traffic flow.");
+                var active = _airport.ActiveRunways is { Length: > 0 }
+                    ? _airport.ActiveRunways
+                    : new[] { ArrivalRunway, DepartureRunway };
+                if (!active.Contains(rwy,
+                        StringComparer.OrdinalIgnoreCase))
+                    return Denied("runway not in active configuration",
+                        $"unable runway {SpokenRunway(rwy)}, active " +
+                        $"configuration arrival {SpokenRunway(ArrivalRunway)}, " +
+                        $"departure {SpokenRunway(DepartureRunway)}.");
                 return Approved(AtcClearanceKind.Information,
                     $"{call}, runway {SpokenRunway(rwy)} approved.",
                     $"Runway {SpokenRunway(rwy)}, {call}.",
@@ -747,7 +854,7 @@ public sealed class AtcEngine
                 return Approved(AtcClearanceKind.Information,
                     $"{call}, roger Mayday, squawk seven seven zero " +
                     "zero, emergency services alerted, runway " +
-                    $"{SpokenRunway(_airport.Runway)} available, " +
+                    $"{SpokenRunway(flightRunway)} available, " +
                     "report intentions.",
                     $"Squawk seven seven zero zero, {call}.",
                     7700, reason: "emergency priority");
@@ -780,8 +887,9 @@ public sealed class AtcEngine
                     flight.Squawk);
             case AtcRequestKind.Information:
                 return Approved(AtcClearanceKind.Information,
-                    $"{call}, {_airport.Ident} information: runway " +
-                    $"{SpokenRunway(_airport.Runway)}, wind " +
+                    $"{call}, {_airport.Ident} information: arrival runway " +
+                    $"{SpokenRunway(ArrivalRunway)}, departure runway " +
+                    $"{SpokenRunway(flightRunway)}, wind " +
                     $"{SpokenNumber(_airport.WindDirectionDeg, 3)} " +
                     $"degrees {SpokenNumber(_airport.WindKt)} knots, " +
                     $"QNH {SpokenNumber(_airport.QnhHpa)}, " +
@@ -1194,6 +1302,9 @@ public sealed class AtcEngine
 
     private static AtcRequestKind ParseRequestKind(string text)
     {
+        if (ContainsAny(text, "go around", "go-around", "frustrada",
+                "frustrar", "missed approach"))
+            return AtcRequestKind.GoAround;
         if (ContainsAny(text, "mayday", "emergency", "pan pan", "emergencia"))
             return AtcRequestKind.Emergency;
         if (ContainsAny(text, "pushback", "push back", "start up",

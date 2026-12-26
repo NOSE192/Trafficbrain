@@ -216,7 +216,13 @@ public class SimConnectClient : IDisposable
         public double LocalTimeSeconds;
         public double QnhHpa;          // SEA LEVEL PRESSURE, millibars = hPa
         public double VisibilityMeters;
-        public double PrecipState;     // mask: 2 rain, 4 snow
+        public double PrecipState;     // mask: 2 none, 4 rain, 8 snow
+        public double PrecipRate;      // enum 0 very low .. 4 very high
+        public double WindGustKt;
+        public double ZuluTimeSeconds;
+        public double ZuluDay; public double ZuluMonth; public double ZuluYear;
+        public double LocalDay; public double LocalMonth; public double LocalYear;
+        public double MagVarDeg;
     }
 
     // Test 173: order MUST match the GsxState definition below.
@@ -2861,6 +2867,18 @@ public class SimConnectClient : IDisposable
         _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "SEA LEVEL PRESSURE", "millibars", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
         _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "AMBIENT VISIBILITY", "meters", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
         _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "AMBIENT PRECIP STATE", "mask", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+        // Test 186 sync: date/Zulu/gust/precip-rate/magvar in the
+        // same 1 Hz packet; order must match UserPositionData.
+        _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "AMBIENT PRECIP RATE", "enum", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+        _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "AMBIENT WIND GUST", "knots", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+        _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "ZULU TIME", "seconds", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+        _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "ZULU DAY OF MONTH", "number", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+        _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "ZULU MONTH OF YEAR", "number", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+        _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "ZULU YEAR", "number", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+        _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "LOCAL DAY OF MONTH", "number", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+        _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "LOCAL MONTH OF YEAR", "number", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+        _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "LOCAL YEAR", "number", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
+        _simConnect.AddToDataDefinition(DataDefinition.UserPosition, "MAGVAR", "degrees", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
         _simConnect.RegisterDataDefineStruct<UserPositionData>(DataDefinition.UserPosition);
         _simConnect.RequestDataOnSimObject(DataRequest.UserPosition, DataDefinition.UserPosition,
             SimConnect.SIMCONNECT_OBJECT_ID_USER, SIMCONNECT_PERIOD.SECOND,
@@ -3998,7 +4016,17 @@ public class SimConnectClient : IDisposable
                 LocalTimeSeconds = position.LocalTimeSeconds,
                 QnhHpa = position.QnhHpa,
                 VisibilityMeters = position.VisibilityMeters,
-                PrecipState = (int)position.PrecipState
+                PrecipState = (int)position.PrecipState,
+                PrecipRate = position.PrecipRate,
+                WindGustKt = position.WindGustKt,
+                ZuluTimeSeconds = position.ZuluTimeSeconds,
+                ZuluDay = (int)position.ZuluDay,
+                ZuluMonth = (int)position.ZuluMonth,
+                ZuluYear = (int)position.ZuluYear,
+                LocalDay = (int)position.LocalDay,
+                LocalMonth = (int)position.LocalMonth,
+                LocalYear = (int)position.LocalYear,
+                MagVarDeg = position.MagVarDeg
             });
         }
     }
@@ -4146,7 +4174,15 @@ public class UserPositionEventArgs : EventArgs
     public double LocalTimeSeconds { get; init; }
     public double QnhHpa { get; init; }
     public double VisibilityMeters { get; init; }
-    public int PrecipState { get; init; } // mask: 2 rain, 4 snow
+    public int PrecipState { get; init; } // mask: 2 none, 4 rain, 8 snow
+    public double PrecipRate { get; init; }
+    public double WindGustKt { get; init; }
+    public double ZuluTimeSeconds { get; init; }
+    public int ZuluDay { get; init; } public int ZuluMonth { get; init; }
+    public int ZuluYear { get; init; }
+    public int LocalDay { get; init; } public int LocalMonth { get; init; }
+    public int LocalYear { get; init; }
+    public double MagVarDeg { get; init; }
 }
 
 public class AircraftSpawnedEventArgs : EventArgs

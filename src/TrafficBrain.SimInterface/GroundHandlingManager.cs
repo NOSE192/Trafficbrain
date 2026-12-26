@@ -1569,11 +1569,10 @@ public sealed partial class GroundHandlingManager
                   x.service.Jetway && JetwayDocked(t))));
     }
 
+    // Only a verified connection counts (audit 186): elapsed
+    // time since TOGGLE_JETWAY is NOT docking on NonATC.
     private static bool JetwayDocked(Turnaround t) =>
-        (t.JetwayConnected || t.JetwayRequested) &&
-        t.JetwayToggled &&
-        !t.JetwayFallbackStairs &&
-        t.JetwayConnectElapsedSec >= 12;
+        t.JetwayConnected && !t.JetwayFallbackStairs;
 
     private Turnaround BuildTurnaround(string key,
         AircraftManager m, bool jetway, bool full = false,

@@ -477,18 +477,27 @@ public partial class ProgramH4
             ShellTheme.Isolate(legend);
         }
 
-        private static Border BuildCompass()
+        private FrameworkElement? _compassNeedle;
+        private TextBlock? _compassLabel;
+        private Border BuildCompass()
         {
-            var needle = ShellTheme.Icon(ShellIcons.North, 16, ShellTheme.Ink, filled: true);
+            // Map is north-up, so N stays up; the needle is the
+            // live sim wind (from, magnetic), not a fixed north
+            // arrow. Jon's screenshot always pointed north.
+            var needle = ShellTheme.Icon(ShellIcons.North, 16,
+                ShellTheme.Active, filled: true);
             needle.HorizontalAlignment = HorizontalAlignment.Center;
+            needle.RenderTransformOrigin = new Point(0.5, 0.5);
+            _compassNeedle = needle;
             var letter = ShellTheme.Label("N", 11, font: ShellTheme.Display);
             letter.HorizontalAlignment = HorizontalAlignment.Center;
+            _compassLabel = letter;
             var stack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             stack.Children.Add(needle);
             stack.Children.Add(letter);
             return ShellTheme.Isolate(new Border
             {
-                Width = 36, Height = 44, CornerRadius = new CornerRadius(8),
+                Width = 52, Height = 52, CornerRadius = new CornerRadius(8),
                 Background = ShellTheme.Panel, BorderBrush = ShellTheme.Line,
                 BorderThickness = new Thickness(1), Margin = new Thickness(12),
                 HorizontalAlignment = HorizontalAlignment.Right,
@@ -967,6 +976,15 @@ public partial class ProgramH4
                 _tileLayer.Opacity = _dimmed ? 0.3 : 0.92;
             UpdateAmdbZones();
             UpdateScale();
+            if (_compassNeedle != null && SimEnvReceived)
+            {
+                _compassNeedle.RenderTransform =
+                    new RotateTransform(SimWindFromMagneticDeg);
+                if (_compassLabel != null)
+                    _compassLabel.Text =
+                        $"N {SimWindFromMagneticDeg:000}°/" +
+                        $"{SimWindKt:F0}kt";
+            }
 
             _simDot.Fill = connected ? ShellTheme.Ok : ShellTheme.Ink3;
             _simText.Text = connected ? "MSFS conectado" : "Sin conexión con MSFS";
