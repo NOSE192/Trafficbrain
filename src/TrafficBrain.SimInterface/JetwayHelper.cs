@@ -37,6 +37,12 @@ public partial class SimConnectClient
         public bool PositionKnown;
         public bool Docked;
         public string DockKey = "";
+        public DateTime AssignedUtc = DateTime.UtcNow;
+        public DateTime PositionSinceUtc;
+        public DateTime LastPositionChangeUtc;
+        public double LoggedLat, LoggedLon;
+        public bool PositionLogged;
+        public bool Cancelled;
     }
 
     private readonly Dictionary<uint, JetwayHelperState>
@@ -46,6 +52,15 @@ public partial class SimConnectClient
     private uint _nextJetwayRequest = 2400;
     private string _jetwayPreparedIcao = "";
     private bool _jetwayPreparing;
+    // Test 203: layout can arrive before the background
+    // package write finishes (log 203827: layout 20:38:34,
+    // package ready 20:38:35). The claim is remembered and
+    // started by UpdateJetwayHelpers once titles/package are
+    // present, instead of being silently dropped forever.
+    private string _jetwayClaimIcao = "";
+    private string _jetwayClaimType = "A20N";
+    private bool _jetwayClaimPending;
+    private readonly object _jetwayClaimLock = new();
     private DateTime _jetwayLastSpawnUtc = DateTime.MinValue;
     private int _jetwaySpawnCount;
     private string? _jetwayPackageRoot;
@@ -274,17 +289,82 @@ public partial class SimConnectClient
     public void PrepareJetwayPlaceholders(
         string icao, string type = "A20N")
     {
-        if (!JetwayHelperPackagePresent ||
-            string.IsNullOrWhiteSpace(icao) ||
-            _jetwayPreparedIcao == icao)
-            return;
-        _jetwayPreparedIcao = icao;
-        _jetwayPreparing = true;
-        _jetwaySpawnCount = 0;
+        if (string.IsNullOrWhiteSpace(icao)) return;
+        icao = icao.Trim().ToUpperInvariant();
+        type = string.IsNullOrWhiteSpace(type)
+            ? "A20N" : type.Trim().ToUpperInvariant();
+        List<JetwayHelperState> stale;
+        lock (_jetwayClaimLock)
+        {
+            var sameAirport = _jetwayPreparedIcao == icao;
+            var alreadyClaimed = _jetwayPreparing ||
+                _jetwayClaimPending ||
+                _jetwayHelpers.Values.Any(h =>
+                    h.Icao == icao);
+            // A failed first create (0 helpers, not preparing)
+            // may be retried by a later layout/manual call;
+            // a live/completed claim is never duplicated.
+            if (sameAirport && alreadyClaimed) return;
+            stale = sameAirport
+                ? new List<JetwayHelperState>()
+                : _jetwayHelpers.Values
+                    .Where(h => h.Icao != icao).ToList();
+            foreach (var h in stale)
+                _jetwayHelpers.Remove(h.ObjectId);
+            if (!sameAirport)
+                foreach (var req in _jetwayRequests.Values
+                             .Where(r => r.Icao != icao))
+                    req.Cancelled = true;
+            _jetwayPreparedIcao = icao;
+            _jetwayClaimIcao = icao;
+            _jetwayClaimType = type;
+            _jetwayClaimPending = true;
+            _jetwayPreparing = false;
+            _jetwaySpawnCount = 0;
+        }
+        foreach (var h in stale)
+        {
+            var objectId = h.ObjectId;
+            var request = _nextJetwayRequest++;
+            Enqueue(sc => sc.AIRemoveObject(objectId,
+                (DataRequest)request));
+        }
+        if (stale.Count > 0)
+            _logger.LogInformation(
+                "🧰 Jetway helper: {Count} placeholders del " +
+                "aeropuerto anterior retirados antes de " +
+                "reclamar {Icao}", stale.Count, icao);
+        if (!TryStartJetwayClaim())
+            _logger.LogInformation(
+                "🧰 Jetway helper: reclamo de gates en {Icao} " +
+                "pendiente hasta que el paquete helper esté " +
+                "listo (no se pierde)", icao);
+    }
+
+    private bool TryStartJetwayClaim()
+    {
+        string icao, type;
+        lock (_jetwayClaimLock)
+        {
+            // Cheap gate first: this runs every visual frame,
+            // Directory.Exists only while a claim is pending.
+            if (!_jetwayClaimPending || _jetwayPreparing)
+                return false;
+            if (!GroundLogic.JetwayClaimCanStart(
+                    JetwayHelperPackagePresent,
+                    _jetwayClaimPending, _jetwayPreparing))
+                return false;
+            _jetwayClaimPending = false;
+            _jetwayPreparing = true;
+            _jetwaySpawnCount = 0;
+            icao = _jetwayClaimIcao;
+            type = _jetwayClaimType;
+        }
         _logger.LogInformation(
             "🧰 Jetway helper: reclamando gates en {Icao} " +
             "con placeholders invisibles", icao);
         SpawnJetwayHelper(icao, type, dockKey: "");
+        return true;
     }
 
     private void SpawnJetwayHelper(
@@ -338,11 +418,43 @@ public partial class SimConnectClient
         if (!_jetwayRequests.Remove(requestId, out var state))
             return false;
         state.ObjectId = objectId;
+        state.AssignedUtc = DateTime.UtcNow;
+        if (state.Cancelled)
+        {
+            var removeRequest = _nextJetwayRequest++;
+            Enqueue(sc => sc.AIRemoveObject(objectId,
+                (DataRequest)removeRequest));
+            _logger.LogWarning(
+                "🧰 Jetway helper {ObjectId} de {Icao} llegó " +
+                "tras cambiar de aeropuerto; retirado",
+                objectId, state.Icao);
+            return true;
+        }
         _jetwayHelpers[objectId] = state;
-        if (state.DockKey.Length > 0 &&
-            _pendingDocks.TryGetValue(state.DockKey,
-                out var dock))
-            dock.HelperObjectId = objectId;
+        _logger.LogInformation(
+            "🧰 Jetway helper asignado: ObjectId={ObjectId} " +
+            "tipo={Type} icao={Icao} rol={Role}; esperando " +
+            "posición del allocator", objectId, state.Type,
+            state.Icao,
+            state.DockKey.Length > 0
+                ? "dock " + state.DockKey : "placeholder");
+        if (state.DockKey.Length > 0)
+        {
+            if (_pendingDocks.TryGetValue(state.DockKey,
+                    out var dock))
+                dock.HelperObjectId = objectId;
+            else
+            {
+                // Dock cancelled while create was in flight:
+                // keep it as a gate placeholder, never let it
+                // advance the placeholder claim chain.
+                _logger.LogWarning(
+                    "🧰 Jetway helper {ObjectId}: dock " +
+                    "cancelado en vuelo; queda como placeholder",
+                    objectId);
+                state.DockKey = "";
+            }
+        }
         else if (_jetwayPreparing &&
                  ++_jetwaySpawnCount < 40)
             SpawnJetwayHelper(state.Icao, state.Type, "");
@@ -362,10 +474,37 @@ public partial class SimConnectClient
     internal void NoteJetwayHelperPosition(
         uint objectId, string title, double lat, double lon)
     {
-        if (_jetwayHelpers.TryGetValue(objectId, out var h))
+        if (!_jetwayHelpers.TryGetValue(objectId, out var h))
+            return;
+        var now = DateTime.UtcNow;
+        if (!h.PositionKnown)
         {
-            h.Lat = lat; h.Lon = lon; h.PositionKnown = true;
+            h.PositionSinceUtc = now;
+            h.LastPositionChangeUtc = now;
         }
+        else if (GroundLogic.PlaceholderDistanceM(
+                     lat, lon, h.Lat, h.Lon) > 1)
+            h.LastPositionChangeUtc = now;
+        h.Lat = lat; h.Lon = lon; h.PositionKnown = true;
+        var movedSinceLog = !h.PositionLogged
+            ? double.PositiveInfinity
+            : GroundLogic.PlaceholderDistanceM(
+                lat, lon, h.LoggedLat, h.LoggedLon);
+        if (movedSinceLog < 25) return;
+        h.PositionLogged = true;
+        h.LoggedLat = lat; h.LoggedLon = lon;
+        var dockNote = "";
+        if (h.DockKey.Length > 0 &&
+            _pendingDocks.TryGetValue(h.DockKey, out var dock))
+            dockNote = $"; {GroundLogic.PlaceholderDistanceM(lat, lon, dock.StandLat, dock.StandLon):F1} m del stand {dock.StandLat:F6},{dock.StandLon:F6}";
+        _logger.LogInformation(
+            "🧰 Jetway helper posición allocator: " +
+            "ObjectId={ObjectId} tipo={Type} rol={Role} " +
+            "lat={Lat:F6} lon={Lon:F6}{DockNote}",
+            objectId, h.Type,
+            h.DockKey.Length > 0
+                ? "dock " + h.DockKey : "placeholder",
+            lat, lon, dockNote);
     }
 
     /// Dock the bridge to the aircraft parked at the stand:
@@ -382,9 +521,12 @@ public partial class SimConnectClient
             done(false, "paquete helper no instalado");
             return;
         }
-        var placeholders = _jetwayHelpers.Values
-            .Where(h => h.PositionKnown && !h.Docked)
+        var airportHelpers = _jetwayHelpers.Values
+            .Where(h => h.Icao ==
+                icao.Trim().ToUpperInvariant() && !h.Docked)
             .ToList();
+        var placeholders = airportHelpers
+            .Where(h => h.PositionKnown).ToList();
         var idx = GroundLogic.NearestPlaceholderIndex(
             placeholders.Select(h => (h.Lat, h.Lon)).ToList(),
             standLat, standLon, 60);
@@ -415,11 +557,14 @@ public partial class SimConnectClient
             }
             _pendingDocks[key] = dock;
             _jetwayHelpers.Remove(ph.ObjectId);
+            var removeRequest = _nextJetwayRequest++;
             Enqueue(sc => sc.AIRemoveObject(ph.ObjectId,
-                (DataRequest)2499));
+                (DataRequest)removeRequest));
             _logger.LogInformation(
-                "🧰 Jetway helper: placeholder fuera del gate " +
-                "de {Key}, helper {Type} en 3 s", key, type);
+                "🧰 Jetway helper: placeholder {ObjectId} " +
+                "fuera del gate de {Key} ({Dist:F1} m del " +
+                "stand, {Lat:F6},{Lon:F6}), helper {Type} en 3 s",
+                ph.ObjectId, key, dist, ph.Lat, ph.Lon, type);
         }
         else
         {
@@ -428,9 +573,18 @@ public partial class SimConnectClient
             // jetway gate; position check decides honestly.
             _pendingDocks[key] = dock;
             dock.SpawnAtUtc = DateTime.UtcNow;
+            var nearest = placeholders.Count == 0
+                ? -1
+                : placeholders.Min(h =>
+                    GroundLogic.PlaceholderDistanceM(
+                        h.Lat, h.Lon, standLat, standLon));
             _logger.LogWarning(
                 "🧰 Jetway helper: sin placeholder en el gate " +
-                "de {Key}; intento directo", key);
+                "de {Key}; intento directo (helpers={Helpers}, " +
+                "con posición={Known}, placeholder más cercano=" +
+                "{Nearest:F1} m, stand={Lat:F6},{Lon:F6})",
+                key, airportHelpers.Count, placeholders.Count,
+                nearest, standLat, standLon);
         }
     }
 
@@ -442,6 +596,9 @@ public partial class SimConnectClient
         // parked/verified) is cancelled too, or it would
         // dock AFTER access release / teardown and stay.
         _pendingDocks.Remove(key);
+        foreach (var pending in _jetwayHelpers.Values.Where(
+                     h => h.DockKey == key && !h.Docked))
+            pending.DockKey = "";
         var helper = _jetwayHelpers.Values.FirstOrDefault(
             h => h.DockKey == key && h.Docked);
         if (helper == null) return;
@@ -501,6 +658,7 @@ public partial class SimConnectClient
     /// verify parked position, time out honestly at 90 s.
     public void UpdateJetwayHelpers()
     {
+        TryStartJetwayClaim();
         if (_pendingDocks.Count == 0) return;
         foreach (var dock in _pendingDocks.Values.ToList())
         {
@@ -517,18 +675,44 @@ public partial class SimConnectClient
                     dock.HelperObjectId, out var h) &&
                 h.PositionKnown)
             {
-                var idx = GroundLogic.NearestPlaceholderIndex(
-                    new[] { (h.Lat, h.Lon) },
-                    dock.StandLat, dock.StandLon, 60);
-                if (idx == 0)
+                var dist = GroundLogic.PlaceholderDistanceM(
+                    h.Lat, h.Lon, dock.StandLat, dock.StandLon);
+                if (dist <= 60)
                 {
                     h.Docked = true;
                     _pendingDocks.Remove(dock.Key);
                     _logger.LogInformation(
                         "🧰 Jetway helper acoplado {Key} " +
-                        "({Type} en el gate)", dock.Key,
-                        dock.Type);
+                        "({Type} en el gate, ObjectId={ObjectId}, " +
+                        "{Dist:F1} m del stand, {Lat:F6},{Lon:F6})",
+                        dock.Key, dock.Type, h.ObjectId, dist,
+                        h.Lat, h.Lon);
                     dock.Done(true, "helper en el gate");
+                    continue;
+                }
+                var stableSec = (DateTime.UtcNow -
+                    (h.LastPositionChangeUtc > h.AssignedUtc
+                        ? h.LastPositionChangeUtc
+                        : h.AssignedUtc)).TotalSeconds;
+                if (GroundLogic.JetwayHelperAllocatorMiss(
+                        dist, stableSec))
+                {
+                    // ParkedATC does not relocate: the allocator
+                    // chose another gate. Fail honestly now
+                    // instead of hiding it for 90 s; the helper
+                    // stays claiming that other gate.
+                    _pendingDocks.Remove(dock.Key);
+                    h.DockKey = "";
+                    _logger.LogWarning(
+                        "🧰 Jetway helper NO acoplado {Key}: el " +
+                        "allocator aparcó ObjectId={ObjectId} a " +
+                        "{Dist:F1} m del stand " +
+                        "({Lat:F6},{Lon:F6} vs stand " +
+                        "{StandLat:F6},{StandLon:F6})",
+                        dock.Key, h.ObjectId, dist, h.Lat, h.Lon,
+                        dock.StandLat, dock.StandLon);
+                    dock.Done(false,
+                        $"allocator aparcó el helper a {dist:F0} m del gate");
                     continue;
                 }
             }
@@ -536,6 +720,20 @@ public partial class SimConnectClient
                     .TotalSeconds > 90)
             {
                 _pendingDocks.Remove(dock.Key);
+                var helper = dock.HelperObjectId != 0 &&
+                    _jetwayHelpers.TryGetValue(
+                        dock.HelperObjectId, out var hh)
+                    ? hh : null;
+                if (helper != null) helper.DockKey = "";
+                _logger.LogWarning(
+                    "🧰 Jetway helper timeout {Key}: " +
+                    "ObjectId={ObjectId} posiciónConocida={Known} " +
+                    "lat={Lat:F6} lon={Lon:F6} stand=" +
+                    "{StandLat:F6},{StandLon:F6}",
+                    dock.Key, dock.HelperObjectId,
+                    helper?.PositionKnown ?? false,
+                    helper?.Lat ?? 0, helper?.Lon ?? 0,
+                    dock.StandLat, dock.StandLon);
                 dock.Done(false,
                     "helper no aparcó en este gate en 90 s");
             }

@@ -307,6 +307,21 @@ public static class GroundLogic
     /// IS the docked helper: adopt it instead of removing it
     /// and hoping the sim allocator re-parks a new helper on
     /// the same freed gate.
+    /// Test 203: a gate claim requested before the helper
+    /// package finished writing starts as soon as the package
+    /// is present; it is never dropped by that race.
+    public static bool JetwayClaimCanStart(
+        bool packagePresent, bool claimPending,
+        bool alreadyPreparing) =>
+        packagePresent && claimPending && !alreadyPreparing;
+
+    /// ParkedATC allocator verdict: parked stable >60 m from
+    /// the stand for 10 s means another gate was chosen; it
+    /// will not relocate by waiting.
+    public static bool JetwayHelperAllocatorMiss(
+        double distanceM, double stableSeconds) =>
+        distanceM > 60 && stableSeconds >= 10;
+
     public static bool AdoptPlaceholderAsDocked(
         string placeholderType, string aircraftType,
         double distanceM) =>

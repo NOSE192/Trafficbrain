@@ -4573,6 +4573,11 @@ public partial class SimConnectClient : IDisposable
             _pendingDocks.Clear();
             _jetwayPreparedIcao = "";
             _jetwayPreparing = false;
+            lock (_jetwayClaimLock)
+            {
+                _jetwayClaimIcao = "";
+                _jetwayClaimPending = false;
+            }
             _pendingCreates.Clear();
             _pendingCreatesBySendId.Clear();
 

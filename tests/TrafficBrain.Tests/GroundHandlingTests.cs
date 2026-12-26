@@ -146,6 +146,33 @@ public class GroundHandlingTests
             .GetProperty("nodes").GetArrayLength());
     }
 
+    [Fact]
+    public void JetwayClaim_WaitsForPackageThenStarts()
+    {
+        // Log 203827 race: layout before package ready.
+        Assert.False(GroundLogic.JetwayClaimCanStart(
+            packagePresent: false, claimPending: true,
+            alreadyPreparing: false));
+        Assert.True(GroundLogic.JetwayClaimCanStart(
+            packagePresent: true, claimPending: true,
+            alreadyPreparing: false));
+        Assert.False(GroundLogic.JetwayClaimCanStart(
+            packagePresent: true, claimPending: true,
+            alreadyPreparing: true));
+        Assert.False(GroundLogic.JetwayClaimCanStart(
+            packagePresent: true, claimPending: false,
+            alreadyPreparing: false));
+    }
+
+    [Theory]
+    [InlineData(45, 30, false)]   // in gate tolerance
+    [InlineData(300, 5, false)]   // allocator may settle
+    [InlineData(300, 10, true)]   // stable on another gate
+    public void JetwayAllocatorMiss_StableFarHelper(
+        double dist, double stable, bool expected) =>
+        Assert.Equal(expected,
+            GroundLogic.JetwayHelperAllocatorMiss(dist, stable));
+
     [Theory]
     [InlineData("A20N", "A20N", 3.0, true)]
     [InlineData("A20N", "a20n", 20.0, true)]
