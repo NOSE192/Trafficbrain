@@ -187,13 +187,30 @@ public class GroundHandlingTests
     }
 
     [Theory]
-    [InlineData(45, 30, false)]   // in gate tolerance
-    [InlineData(300, 5, false)]   // allocator may settle
+    [InlineData(20, 30, false)]   // in gate tolerance
+    [InlineData(43, 5, false)]    // allocator may settle
+    // Log 235939: 43 m is the adjacent gate, not this one.
+    [InlineData(43, 10, true)]
     [InlineData(300, 10, true)]   // stable on another gate
     public void JetwayAllocatorMiss_StableFarHelper(
         double dist, double stable, bool expected) =>
         Assert.Equal(expected,
             GroundLogic.JetwayHelperAllocatorMiss(dist, stable));
+
+    [Fact]
+    public void JetwayGateTolerance_ExcludesAdjacentGate()
+    {
+        Assert.True(GroundLogic.JetwayHelperAtGate(3));
+        Assert.True(GroundLogic.JetwayHelperAtGate(25));
+        Assert.False(GroundLogic.JetwayHelperAtGate(43));
+        // Log 235939: 109 of 200 assigned never parked.
+        Assert.False(GroundLogic.JetwayHelperNotParked(
+            positionKnown: false, ageSeconds: 3));
+        Assert.True(GroundLogic.JetwayHelperNotParked(
+            positionKnown: false, ageSeconds: 8));
+        Assert.False(GroundLogic.JetwayHelperNotParked(
+            positionKnown: true, ageSeconds: 60));
+    }
 
     [Theory]
     [InlineData("A20N", "A20N", 3.0, true)]

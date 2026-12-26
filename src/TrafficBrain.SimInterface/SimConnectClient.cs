@@ -4611,6 +4611,7 @@ public partial class SimConnectClient : IDisposable
             _jetwayRequests.Clear();
             _jetwayPositionRequests.Clear();
             _nextJetwayPositionRequest = 3000;
+            _jetwayClaimAwaitingObjectId = 0;
             _pendingDocks.Clear();
             _jetwayPreparedIcao = "";
             _jetwayPreparing = false;

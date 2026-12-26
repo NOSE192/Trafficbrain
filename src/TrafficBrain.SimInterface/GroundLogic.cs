@@ -335,12 +335,34 @@ public static class GroundLogic
         helpersWithPosition >= helpersAtAirport ||
         waitedSeconds >= 15;
 
-    /// ParkedATC allocator verdict: parked stable >60 m from
-    /// the stand for 10 s means another gate was chosen; it
-    /// will not relocate by waiting.
+    /// Test 205 (log 235939): adjacent LEBL gates are ~43 m
+    /// apart, so the old 60 m tolerance removed GATE 258's
+    /// placeholder for a GATE 260 dock, the allocator
+    /// re-parked the helper at 258 and the verdict still said
+    /// ACOPLADO at 43 m. A helper holding THIS gate sits on
+    /// the stand pose (metres, not tens of metres).
+    public const double JetwayGateToleranceM = 25;
+
+    public static bool JetwayHelperAtGate(double distanceM) =>
+        distanceM <= JetwayGateToleranceM;
+
+    /// ParkedATC allocator verdict: parked stable beyond the
+    /// gate tolerance for 10 s means another gate was chosen;
+    /// it will not relocate by waiting.
     public static bool JetwayHelperAllocatorMiss(
         double distanceM, double stableSeconds) =>
-        distanceM > 60 && stableSeconds >= 10;
+        distanceM > JetwayGateToleranceM &&
+        stableSeconds >= 10;
+
+    /// Test 205: of 200 placeholders assigned at LEBL only
+    /// 91 ever reported a position; the other 109 were not
+    /// parked by the allocator and polling them flooded the
+    /// log with UNRECOGNIZED_ID (~110/s). A helper with no
+    /// position after this long is not parked: retire it
+    /// instead of polling it forever.
+    public static bool JetwayHelperNotParked(
+        bool positionKnown, double ageSeconds) =>
+        !positionKnown && ageSeconds >= 8;
 
     public static bool AdoptPlaceholderAsDocked(
         string placeholderType, string aircraftType,
