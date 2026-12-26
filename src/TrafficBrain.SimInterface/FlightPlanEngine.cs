@@ -272,6 +272,88 @@ public sealed class FlightPlan
     /// its speed schedule from here, not from a generic default.
     public AircraftPerformanceProfile Performance { get; }
 
+    /// Runway-configuration change while airborne (Cruise
+    /// included): the old plan kept DWIND/BASE/FINAL/missed
+    /// and TransitionToDownwind restored the OLD arrival
+    /// runway, silently undoing ApplyRunwayChange. Rebuild
+    /// every arrival-side leg for the new runway; departure
+    /// and en-route legs (already flown / still valid) and
+    /// the OFP stay. A STAR for the old runway is dropped
+    /// honestly (synthetic ARR01 gate) rather than flown
+    /// to the wrong threshold.
+    public FlightPlan WithArrivalRunway(
+        FlightPlanRunway runway)
+    {
+        var approach = new ApproachProcedure(
+            runway.ThresholdLatitude,
+            runway.ThresholdLongitude, runway.HeadingDeg);
+        var patternFt = Destination.ElevationFt +
+            ApproachProcedure.PatternAltitudeAglFt;
+        var baseFt = Destination.ElevationFt +
+            ApproachProcedure.BaseAltitudeAglFt;
+        var legs = Legs.Where(l => l.Type is
+            FlightPlanLegType.Departure or
+            FlightPlanLegType.Enroute).ToList();
+        if (Kind == FlightPlanKind.AirportToAirport)
+        {
+            var arr = approach.Offset(-12500, 0);
+            legs.Add(new FlightPlanLeg(
+                "ARR01", FlightPlanLegType.Arrival,
+                arr.Lat, arr.Lon,
+                Destination.ElevationFt + 3500,
+                Performance.ArrivalSpeedKts));
+        }
+        legs.Add(new FlightPlanLeg(
+            "DWIND", FlightPlanLegType.Approach,
+            approach.DownwindEnd.Lat,
+            approach.DownwindEnd.Lon, patternFt,
+            Performance.ApproachSpeedKts));
+        var baseSpeed = Math.Clamp(
+            Performance.FinalApproachSpeedKts + 22,
+            Performance.FinalApproachSpeedKts + 10,
+            Math.Max(Performance.FinalApproachSpeedKts + 10,
+                     Performance.ApproachSpeedKts));
+        legs.Add(new FlightPlanLeg(
+            "BASE", FlightPlanLegType.Approach,
+            approach.FinalIntercept.Lat,
+            approach.FinalIntercept.Lon, baseFt, baseSpeed));
+        legs.Add(new FlightPlanLeg(
+            "FINAL", FlightPlanLegType.Approach,
+            runway.ThresholdLatitude,
+            runway.ThresholdLongitude,
+            Destination.ElevationFt,
+            Performance.FinalApproachSpeedKts, FlyBy: false));
+        var map = approach.Offset(6000, 0);
+        var mapX = approach.Offset(6000,
+            -ApproachProcedure.DownwindOffsetMeters);
+        var missed = new[]
+        {
+            new FlightPlanLeg("MAP01",
+                FlightPlanLegType.MissedApproach,
+                map.Lat, map.Lon, patternFt,
+                Performance.ApproachSpeedKts),
+            new FlightPlanLeg("XWIND",
+                FlightPlanLegType.MissedApproach,
+                mapX.Lat, mapX.Lon, patternFt,
+                Performance.ApproachSpeedKts),
+            new FlightPlanLeg("DWIND",
+                FlightPlanLegType.MissedApproach,
+                approach.DownwindEnd.Lat,
+                approach.DownwindEnd.Lon, patternFt,
+                Performance.ApproachSpeedKts),
+        };
+        var warnings = Warnings.Concat(new[]
+        {
+            $"Arrival runway changed to {runway.Name}: " +
+            "STAR/approach rebuilt synthetic, OFP unchanged."
+        }).ToArray();
+        return new FlightPlan(Kind, Origin, Destination,
+            DepartureRunway, runway, legs, missed,
+            CruiseAltitudeFt, TotalDistanceMeters,
+            EstimatedEnrouteTime, warnings, Ofp,
+            DepartureProcedureName, null, Performance);
+    }
+
     /// ICAO-style route string, e.g.
     /// "LEBL/06R SIDNAME FIX1 UL110 FIX2 STARNAME LEMD/32L", with the
     /// airway named once when the route joins it.
@@ -935,6 +1017,18 @@ public sealed class FlightPlanGuidance
 
     public FlightPlan Plan { get; }
     public int ActiveLegIndex { get; private set; }
+
+    /// Resume at the same leg after a plan rebuild (runway
+    /// change in Cruise must not restart at departure).
+    /// Index is clamped; leg start = current position so
+    /// cross-track refers to the new line from here.
+    public void RestoreActiveLeg(
+        int index, double lat, double lon)
+    {
+        ActiveLegIndex = Math.Clamp(
+            index, 0, Plan.Legs.Count - 1);
+        _legStart = (lat, lon);
+    }
     public FlightPlanLeg ActiveLeg => Plan.Legs[ActiveLegIndex];
     public bool IsComplete => ActiveLegIndex >= Plan.Legs.Count - 1 &&
                               ActiveLeg.Name == "FINAL";

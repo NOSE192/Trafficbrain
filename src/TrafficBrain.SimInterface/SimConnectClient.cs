@@ -21,7 +21,7 @@ namespace TrafficBrain.SimInterface;
 ///  - Connection retries no longer give up after 10 attempts, so starting
 ///    TrafficBrain before MSFS is ready is fine.
 /// </summary>
-public class SimConnectClient : IDisposable
+public partial class SimConnectClient : IDisposable
 {
     private readonly ILogger<SimConnectClient> _logger;
     private readonly string _appName;
@@ -32,7 +32,8 @@ public class SimConnectClient : IDisposable
     // in: a spawn/despawn queued against a dead session (or while
     // MSFS was closed) must never run against the next connection.
     private readonly ConcurrentQueue<(int Generation,
-        Action<SimConnect> Command)> _commandQueue = new();
+        Action<SimConnect> Command, Action? OnDropped)>
+        _commandQueue = new();
     private volatile int _connectionGeneration;
     private volatile bool _running;
     private volatile bool _connected;
@@ -802,15 +803,14 @@ public class SimConnectClient : IDisposable
         StrobesOn = 2184, StrobesOff = 2185
     }
 
-    // Marshaller animation vars in their OWN definition (2191):
-    // if a model/sim build does not know them, only the
-    // marshaller write is rejected, never every vehicle frame.
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct MarshallerData
-    {
-        public double AircraftDistance;   // metres to stop point
-        public double AircraftHeadingError; // degrees
-    }
+    // Test 195: marshaller definition 2191 deleted.
+    // MARSHALLER AIRCRAFT HEADING ERROR does not exist in
+    // MSFS and DISTANCE is not settable: the sim dropped the
+    // unknown datum, definition became 8 bytes, and every
+    // 16-byte write failed INVALID_DATA_SIZE Index=5 every
+    // frame during marshaller guidance (hundreds/10 s).
+    // Marshaller animation is driven locally via GSX
+    // channel segments (stop/left/right/slow/straight).
 
     // Test 155 ROOT CAUSE (Jon's log: 70,909 INVALID_DATA_SIZE
     // from the first vehicle): position and the four ground-
@@ -1029,16 +1029,6 @@ public class SimConnectClient : IDisposable
         AddAlt("VELOCITY BODY Z", "meters per second"); // Test 173
         sc.RegisterDataDefineStruct<GroundVehicleAltData>(
             (DataDefinition)2192);
-        sc.AddToDataDefinition((DataDefinition)2191,
-            "MARSHALLER AIRCRAFT DISTANCE", "meters",
-            SIMCONNECT_DATATYPE.FLOAT64, 0.0f,
-            SimConnect.SIMCONNECT_UNUSED);
-        sc.AddToDataDefinition((DataDefinition)2191,
-            "MARSHALLER AIRCRAFT HEADING ERROR", "degrees",
-            SIMCONNECT_DATATYPE.FLOAT64, 0.0f,
-            SimConnect.SIMCONNECT_UNUSED);
-        sc.RegisterDataDefineStruct<MarshallerData>(
-            (DataDefinition)2191);
         // Test 164: wheel-steering writes (2210/2211)
         // removed: thousands of DATA_ERROR in Jon's log
         // (GEAR CENTER STEER ANGLE is not writable). GSX
@@ -1708,15 +1698,6 @@ public class SimConnectClient : IDisposable
                 deploy01, deploy: deploy01, stow: stow,
                 luggageCount: luggageCount);
         }
-        if (marshallerDistanceM.HasValue)
-            _simConnect.SetDataOnSimObject((DataDefinition)2191,
-                v.ObjectId, SIMCONNECT_DATA_SET_FLAG.DEFAULT,
-                new MarshallerData
-                {
-                    AircraftDistance = marshallerDistanceM.Value,
-                    AircraftHeadingError =
-                        marshallerHeadingErrorDeg ?? 0
-                });
     }
 
     /// Beacon/strobe for guidance vehicles (follow-me amber
@@ -1833,6 +1814,7 @@ public class SimConnectClient : IDisposable
     private enum TugPhase
     {
         Approach,   // arc drive to the align point ahead
+        Reapproach, // retry: drive back to align/staging
         Coupling,   // reversing the cradle onto the gear
         Coupled,    // rigid at the nose gear
         Unhitching, // driving forward out of the cradle
@@ -1857,6 +1839,7 @@ public class SimConnectClient : IDisposable
         public double Lat, Lon, HeadingDeg;
         public double SpeedMps;      // signed: + forward
         public double WheelbaseM = 6.83;
+        public double ReceiverOffsetM = -2.8;
         public double SteerDeg;
         public DateTime PhaseSinceUtc = DateTime.UtcNow;
         public volatile bool Coupled;
@@ -1868,6 +1851,7 @@ public class SimConnectClient : IDisposable
         public bool HasWithdrawTarget;
         public int ApproachSeg;
         public bool TimeoutLogged;
+        public int CouplingAttempts;
     }
 
     private readonly ConcurrentDictionary<string, TugState> _tugs =
@@ -1903,6 +1887,15 @@ public class SimConnectClient : IDisposable
     public bool TugClear(string key) =>
         !_tugs.TryGetValue(key, out var tug) || tug.Clear ||
         tug.Failed;
+
+    /// Test 195: honest tug state for AircraftManager. The old
+    /// TugCoupled() returned true for a FAILED tug, so pushback
+    /// moved with no tug at all.
+    public (bool Exists, bool Coupled, bool Failed)
+        TugStatus(string key) =>
+        _tugs.TryGetValue(key, out var tug)
+            ? (true, tug.Coupled, tug.Failed)
+            : (false, false, false);
 
     // Point offset from a lat/lon: forward/right metres in the
     // frame of headingDeg. Returns lat/lon.
@@ -2146,15 +2139,20 @@ public class SimConnectClient : IDisposable
     // Approach arc in aircraft frame (forward/right metres
     // from the nose gear), as lat/lon points.
     private static List<(double Lat, double Lon)> ApproachPath(
-        (double Lat, double Lon) gear, double heading)
+        (double Lat, double Lon) gear, double heading,
+        double wheelbaseM = 3.5)
     {
+        // Arc radius must exceed the tug's turning radius
+        // (wheelbase/tan32): at 7.5 m wheelbase the old fixed
+        // 11 m arc never aligned and the tug orbited.
+        var r = Math.Max(11.0, wheelbaseM * 1.9);
         var offsets = new List<(double Fwd, double Right)>
-            { (30, 24), (22, 22) };
+            { (16 + r + 3, r + 13), (16 + r * 0.55, r + 11) };
         for (var a = 0; a >= -180; a -= 10)
         {
             var rad = a * Math.PI / 180.0;
-            offsets.Add((16 + 11 * Math.Sin(rad),
-                11 + 11 * Math.Cos(rad)));
+            offsets.Add((16 + r * Math.Sin(rad),
+                r + r * Math.Cos(rad)));
         }
         return offsets.Select(o => OffsetPoint(gear.Lat,
             gear.Lon, heading, o.Fwd, o.Right)).ToList();
@@ -2340,7 +2338,7 @@ public class SimConnectClient : IDisposable
                     // point. Simulated offline: couples in
                     // ~37 s at any aircraft heading; point
                     // pursuit orbited the waypoint instead.
-                    var path = ApproachPath(gear, heading);
+                    var path = ApproachPath(gear, heading, tug.WheelbaseM);
                     var (carrot, remaining) = PathCarrot(tug, path);
                     DriveTugTowards(tug, carrot.Lat, carrot.Lon,
                         3.5, dt, stopAtTarget: false);
@@ -2350,19 +2348,33 @@ public class SimConnectClient : IDisposable
                     if (TugDistanceM(tug.Lat, tug.Lon,
                             align.Lat, align.Lon) < 1.5 &&
                         Math.Abs(WrapDeg(heading -
-                            tug.HeadingDeg)) < 30)
+                            tug.HeadingDeg)) < 12)
                         SetTugPhase(tug, TugPhase.Coupling, key,
                             "aligned ahead of gear, reversing " +
                             "cradle on");
-                    else if ((DateTime.UtcNow - tug.PhaseSinceUtc)
-                                 .TotalSeconds > 60 &&
-                                 !tug.TimeoutLogged)
+                    else if (GroundLogic.TugApproachNeedsRetry(
+                                 (DateTime.UtcNow -
+                                  tug.PhaseSinceUtc)
+                                     .TotalSeconds, remaining))
                     {
-                        tug.TimeoutLogged = true;
-                        _logger.LogWarning(
-                            "🚜 Tug approach timeout {Key}; still " +
-                            "driving to alignment, not coupling " +
-                            "without geometry", key);
+                        // Test 195: lost arc retries from the
+                        // align point instead of orbiting/log
+                        // only until the aircraft gives up.
+                        if (++tug.CouplingAttempts > 3)
+                        {
+                            tug.Failed = true;
+                            _logger.LogError(
+                                "🚜 Tug approach failed 3x " +
+                                "{Key}; pushback held", key);
+                        }
+                        else
+                        {
+                            tug.ApproachSeg = 0;
+                            SetTugPhase(tug,
+                                TugPhase.Reapproach, key,
+                                "approach lost, retry " +
+                                tug.CouplingAttempts);
+                        }
                     }
                     break;
                 }
@@ -2381,8 +2393,10 @@ public class SimConnectClient : IDisposable
                     var wantSteer = Math.Clamp(-err * 1.2, -32, 32);
                     tug.SteerDeg += Math.Clamp(
                         wantSteer - tug.SteerDeg, -45 * dt, 45 * dt);
+                    var originFwd = -tug.ReceiverOffsetM;
                     var want = Math.Min(0.9,
-                        Math.Sqrt(2 * 0.5 * Math.Max(0, fwd - 0.2)));
+                        Math.Sqrt(2 * 0.5 * Math.Max(0,
+                            fwd - originFwd)));
                     tug.SpeedMps += Math.Clamp(-want - tug.SpeedMps,
                         -1.1 * dt, 0.8 * dt);
                     var yawRate = tug.SpeedMps / tug.WheelbaseM *
@@ -2396,7 +2410,7 @@ public class SimConnectClient : IDisposable
                     tug.Lon += tug.SpeedMps * dt * Math.Sin(hRad) /
                         (111320.0 * Math.Cos(
                             tug.Lat * Math.PI / 180.0));
-                    if (fwd < 0.4 && Math.Abs(right) < 1.2)
+                    if (GroundLogic.TugCoupled(fwd + tug.ReceiverOffsetM, right))
                     {
                         tug.SpeedMps = 0;
                         tug.Coupled = true;
@@ -2407,15 +2421,60 @@ public class SimConnectClient : IDisposable
                             $"({tug.AircraftType}), lateral " +
                             $"{right:F2} m");
                     }
-                    else if ((DateTime.UtcNow - tug.PhaseSinceUtc)
-                                 .TotalSeconds > 40 &&
-                                 !tug.TimeoutLogged)
+                    else if (GroundLogic
+                                 .TugCouplingNeedsRetry(
+                                     fwd + tug.ReceiverOffsetM,
+                                     right, tug.SpeedMps,
+                                     (DateTime.UtcNow -
+                                      tug.PhaseSinceUtc)
+                                         .TotalSeconds))
                     {
-                        tug.TimeoutLogged = true;
-                        _logger.LogWarning(
-                            "🚜 Tug coupling timeout {Key}; still " +
-                            "reversing to gear, not coupled " +
-                            "without geometry", key);
+                        // Test 195: overshoot / lateral miss /
+                        // stall used to wedge the tug at the
+                        // gear forever. Drive forward to the
+                        // align point and reverse again.
+                        if (++tug.CouplingAttempts > 3)
+                        {
+                            tug.Failed = true;
+                            _logger.LogError(
+                                "🚜 Tug coupling failed 3x " +
+                                "{Key} fwd={Fwd:F1} " +
+                                "right={Right:F1}; pushback held",
+                                key, fwd, right);
+                        }
+                        else
+                            SetTugPhase(tug,
+                                TugPhase.Reapproach, key,
+                                $"coupling retry fwd={fwd:F1} " +
+                                $"right={right:F1}");
+                    }
+                    break;
+                }
+                case TugPhase.Reapproach:
+                {
+                    // Forward to the align point 16 m ahead of
+                    // the gear, then reverse on again. Heading
+                    // must roughly match the aircraft axis.
+                    var alignPt = OffsetPoint(gear.Lat, gear.Lon,
+                        heading, 16.0, 0);
+                    DriveTugTowards(tug, alignPt.Lat,
+                        alignPt.Lon, 2.0, dt);
+                    if (TugDistanceM(tug.Lat, tug.Lon,
+                            alignPt.Lat, alignPt.Lon) < 1.5 &&
+                        Math.Abs(WrapDeg(heading -
+                            tug.HeadingDeg)) < 12)
+                    {
+                        tug.SpeedMps = 0;
+                        SetTugPhase(tug, TugPhase.Coupling, key,
+                            "re-aligned, reversing cradle on");
+                    }
+                    else if ((DateTime.UtcNow - tug.PhaseSinceUtc)
+                                 .TotalSeconds > 45)
+                    {
+                        tug.Failed = true;
+                        _logger.LogError(
+                            "🚜 Tug reapproach timeout {Key}; " +
+                            "pushback held", key);
                     }
                     break;
                 }
@@ -2439,8 +2498,12 @@ public class SimConnectClient : IDisposable
                     tug.LastGearLat = gear.Lat;
                     tug.LastGearLon = gear.Lon;
                     tug.HasLastGear = true;
-                    tug.Lat = gear.Lat;
-                    tug.Lon = gear.Lon;
+                    // Origin sits receiver-offset from gear
+                    // (cradle behind origin on towbarless).
+                    var origin = OffsetPoint(gear.Lat, gear.Lon,
+                        heading, -tug.ReceiverOffsetM, 0);
+                    tug.Lat = origin.Lat;
+                    tug.Lon = origin.Lon;
                     var err = WrapDeg(heading - tug.HeadingDeg);
                     tug.SteerDeg = Math.Clamp(err * 1.5, -32, 32);
                     tug.HeadingDeg = (tug.HeadingDeg +
@@ -2538,6 +2601,8 @@ public class SimConnectClient : IDisposable
                     // VELOCITY BODY Z in m/s (wheel spin).
                     VelocityBodyZ = tug.SpeedMps
                 });
+            NotePoseWrite(_simConnect,
+                $"def=1960 tug object={tug.ObjectId} key={key}");
         }
     }
 
@@ -2797,14 +2862,22 @@ public class SimConnectClient : IDisposable
     /// Queue work to run on the SimConnect pump thread. This is the only
     /// supported way for other threads to touch SimConnect.
     /// </summary>
-    public void Enqueue(Action<SimConnect> command)
+    /// Returns false when dropped (queue full). onDropped
+    /// also runs if the command is discarded as belonging to
+    /// a dead connection generation, so one-shot claims
+    /// (data definitions) can roll back instead of wedging.
+    public bool Enqueue(Action<SimConnect> command,
+        Action? onDropped = null)
     {
         if (_commandQueue.Count > 1000)
         {
             _logger.LogWarning("SimConnect command queue full; dropping command");
-            return;
+            onDropped?.Invoke();
+            return false;
         }
-        _commandQueue.Enqueue((_connectionGeneration, command));
+        _commandQueue.Enqueue(
+            (_connectionGeneration, command, onDropped));
+        return true;
     }
 
     /// <summary>
@@ -2916,7 +2989,10 @@ public class SimConnectClient : IDisposable
         while (_commandQueue.TryDequeue(out var queued))
         {
             if (queued.Generation != _connectionGeneration)
-                continue; // queued for a dead session: drop it
+            {
+                queued.OnDropped?.Invoke();
+                continue;
+            } // queued for a dead session: drop it
             try
             {
                 queued.Command(_simConnect);
@@ -3329,6 +3405,27 @@ public class SimConnectClient : IDisposable
         }
     }
 
+    /// Test 195: attribute a SetDataOnSimObject just issued on
+    /// the pump thread, so INVALID_DATA_SIZE/DATA_ERROR names
+    /// the exact definition instead of a bare Index=5. Call
+    /// immediately after the write, same thread.
+    private readonly Dictionary<string, int> _poseSample = new();
+    public void NotePoseWrite(SimConnect sc, string what)
+    {
+        // Sample 1/60 per definition: attribution without a
+        // reflection invoke per aircraft per frame (stutter).
+        var n = _poseSample.TryGetValue(what, out var c)
+            ? c + 1 : 1;
+        _poseSample[what] = n;
+        if (n % 60 != 1) return;
+        var id = LastSentPacketId(sc);
+        if (!id.HasValue) return;
+        _poseWrites[id.Value] = what;
+        _poseOrder.Enqueue(id.Value);
+        while (_poseOrder.Count > 4000)
+            _poseWrites.Remove(_poseOrder.Dequeue());
+    }
+
     /// Register a create just issued on the pump thread so its
     /// CREATE_OBJECT_FAILED (or its timeout) reaches exactly the
     /// owner that asked: this aircraft, this vehicle, this tug,
@@ -3480,21 +3577,23 @@ public class SimConnectClient : IDisposable
         var exceptionName = ((SIMCONNECT_EXCEPTION)data.dwException).ToString();
         var poseMapped = _poseWrites.Remove(data.dwSendID,
             out var poseWhat);
-        if (poseMapped && exceptionName == "DATA_ERROR")
+        if (poseMapped && exceptionName is "DATA_ERROR" or
+                "INVALID_DATA_SIZE")
         {
             var key = poseWhat + " index=" + data.dwIndex;
             if (_reportedPoseErrors.Add(key))
                 _logger.LogError(
-                    "🧭 RECHAZADO pose DATA_ERROR: {Pose}. " +
+                    "🧭 RECHAZADO pose {Exception}: {Pose}. " +
                     "Index se conserva literal del SDK para aislar " +
                     "la definición de posición del probe de animación.",
-                    key);
+                    exceptionName, key);
         }
         // Audit 137: surveillance re-asks every second, so one bad
         // field would otherwise flood the log per object per
         // second (the DATA_ERROR lesson). Log at most 1 per 10 s
         // and count what was suppressed.
-        if (!(poseMapped && exceptionName == "DATA_ERROR") &&
+        if (!(poseMapped && exceptionName is "DATA_ERROR" or
+                "INVALID_DATA_SIZE") &&
             DateTime.UtcNow - _lastExceptionLog >= TimeSpan.FromSeconds(10))
         {
             _logger.LogWarning(
@@ -3506,7 +3605,8 @@ public class SimConnectClient : IDisposable
             _lastExceptionLog = DateTime.UtcNow;
             _suppressedExceptions = 0;
         }
-        else if (!(poseMapped && exceptionName == "DATA_ERROR"))
+        else if (!(poseMapped && exceptionName is "DATA_ERROR" or
+                "INVALID_DATA_SIZE"))
             _suppressedExceptions++;
         if (_probeWrites.TryGetValue(data.dwSendID,
                 out var probeWhat))
@@ -3550,6 +3650,9 @@ public class SimConnectClient : IDisposable
         var answered = _pendingCreates.FirstOrDefault(
             p => p.RequestId == data.dwRequestID);
         if (answered != null) ForgetPendingCreate(answered);
+        if (TryJetwayHelperAssigned(data.dwRequestID,
+                data.dwObjectID))
+            return;
         // Fire trucks are not aircraft: keep their ids for removal
         // on re-dispatch and never report them as aircraft spawns.
         if (data.dwRequestID is >= 1900 and <= 1903)
@@ -3768,9 +3871,18 @@ public class SimConnectClient : IDisposable
             ApplyGroundVehicleLightsLocked(sender, gv);
             return;
         }
-        if (_tugRequestKeys.TryGetValue(data.dwRequestID,
+        if (_tugRequestKeys.Remove(data.dwRequestID,
                 out var tugKey))
         {
+            // Late/superseded create: remove, never orphan a
+            // frozen tug or overwrite the live ObjectId.
+            if (!_tugs.TryGetValue(tugKey, out var existing) ||
+                existing.ObjectId != 0)
+            {
+                sender.AIRemoveObject(data.dwObjectID,
+                    (DataRequest)1967);
+                return;
+            }
             if (_tugs.TryGetValue(tugKey, out var tug))
             {
                 tug.ObjectId = data.dwObjectID;
@@ -3785,6 +3897,10 @@ public class SimConnectClient : IDisposable
                     tugModel.RearWheelsM is { } rw)
                     tug.WheelbaseM = Math.Clamp(
                         fw + rw, 2.2, 7.5);
+                tug.ReceiverOffsetM =
+                    GroundLogic.TugReceiverOffsetM(
+                        tugModel?.TowOffsetBackM,
+                        tugModel?.TowOffsetFrontM);
                 _logger.LogInformation(
                     "🚜 Tug {Title} created for {Key}, driving " +
                     "to the nose gear",
@@ -4297,6 +4413,8 @@ public class SimConnectClient : IDisposable
                     data.dwObjectID);
                 return;
             }
+            NoteJetwayHelperPosition(data.dwObjectID,
+                t.Title ?? "", t.Latitude, t.Longitude);
             TrafficPositionReceived?.Invoke(
                 data.dwObjectID, t.Latitude, t.Longitude);
             TrafficReceived?.Invoke(new SimTrafficInfo(
@@ -4450,6 +4568,11 @@ public class SimConnectClient : IDisposable
             _gvPending.Clear();
             // Pending creates belong to the dead session; their
             // owners are reset app-side, no callbacks fire here.
+            _jetwayHelpers.Clear();
+            _jetwayRequests.Clear();
+            _pendingDocks.Clear();
+            _jetwayPreparedIcao = "";
+            _jetwayPreparing = false;
             _pendingCreates.Clear();
             _pendingCreatesBySendId.Clear();
 
@@ -4481,7 +4604,11 @@ public class SimConnectClient : IDisposable
             // DrainCommandQueue also drops anything queued
             // while disconnected.
             var dropped = 0;
-            while (_commandQueue.TryDequeue(out _)) dropped++;
+            while (_commandQueue.TryDequeue(out var stale))
+        {
+            stale.OnDropped?.Invoke();
+            dropped++;
+        }
             if (dropped > 0)
                 _logger.LogWarning("Dropped {Count} queued SimConnect commands on disconnect", dropped);
         }

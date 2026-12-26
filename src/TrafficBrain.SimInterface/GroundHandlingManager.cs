@@ -39,6 +39,9 @@ public sealed partial class GroundHandlingManager
     // one-service test buttons still work, and flipping this
     // flag restores the full GSX/native sequence unchanged.
     public bool StaticTurnaroundMode { get; set; } = true;
+    /// Loaded airport ICAO (Program sets on layout): jetway
+    /// helper placeholders/dock are per-airport.
+    public string AirportIcao { get; set; } = "";
 
     private enum VehiclePhase
     { DrivingIn, Working, Withdrawing, Gone }
@@ -149,6 +152,7 @@ public sealed partial class GroundHandlingManager
         // must say requested/unverified, never connected
         // on trust (Jon log: "no stand pose, trusting").
         public bool JetwayRequested;
+        public bool JetwayHelperPending;
         public bool DeparturePrepStarted;
         public double ApuTimerSec = -1;
         public bool ApuReady;
@@ -1946,16 +1950,49 @@ public sealed partial class GroundHandlingManager
         t.JetwayToggled = true;
         t.JetwayConnectElapsedSec = 0;
         t.JetwayRequestedUtc = DateTime.UtcNow;
-        _sim.ToggleJetway(oid);
+        // Test 195: invisible ParkedATC helper is the only
+        // path that can actually dock; TOGGLE_JETWAY on our
+        // NonATC aircraft is ignored by MSFS. Helper verdict
+        // arrives via callback (<=90 s); failure falls back
+        // to rear stairs honestly.
+        if (_sim.JetwayHelperPackagePresent &&
+            AirportIcao.Length >= 3 &&
+            m.ArrivalStandPose is { } standPose)
+        {
+            t.JetwayHelperPending = true;
+            _sim.DockJetwayHelper(t.Key, AirportIcao,
+                m.Profile.Type.IcaoType,
+                standPose.Lat, standPose.Lon,
+                (ok, why) =>
+                {
+                    t.JetwayHelperPending = false;
+                    if (t.JetwayFallbackStairs) return;
+                    if (ok)
+                    {
+                        t.JetwayConnected = true;
+                        _logger.LogInformation(
+                            "🧰 Jetway ACOPLADA {Callsign} " +
+                            "stand {Stand} (helper ParkedATC)",
+                            m.Callsign, m.OriginStand);
+                    }
+                    else
+                        AddJetwayFallbackStairs(t,
+                            "helper: " + why);
+                });
+        }
+        else
+            _sim.ToggleJetway(oid);
         _logger.LogInformation(
             "🧰 Jetway solicitada {Callsign} stand {Stand} " +
             "parkingId={ParkingId} ObjectId={ObjectId} " +
-            "({Detail}); si en 20 s no se verifica, " +
-            "escalera trasera",
+            "({Detail}); si en {Timeout:F0} s no se " +
+            "verifica, escalera trasera",
             m.Callsign, m.OriginStand,
             m.StandParkingId >= 0
                 ? m.StandParkingId : m.ArrivalParkingId,
-            oid, detail);
+            oid, detail,
+            GroundLogic.JetwayTimeoutSec(
+                t.JetwayHelperPending));
     }
 
     /// Manual isolation test (test panel): one click sends
@@ -1976,7 +2013,7 @@ public sealed partial class GroundHandlingManager
         }
         _sim.ToggleJetway(oid);
         if (_active.TryGetValue(KeyOf(m), out var t) &&
-            t.Jetway)
+            t.Jetway && !t.JetwayHelperPending)
         {
             t.JetwayRequested = true;
             t.JetwayToggled = true;
@@ -2010,9 +2047,11 @@ public sealed partial class GroundHandlingManager
             !t.JetwayFallbackStairs &&
             t.JetwayRequestedUtc != DateTime.MinValue &&
             (DateTime.UtcNow - t.JetwayRequestedUtc)
-                .TotalSeconds >= 20)
+                .TotalSeconds >=
+                GroundLogic.JetwayTimeoutSec(
+                    t.JetwayHelperPending))
             AddJetwayFallbackStairs(t,
-                "20 s sin acople verificado");
+                "sin acople verificado (timeout)");
         if (t.Full || m.GetState() ==
                 AircraftManager.AircraftState.Complete)
             TryConnectJetway(t);
@@ -2083,6 +2122,7 @@ public sealed partial class GroundHandlingManager
                 t.JetwayToggled = false;
                 foreach (var js in t.Services.Where(x => x.Jetway))
                     js.Completed = true;
+                _sim.UndockJetwayHelper(t.Key);
                 _sim.ToggleJetway(joid);
                 _logger.LogInformation(
                     "🧰 Jetway disconnected {Callsign}",
@@ -2551,9 +2591,11 @@ public sealed partial class GroundHandlingManager
             t.JetwayConnectElapsedSec += dt;
         if (t.JetwayRequested && !t.JetwayConnected &&
             !t.JetwayFallbackStairs &&
-            t.JetwayConnectElapsedSec >= 20)
+            t.JetwayConnectElapsedSec >=
+                GroundLogic.JetwayTimeoutSec(
+                    t.JetwayHelperPending))
             AddJetwayFallbackStairs(t,
-                "20 s sin acople verificado");
+                $"{GroundLogic.JetwayTimeoutSec(t.JetwayHelperPending):F0} s sin acople verificado");
         foreach (var s in t.Services)
         {
             if (s.Vehicle is { } v)

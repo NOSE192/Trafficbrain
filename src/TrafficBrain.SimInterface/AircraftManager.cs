@@ -26,7 +26,14 @@ public class AircraftManager
     private readonly ILogger<AircraftManager> _logger;
     private readonly SimConnectClient _simConnect;
     private readonly object _sync = new();
-    private static bool _definitionsRegistered;
+    // Test 195: thread-safe claim (GroundLogic.DefinitionGate).
+    // The old static bool was checked under the per-instance
+    // _sync lock, so pump (Connected) + UI (spawn) could both
+    // register: AddToDataDefinition appends, definition size
+    // doubled, every SetData failed INVALID_DATA_SIZE Index=5
+    // (cbUnitSize) hundreds of times per 10 s in Jon's log.
+    private static readonly GroundLogic.DefinitionGate
+        _definitionGate = new();
     private readonly int _requestOffset;
     public string Callsign { get; set; } = "TBR001";
     /// Full generated identity (Test 169): codes, registration, squawk.
@@ -1125,7 +1132,7 @@ public class AircraftManager
     /// the Connected handler) actually re-registers instead of
     /// returning early on a stale static flag.
     public static void ResetDefinitionsRegistered() =>
-        _definitionsRegistered = false;
+        _definitionGate.Reset();
 
     /// P0-1: the sim object died with the session. Forget its
     /// id and every per-object latch (takeover, light mask,
@@ -1154,14 +1161,16 @@ public class AircraftManager
 
     public void RegisterDataDefinitions()
     {
-        lock (_sync)
-        {
-            if (_definitionsRegistered) return;
-            _definitionsRegistered = true;
-        }
+        if (!_definitionGate.TryClaim(out var gateGen)) return;
 
+        // Rollback if the queued registration is dropped
+        // (queue full / dead generation) or fails before the
+        // append-only definitions start; after Commit a
+        // retry would duplicate fields, so no rollback.
         _simConnect.Enqueue(sc =>
         {
+          try
+          {
             sc.MapClientEventToSimEvent(ClientEvent.FreezeLatLon, "FREEZE_LATITUDE_LONGITUDE_SET");
             sc.MapClientEventToSimEvent(ClientEvent.FreezeAlt, "FREEZE_ALTITUDE_SET");
             sc.MapClientEventToSimEvent(ClientEvent.FreezeAtt, "FREEZE_ATTITUDE_SET");
@@ -1205,6 +1214,7 @@ public class AircraftManager
             sc.AddClientEventToNotificationGroup(EventGroup.Highest, ClientEvent.ApuStarter, false);
             sc.SetNotificationGroupPriority(EventGroup.Highest, SimConnect.SIMCONNECT_GROUP_PRIORITY_HIGHEST);
 
+            _definitionGate.Commit(gateGen);
             sc.AddToDataDefinition(DataDefinition.GroundPosition, "PLANE LATITUDE", "degrees", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
             sc.AddToDataDefinition(DataDefinition.GroundPosition, "PLANE LONGITUDE", "degrees", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
             sc.AddToDataDefinition(DataDefinition.GroundPosition, "PLANE PITCH DEGREES", "degrees", SIMCONNECT_DATATYPE.FLOAT64, 0.0f, SimConnect.SIMCONNECT_UNUSED);
@@ -1254,6 +1264,21 @@ public class AircraftManager
             sc.RegisterDataDefineStruct<SIMCONNECT_DATA_INITPOSITION>(DataDefinition.InitPosition);
 
             _logger.LogInformation("AircraftManager data definitions registered");
+          }
+          catch (Exception ex)
+          {
+            var rolled = _definitionGate.Rollback(gateGen);
+            _logger.LogError(ex,
+                "Data definition registration failed; gate " +
+                (rolled ? "rolled back, retry allowed"
+                        : "committed, no retry until reconnect"));
+          }
+        }, onDropped: () =>
+        {
+            if (_definitionGate.Rollback(gateGen))
+                _logger.LogWarning(
+                    "Data definition registration dropped; " +
+                    "gate rolled back, retry allowed");
         });
     }
 
@@ -2259,25 +2284,42 @@ public class AircraftManager
     private void ReleaseTugLocked() =>
         _simConnect.ReleaseTug(TugKey);
 
+    private int _tugRedispatches;
     private bool TugReadyLocked()
     {
-        if (UseLiveTrafficBridge ||
-            _simConnect.TugCoupled(TugKey))
-            return true;
-        if ((DateTime.UtcNow - _tugWaitSinceUtc)
-                .TotalSeconds > 75)
+        // Test 195: pushback NEVER moves without a coupled tug
+        // (review: "el avión sigue sin él"). The old 75 s timer
+        // proceeded invisibly; approach+coupling legitimately
+        // takes longer after title retries. A failed tug is
+        // re-dispatched (fresh titles/approach) up to twice,
+        // then pushback holds honestly and logs once.
+        var (exists, coupled, failed) =
+            _simConnect.TugStatus(TugKey);
+        if (GroundLogic.PushbackMayStart(
+                UseLiveTrafficBridge, exists, coupled, failed))
         {
-            // Once per pushback: this logged every tick
-            // (3151 lines in 44 s in Jon's log) and the file
-            // writes themselves caused the stutter (Test 190).
-            if (!_tugNeverCoupledLogged)
-            {
-                _tugNeverCoupledLogged = true;
-                _logger.LogWarning(
-                    "🚜 {Callsign}: tug never coupled, proceeding " +
-                    "without it", Callsign);
-            }
+            _tugRedispatches = 0;
             return true;
+        }
+        if (failed && _tugRedispatches < 2)
+        {
+            _tugRedispatches++;
+            _logger.LogWarning(
+                "🚜 {Callsign}: tug failed, re-dispatch " +
+                "{Attempt}/2", Callsign, _tugRedispatches);
+            DispatchTugLocked();
+            return false;
+        }
+        if (!_tugNeverCoupledLogged &&
+            (DateTime.UtcNow - _tugWaitSinceUtc)
+                .TotalSeconds > 120)
+        {
+            _tugNeverCoupledLogged = true;
+            _logger.LogError(
+                "🚜 {Callsign}: tug not coupled after 120 s " +
+                "(exists={Exists} failed={Failed}); pushback " +
+                "HELD, aircraft will not move without tug",
+                Callsign, exists, failed);
         }
         return false;
     }
@@ -2458,6 +2500,66 @@ public class AircraftManager
         _logger.LogInformation(
             "🚜 Tow complete {Callsign}: parked at {Stand}, " +
             "runway/taxiway clear", Callsign, _towStandName);
+    }
+
+    /// Configuration change for an airborne arrival: axis,
+    /// assigned designator AND flight plan move together.
+    /// Updating only the axis left Cruise guidance flying
+    /// the old DWIND/FINAL and TransitionToDownwind then
+    /// restored the old runway (stale plan, ChatGPT P0).
+    public void ReassignArrivalRunway(
+        string name, double thresholdLat, double thresholdLon,
+        double heading, double lengthM,
+        double thresholdElevFt = double.NaN,
+        double farEndElevFt = double.NaN)
+    {
+        int activeIndex;
+        lock (_sync)
+        {
+            activeIndex = _flightPlanGuidance?
+                .ActiveLegIndex ?? 0;
+            if (CurrentFlightPlan != null)
+            {
+                CurrentFlightPlan =
+                    CurrentFlightPlan.WithArrivalRunway(
+                        new FlightPlanRunway(name,
+                            thresholdLat, thresholdLon,
+                            heading, lengthM));
+                _flightPlanGuidance =
+                    new FlightPlanGuidance(CurrentFlightPlan);
+                // Preserved departure/en-route legs keep
+                // their index; an index that pointed into
+                // the rebuilt arrival side clamps onto
+                // ARR01/DWIND instead of restarting.
+                _flightPlanGuidance.RestoreActiveLeg(
+                    activeIndex, _currentLat, _currentLon);
+                ActiveFlightPlanLeg =
+                    _flightPlanGuidance.ActiveLeg.Name;
+                _approach = new ApproachProcedure(
+                    thresholdLat, thresholdLon, heading);
+                _downwindPoint = _approach.DownwindEnd;
+                _basePoint = _approach.FinalIntercept;
+                _finalPoint = (thresholdLat, thresholdLon);
+                if (_state is AircraftState.Downwind or
+                        AircraftState.Base)
+                {
+                    var pt = _state == AircraftState.Downwind
+                        ? _downwindPoint : _basePoint;
+                    if (pt.HasValue)
+                    {
+                        _targetLat = pt.Value.Lat;
+                        _targetLon = pt.Value.Lon;
+                    }
+                }
+            }
+            AssignedRunway = name;
+        }
+        SetRunwayAxis(thresholdLat, thresholdLon, heading,
+            lengthM, thresholdElevFt, farEndElevFt);
+        _logger.LogInformation(
+            "🧭 {C} llegada reasignada RWY {R}: plan " +
+            "reconstruido, leg activo {L}",
+            Callsign, name, ActiveFlightPlanLeg);
     }
 
     public void SetRunwayAxis(double thresholdLat, double thresholdLon,
@@ -4847,6 +4949,8 @@ public class AircraftManager
         };
         sc.SetDataOnSimObject(DataDefinition.AirPosition, objectId,
                               SIMCONNECT_DATA_SET_FLAG.DEFAULT, pos);
+        _simConnect.NotePoseWrite(sc,
+            $"def=12 AirPosition object={objectId} {Callsign}");
 
         // Body velocity, fork-style: written about once a second or on
         // a big change, zero on the ground. Writing it every frame can

@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 194;
+    private const int TestNumber = 196;
 
     private static SimConnectClient? _simConnect;
     // Test 173: last read-only GSX snapshot of the USER aircraft
@@ -315,7 +315,7 @@ public partial class ProgramH4
             FsltlCatalog.LoadIndex(communityRoots,
                 System.IO.Path.Combine(
                     AppDomain.CurrentDomain.BaseDirectory,
-                    "fsltl-titles-cache-v194.json"));
+                    "fsltl-titles-cache-v196.json"));
             _ = System.Threading.Tasks.Task.Run(() =>
                 GsxAircraftProfiles.Load(communityRoots));
             // Test 181: door/cargo stations from the FSLTL
@@ -334,7 +334,16 @@ public partial class ProgramH4
                         AppDomain.CurrentDomain.BaseDirectory,
                         // v153: new roles (ACU/ASU/cobus/ULD/
                         // chocks) force a fresh GSX scan.
-                        "ground-vehicles-cache-v194.json")));
+                        "ground-vehicles-cache-v196.json")));
+            // Test 195: invisible ParkedATC jetway helper
+            // package (written locally; sim restart loads it).
+            _ = System.Threading.Tasks.Task.Run(() =>
+                Log.Information("🧰 Jetway helper: {Status}",
+                    _simConnect.EnsureJetwayHelperPackage(
+                        communityRoots,
+                        AircraftProfileCatalog.All.Values.Select(
+                            t => (t.Type.IcaoType,
+                                t.Type.WingspanMeters)))));
             var firstManager = new AircraftManager(
                 loggerFactory.CreateLogger<AircraftManager>(), _simConnect, _nextRequestOffset);
             _nextRequestOffset += 10;
@@ -407,6 +416,7 @@ public partial class ProgramH4
                         m.UpdateKinematics(simTime);
                     _simConnect.UpdateFireTrucks(simTime);
                     _simConnect.UpdateTugs(simTime);
+                    _simConnect.UpdateJetwayHelpers();
                     if (_groundHandling != null)
                         _groundHandling.VehicleEdges = _vehicleEdges;
                     _groundHandling?.Update(simTime, fleet,
@@ -1856,7 +1866,18 @@ public partial class ProgramH4
                 OnFlightPlanAirportReceived;
             _simConnect.FacilityLayoutReceived += layout =>
             {
-                try { ApplyFacilityLayout(layout); }
+                try
+                {
+                    ApplyFacilityLayout(layout);
+                    if (_groundHandling != null &&
+                        _airportIdent.Length >= 3)
+                    {
+                        _groundHandling.AirportIcao =
+                            _airportIdent;
+                        _simConnect.PrepareJetwayPlaceholders(
+                            _airportIdent);
+                    }
+                }
                 catch (Exception ex)
                 {
                     Log.Error(ex, "Failed to apply facility layout");
@@ -5926,17 +5947,19 @@ public partial class ProgramH4
                 // Go around on the OLD axis first; only then
                 // re-sequence to the new arrival runway.
                 if (unsafeOld) m.StartGoAround("runway configuration change");
-                m.SetRunwayAxis(target.Lat,target.Lon,target.Heading,
-                    target.Length,target.ThrElevFt,target.FarElevFt);
-                m.AssignedRunway = RunwayDesignator(target);
+                m.ReassignArrivalRunway(
+                    RunwayDesignator(target), target.Lat,
+                    target.Lon, target.Heading, target.Length,
+                    target.ThrElevFt, target.FarElevFt);
                 break;
               case AircraftManager.AircraftState.Base:
               case AircraftManager.AircraftState.Downwind:
               case AircraftManager.AircraftState.Cruise:
               case AircraftManager.AircraftState.GoAround:
-                m.SetRunwayAxis(target.Lat,target.Lon,target.Heading,
-                    target.Length,target.ThrElevFt,target.FarElevFt);
-                m.AssignedRunway = RunwayDesignator(target);
+                m.ReassignArrivalRunway(
+                    RunwayDesignator(target), target.Lat,
+                    target.Lon, target.Heading, target.Length,
+                    target.ThrElevFt, target.FarElevFt);
                 break;
               case AircraftManager.AircraftState.TaxiOut:
               case AircraftManager.AircraftState.HoldingShort:

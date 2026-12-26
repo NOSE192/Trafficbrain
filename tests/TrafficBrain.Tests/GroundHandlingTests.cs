@@ -1,0 +1,177 @@
+using TrafficBrain.SimInterface;
+using Xunit;
+
+namespace TrafficBrain.Tests;
+
+/// Test 195: ground handling had no tests at all (review
+/// 2026-12-26) while tug/jetway/definition faults lived there.
+/// These cover the pure decisions in GroundLogic; the sim-side
+/// effects still need Jon's MSFS to confirm.
+public class GroundHandlingTests
+{
+    [Fact]
+    public void DefinitionGate_ClaimsOncePerGeneration()
+    {
+        var gate = new GroundLogic.DefinitionGate();
+        Assert.True(gate.TryClaim());
+        Assert.False(gate.TryClaim());
+        gate.Reset();
+        Assert.True(gate.TryClaim());
+        Assert.Equal(2, gate.Generation);
+    }
+
+    [Fact]
+    public void DefinitionGate_ConcurrentClaims_ExactlyOneWins()
+    {
+        // Regression: static bool under a per-instance lock let
+        // pump + UI threads both register definitions, appending
+        // duplicate fields -> INVALID_DATA_SIZE on every write.
+        var gate = new GroundLogic.DefinitionGate();
+        var wins = 0;
+        Parallel.For(0, 64, _ =>
+        {
+            if (gate.TryClaim()) Interlocked.Increment(ref wins);
+        });
+        Assert.Equal(1, wins);
+    }
+
+    [Theory]
+    [InlineData(0.2, 0.0, true)]
+    [InlineData(0.4, 1.1, true)]
+    [InlineData(-0.6, -1.1, true)]
+    [InlineData(-2.0, 0.0, false)]  // reversed through gear
+    [InlineData(0.2, 1.5, false)]   // lateral miss
+    [InlineData(3.0, 0.0, false)]   // not there yet
+    public void TugCoupled_CaptureBox(
+        double fwd, double right, bool expected) =>
+        Assert.Equal(expected,
+            GroundLogic.TugCoupled(fwd, right));
+
+    [Theory]
+    [InlineData(-1.0, 0.0, -0.5, 5, true)]   // overshoot
+    [InlineData(0.5, 2.0, 0.0, 5, true)]     // lateral miss
+    [InlineData(5.0, 0.0, 0.0, 30, true)]    // stalled
+    [InlineData(5.0, 0.0, -0.8, 30, false)]  // still reversing
+    [InlineData(5.0, 0.0, -0.8, 5, false)]
+    public void TugCouplingRetry(
+        double fwd, double right, double speed, double elapsed,
+        bool expected) =>
+        Assert.Equal(expected,
+            GroundLogic.TugCouplingNeedsRetry(
+                fwd, right, speed, elapsed));
+
+    [Fact]
+    public void Pushback_NeverStartsWithoutCoupledTug()
+    {
+        Assert.True(GroundLogic.PushbackMayStart(
+            false, true, true, false));
+        Assert.False(GroundLogic.PushbackMayStart(
+            false, true, false, false));
+        Assert.False(GroundLogic.PushbackMayStart(
+            false, true, true, true));   // failed tug
+        Assert.False(GroundLogic.PushbackMayStart(
+            false, false, false, false)); // no tug at all
+        Assert.True(GroundLogic.PushbackMayStart(
+            true, false, false, false));  // bridge mode
+    }
+
+    [Fact]
+    public void JetwayHelper_TitleAndCfgAgree()
+    {
+        var title = GroundLogic.JetwayHelperTitle("a388");
+        Assert.Equal("TrafficBrain Jetway Helper A388", title);
+        var cfg = GroundLogic.JetwayHelperAircraftCfg("A388", 79.8);
+        Assert.Contains("title=\"" + title + "\"", cfg);
+        Assert.Contains("isUserSelectable=0", cfg);
+        Assert.Contains("wing_span=261.8", cfg);
+    }
+
+    [Fact]
+    public void JetwayHelper_ManifestAndLayoutAreJson()
+    {
+        using var manifest = System.Text.Json.JsonDocument.Parse(
+            GroundLogic.JetwayHelperManifestJson());
+        Assert.Equal("AIRCRAFT",
+            manifest.RootElement
+                .GetProperty("content_type").GetString());
+        using var layout = System.Text.Json.JsonDocument.Parse(
+            GroundLogic.JetwayHelperLayoutJson(new[]
+            {
+                ("SimObjects\\Airplanes\\X\\aircraft.cfg", 123L)
+            }));
+        var entry = layout.RootElement
+            .GetProperty("content")[0];
+        Assert.Equal("SimObjects/Airplanes/X/aircraft.cfg",
+            entry.GetProperty("path").GetString());
+        Assert.Equal(123, entry.GetProperty("size").GetInt64());
+    }
+
+    [Fact]
+    public void NearestPlaceholder_WithinToleranceOnly()
+    {
+        var stands = new[]
+        {
+            (41.297, 2.083),   // ~0 m from target below
+            (41.307, 2.083),   // ~1.1 km north
+        };
+        Assert.Equal(0, GroundLogic.NearestPlaceholderIndex(
+            stands, 41.2971, 2.083, 60));
+        Assert.Equal(-1, GroundLogic.NearestPlaceholderIndex(
+            stands, 41.35, 2.083, 60));
+    }
+}
+
+public class Test196P0Tests
+{
+    [Fact]
+    public void DefinitionGate_RollbackOnlyBeforeCommit()
+    {
+        var gate = new GroundLogic.DefinitionGate();
+        Assert.True(gate.TryClaim(out var gen));
+        Assert.True(gate.Rollback(gen));       // dropped queue
+        Assert.True(gate.TryClaim(out gen));   // retry allowed
+        Assert.True(gate.Commit(gen));
+        Assert.False(gate.Rollback(gen));      // append-only now
+        Assert.False(gate.TryClaim());
+        gate.Reset();
+        Assert.True(gate.TryClaim(out var gen2));
+        Assert.False(gate.Rollback(gen));      // stale generation
+        Assert.True(gate.Rollback(gen2));
+    }
+
+    [Fact]
+    public void JetwayTimeout_HelperGets100Direct20()
+    {
+        Assert.Equal(100, GroundLogic.JetwayTimeoutSec(true));
+        Assert.Equal(20, GroundLogic.JetwayTimeoutSec(false));
+    }
+
+    [Fact]
+    public void RunwayChangeInCruise_RebuildsArrivalLegs()
+    {
+        var origin = new FlightPlanAirport(
+            "LEBL", 41.297, 2.083, 12);
+        var dest = new FlightPlanAirport(
+            "LEMD", 40.472, -3.561, 2000);
+        var plan = FlightPlanEngine.Create(
+            new FlightPlanRequest(origin, dest,
+                new FlightPlanRunway("06R", 41.29, 2.07, 60, 3352),
+                new FlightPlanRunway("32L", 40.48, -3.58, 320, 3500)));
+        var changed = plan.WithArrivalRunway(
+            new FlightPlanRunway("14R", 40.50, -3.54, 140, 3500));
+        Assert.Equal("14R", changed.ArrivalRunway.Name);
+        Assert.Contains("LEMD/14R", changed.Route);
+        var final = changed.Legs[^1];
+        Assert.Equal("FINAL", final.Name);
+        Assert.Equal(40.50, final.Latitude, 6);
+        Assert.Equal(-3.54, final.Longitude, 6);
+        Assert.All(changed.MissedApproachLegs,
+            l => Assert.NotEqual(
+                plan.MissedApproachLegs[0].Latitude,
+                l.Latitude));
+        // En-route legs preserved, guidance resumes there.
+        var guidance = new FlightPlanGuidance(changed);
+        guidance.RestoreActiveLeg(2, 41.0, 0.0);
+        Assert.Equal(2, guidance.ActiveLegIndex);
+    }
+}

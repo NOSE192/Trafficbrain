@@ -1,0 +1,237 @@
+using System.Text.Json;
+
+namespace TrafficBrain.SimInterface;
+
+/// Test 195: pure ground-handling decisions, extracted so the
+/// tug/jetway/definition logic is unit-testable without MSFS.
+/// SimConnectClient/GroundHandlingManager own the side effects;
+/// everything here is arithmetic and string building only.
+public static class GroundLogic
+{
+    /// Thread-safe one-shot claim for SimConnect data-definition
+    /// registration. Definitions are per-connection and
+    /// AddToDataDefinition APPENDS fields: registering the same
+    /// definition twice makes every later SetDataOnSimObject
+    /// fail INVALID_DATA_SIZE (parameter 5 = cbUnitSize) because
+    /// the struct no longer matches the definition size. The old
+    /// AircraftManager guard was a static bool checked under a
+    /// PER-INSTANCE lock, so the pump thread (Connected) and the
+    /// UI thread (spawn) could both claim it and register twice.
+    public sealed class DefinitionGate
+    {
+        private readonly object _lock = new();
+        private bool _claimed;
+        private bool _committed;
+        private int _generation;
+
+        /// True for exactly one caller per generation.
+        public bool TryClaim() => TryClaim(out _);
+
+        public bool TryClaim(out int generation)
+        {
+            lock (_lock)
+            {
+                generation = _generation;
+                if (_claimed) return false;
+                _claimed = true;
+                _committed = false;
+                generation = ++_generation;
+                return true;
+            }
+        }
+
+        /// Registration reached the append-only definitions:
+        /// from here a failure must NOT roll back, or a retry
+        /// would append duplicate fields (INVALID_DATA_SIZE).
+        public bool Commit(int generation)
+        {
+            lock (_lock)
+            {
+                if (!_claimed || generation != _generation)
+                    return false;
+                _committed = true;
+                return true;
+            }
+        }
+
+        /// Undo a claim whose queued registration was dropped
+        /// (queue full / stale connection generation) or failed
+        /// before Commit. Generation-checked so a late drop
+        /// from an old session cannot unclaim a newer one.
+        public bool Rollback(int generation)
+        {
+            lock (_lock)
+            {
+                if (!_claimed || _committed ||
+                    generation != _generation) return false;
+                _claimed = false;
+                return true;
+            }
+        }
+
+        /// New SimConnect session: definitions must register again.
+        public void Reset()
+        {
+            lock (_lock) { _claimed = false; _committed = false; }
+        }
+
+        public int Generation
+        {
+            get { lock (_lock) return _generation; }
+        }
+    }
+
+    /// One jetway verdict deadline: helper ParkedATC needs
+    /// up to 90 s to park/dock, direct TOGGLE_JETWAY 20 s.
+    /// The old generic 20 s Tick killed helper attempts at
+    /// 20 s while TickArrivalShutdown waited 100 s.
+    public static double JetwayTimeoutSec(bool helperPending) =>
+        helperPending ? 100 : 20;
+
+    // ---- Pushback tug coupling geometry (aircraft frame) ----
+
+    /// Cradle on the nose gear: tug origin within the capture
+    /// box ahead of the gear and near the axis. Overshoot past
+    /// the gear (fwd < -0.6) is NOT coupled: the old fwd < 0.4
+    /// test coupled a tug that had reversed metres through the
+    /// gear, and a lateral miss stopped dead wedged forever.
+    public static bool TugCoupled(double fwdM, double rightM) =>
+        fwdM is >= -0.6 and <= 0.4 && Math.Abs(rightM) < 1.2;
+
+    /// Coupling attempt is lost and must re-approach: overshot,
+    /// lateral miss at the gear, or stalled reversing.
+    public static bool TugCouplingNeedsRetry(
+        double fwdM, double rightM, double speedMps,
+        double phaseElapsedSec) =>
+        fwdM < -0.6 ||
+        (fwdM < 1.0 && Math.Abs(rightM) >= 1.2) ||
+        (phaseElapsedSec > 25 && Math.Abs(speedMps) < 0.05 &&
+         fwdM > 1.0);
+
+    /// Approach arc is lost (orbiting / never aligning).
+    public static bool TugApproachNeedsRetry(
+        double phaseElapsedSec, double remainingM) =>
+        phaseElapsedSec > 60 && remainingM > 4;
+
+    /// Aircraft may start pushback only with a real coupled tug
+    /// (or bridge mode). A failed/absent tug blocks honestly
+    /// instead of the old 75 s "proceeding without it".
+    /// Receiver (cradle/towbar head) offset from tug origin,
+    /// metres forward. GSX towbarless cradle sits BEHIND the
+    /// origin (tow_offset_back); parking the origin on the
+    /// gear (pre-195) left the cradle metres away visually.
+    public static double TugReceiverOffsetM(
+        double? towOffsetBackM, double? towOffsetFrontM) =>
+        towOffsetBackM is > 0.3 ? -towOffsetBackM.Value
+        : towOffsetFrontM is > 0.3 ? towOffsetFrontM.Value
+        : -2.8; // native ASO pushback cradle
+
+    public static bool PushbackMayStart(
+        bool bridgeMode, bool tugExists, bool tugCoupled,
+        bool tugFailed) =>
+        bridgeMode || (tugExists && tugCoupled && !tugFailed);
+
+    // ---- Jetway helper (invisible ParkedATC placeholder) ----
+
+    /// Helper title per aircraft type; the door geometry comes
+    /// from that type's flight_model.cfg interactive_point.0
+    /// copied into the helper package on Jon's PC.
+    public static string JetwayHelperTitle(string icaoType) =>
+        "TrafficBrain Jetway Helper " +
+        (string.IsNullOrWhiteSpace(icaoType)
+            ? "A20N" : icaoType.Trim().ToUpperInvariant());
+
+    public const string JetwayHelperPackageFolder =
+        "trafficbrain-jetway-helper";
+
+    /// manifest.json for the helper Community package.
+    public static string JetwayHelperManifestJson() =>
+        JsonSerializer.Serialize(new
+        {
+            dependencies = Array.Empty<object>(),
+            content_type = "AIRCRAFT",
+            title = "TrafficBrain Jetway Helper",
+            manufacturer = "TrafficBrain",
+            creator = "TrafficBrain",
+            package_version = "0.1.0",
+            minimum_game_version = "1.0.0",
+            release_notes = new
+            {
+                neutral = new
+                {
+                    LastUpdate = "",
+                    OlderHistory = ""
+                }
+            }
+        }, new JsonSerializerOptions { WriteIndented = true });
+
+    /// layout.json entries (path/size/date) for package files.
+    public static string JetwayHelperLayoutJson(
+        IEnumerable<(string Path, long Size)> files) =>
+        JsonSerializer.Serialize(new
+        {
+            content = files.Select(f => new
+            {
+                path = f.Path.Replace('\\', '/'),
+                size = f.Size,
+                date = 0
+            }).ToArray()
+        }, new JsonSerializerOptions { WriteIndented = true });
+
+    /// aircraft.cfg for one invisible helper type. No model
+    /// LODs are referenced (model.cfg points at an empty glTF),
+    /// wing span is the real type span so the sim allocates a
+    /// gate that fits, and the title matches JetwayHelperTitle.
+    public static string JetwayHelperAircraftCfg(
+        string icaoType, double wingSpanM)
+    {
+        var type = string.IsNullOrWhiteSpace(icaoType)
+            ? "A20N" : icaoType.Trim().ToUpperInvariant();
+        return
+            "[VERSION]\r\nmajor=1\r\nminor=0\r\n\r\n" +
+            "[GENERAL]\r\nicao_type_designator=\"" + type +
+            "\"\r\nicao_manufacturer=\"TrafficBrain\"\r\n" +
+            "icao_model=\"Jetway Helper\"\r\n" +
+            "icao_engine_type=\"Jet\"\r\n" +
+            "icao_engine_count=2\r\n" +
+            "icao_WTC=\"M\"\r\n\r\n" +
+            "[FLTSIM.0]\r\n" +
+            "title=\"" + JetwayHelperTitle(type) + "\"\r\n" +
+            "model=\"\"\r\npanel=\"\"\r\nsound=\"\"\r\n" +
+            "texture=\"\"\r\nkb_checklists=\"\"\r\n" +
+            "kb_reference=\"\"\r\ndescription=\"Invisible " +
+            "ParkedATC placeholder so MSFS docks the jetway " +
+            "to the TrafficBrain aircraft on this gate.\"\r\n" +
+            "ui_manufacturer=\"TrafficBrain\"\r\n" +
+            "ui_type=\"Jetway Helper " + type + "\"\r\n" +
+            "ui_variation=\"Helper\"\r\n" +
+            "ui_createdby=\"TrafficBrain\"\r\n" +
+            "atc_id=\"TBJW\"\r\natc_airline=\"\"\r\n" +
+            "atc_flight_number=\"\"\r\n" +
+            "isAirTraffic=1\r\nisUserSelectable=0\r\n\r\n" +
+            "[aircraft_geometry]\r\n" +
+            "wing_span=" +
+            (wingSpanM * 3.28084).ToString("F1",
+                System.Globalization.CultureInfo.InvariantCulture) +
+            "\r\n";
+    }
+
+    /// Placeholder selection: the placeholder parked nearest the
+    /// target stand (within tolerance) is the one holding it.
+    public static int NearestPlaceholderIndex(
+        IReadOnlyList<(double Lat, double Lon)> placeholders,
+        double lat, double lon, double toleranceM)
+    {
+        var best = -1;
+        var bestDist = toleranceM;
+        for (var i = 0; i < placeholders.Count; i++)
+        {
+            var north = (placeholders[i].Lat - lat) * 111320.0;
+            var east = (placeholders[i].Lon - lon) * 111320.0 *
+                Math.Cos(lat * Math.PI / 180.0);
+            var d = Math.Sqrt(north * north + east * east);
+            if (d < bestDist) { bestDist = d; best = i; }
+        }
+        return best;
+    }
+}
