@@ -83,6 +83,16 @@ public partial class SimConnectClient
     // flooding position polls with UNRECOGNIZED_ID.
     private uint _jetwayClaimAwaitingObjectId;
     private DateTime _jetwayClaimAwaitingSinceUtc;
+    // Test 207: placeholders claim gates but their jetways
+    // must stay home until an aircraft actually parks
+    // there (photos 2026-12-27: every empty stand showed
+    // jetway deployed + pushback tug). After the claim,
+    // retract each placeholder's bridge staggered; adopt
+    // re-docks with TOGGLE_JETWAY on the ParkedATC helper.
+    private readonly Queue<uint> _jetwayRetractQueue =
+        new();
+    private DateTime _jetwayNextRetractUtc =
+        DateTime.MinValue;
     private string? _jetwayPackageRoot;
 
     private sealed class PendingDock
@@ -266,7 +276,7 @@ public partial class SimConnectClient
             var isNew = _jetwayPackageRoot != pkg ||
                 written.Count > 0; // Test 200: cfg set changed
             _jetwayPackageRoot = pkg;
-            var msg = $"paquete helper 0.4.0 en {pkg} " +
+            var msg = $"paquete helper 0.6.0 en {pkg} " +
                 $"({typeList.Count} tipos)" +
                 (isNew
                     ? "; si es nuevo o cambió, reinicia " +
@@ -436,6 +446,10 @@ public partial class SimConnectClient
     {
         _jetwayPreparing = false;
         _jetwayClaimAwaitingObjectId = 0;
+        foreach (var h in _jetwayHelpers.Values
+                     .Where(h => h.Icao == icao &&
+                         h.DockKey.Length == 0 && !h.Docked))
+            _jetwayRetractQueue.Enqueue(h.ObjectId);
         _logger.LogInformation(
             "🧰 Jetway helper: {Count} gates reclamados " +
             "en {Icao} con placeholders invisibles ({Why})",
@@ -807,6 +821,9 @@ public partial class SimConnectClient
             {
                 ph.Docked = true;
                 ph.DockKey = dock.Key;
+                // Bridge was retracted after the claim;
+                // ParkedATC helper accepts TOGGLE_JETWAY.
+                ToggleJetway(ph.ObjectId);
                 ClearSharedStandPlaceholders(dock, ph.ObjectId);
                 _pendingDocks.Remove(dock.Key);
                 _logger.LogInformation(
@@ -928,6 +945,19 @@ public partial class SimConnectClient
     {
         TryStartJetwayClaim();
         PollJetwayHelperPositions();
+        if (_jetwayRetractQueue.Count > 0 &&
+            DateTime.UtcNow >= _jetwayNextRetractUtc)
+        {
+            _jetwayNextRetractUtc =
+                DateTime.UtcNow.AddMilliseconds(200);
+            var retractId = _jetwayRetractQueue.Dequeue();
+            if (_jetwayHelpers.TryGetValue(retractId,
+                    out var rh) && !rh.Docked &&
+                rh.DockKey.Length == 0)
+                // Test 208: symmetric toggle, no flight
+                // plan (helper must never taxi out).
+                ToggleJetway(retractId);
+        }
         // Verified claim chain timeout: the awaiting
         // placeholder never parked (gates full), so the
         // claim ends with the parked count it reached.

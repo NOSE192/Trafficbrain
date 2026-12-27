@@ -91,6 +91,7 @@ public partial class SimConnectClient : IDisposable
         public int TaxiParkingCount;
         public int TaxiPathCount;
         public int TaxiNameCount;
+        public int JetwayCount;
     }
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
@@ -142,6 +143,22 @@ public partial class SimConnectClient : IDisposable
         public float Radius;
         public float BiasX;
         public float BiasZ;
+        public int AirlineCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
+    private struct FacilityAirlineData
+    {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 8)]
+        public string Name;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct FacilityJetwayData
+    {
+        public int ParkingGate;
+        public int ParkingSuffix;
+        public int ParkingSpot;
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi, Pack = 1)]
@@ -377,7 +394,8 @@ public partial class SimConnectClient : IDisposable
     public sealed record FacilityParking(
         int Index, int Type, int Name, int Suffix, int Number,
         double Heading, double RadiusMeters,
-        double Latitude, double Longitude);
+        double Latitude, double Longitude,
+        string AirlineCodes = "");
     public sealed record FacilityRunway(
         string PrimaryName, string SecondaryName,
         double CenterLatitude, double CenterLongitude,
@@ -3196,7 +3214,7 @@ public partial class SimConnectClient : IDisposable
                  {
                      "OPEN AIRPORT", "NAME64", "LATITUDE", "LONGITUDE", "ALTITUDE",
                      "N_RUNWAYS", "N_TAXI_POINTS", "N_TAXI_PARKINGS",
-                     "N_TAXI_PATHS", "N_TAXI_NAMES",
+                     "N_TAXI_PATHS", "N_TAXI_NAMES", "N_JETWAYS",
                      "OPEN RUNWAY", "LATITUDE", "LONGITUDE", "HEADING", "LENGTH", "WIDTH",
                      "ALTITUDE", "SLOPE", "TRUE_SLOPE",
                      "PRIMARY_NUMBER", "PRIMARY_DESIGNATOR",
@@ -3209,8 +3227,13 @@ public partial class SimConnectClient : IDisposable
                      "CLOSE TAXI_PATH",
                      "OPEN TAXI_PARKING", "TYPE", "NAME", "SUFFIX",
                      "NUMBER", "HEADING", "RADIUS", "BIAS_X", "BIAS_Z",
+                     "N_AIRLINES",
+                     "OPEN AIRLINE", "NAME", "CLOSE AIRLINE",
                      "CLOSE TAXI_PARKING",
                      "OPEN TAXI_NAME", "NAME", "CLOSE TAXI_NAME",
+                     "OPEN JETWAY", "PARKING_GATE",
+                     "PARKING_SUFFIX", "PARKING_SPOT",
+                     "CLOSE JETWAY",
                      "OPEN DEPARTURE", "NAME", "N_RUNWAY_TRANSITIONS",
                      "N_ENROUTE_TRANSITIONS", "N_APPROACH_LEGS",
                      "OPEN RUNWAY_TRANSITION", "RUNWAY_NUMBER",
@@ -3287,6 +3310,8 @@ public partial class SimConnectClient : IDisposable
             SIMCONNECT_FACILITY_DATA_TYPE.TAXI_PARKING);
         _simConnect.RegisterFacilityDataDefineStruct<FacilityTaxiNameData>(
             SIMCONNECT_FACILITY_DATA_TYPE.TAXI_NAME);
+        _simConnect.RegisterFacilityDataDefineStruct<FacilityJetwayData>(
+            SIMCONNECT_FACILITY_DATA_TYPE.JETWAY);
         _simConnect.RegisterFacilityDataDefineStruct<FacilityProcedureData>(
             SIMCONNECT_FACILITY_DATA_TYPE.DEPARTURE);
         _simConnect.RegisterFacilityDataDefineStruct<FacilityProcedureData>(
@@ -4043,6 +4068,14 @@ public partial class SimConnectClient : IDisposable
                         var fpName2 = (FacilityTaxiNameData)data.Data[0];
                         _fpNames.Add(fpName2.Name ?? "");
                         break;
+                    case SIMCONNECT_FACILITY_DATA_TYPE.JETWAY:
+                        var fpJw = (FacilityJetwayData)data.Data[0];
+                        _logger.LogInformation(
+                            "🧰 Facility JETWAY gate={Gate} " +
+                            "suffix={Suffix} spot={Spot}",
+                            fpJw.ParkingGate, fpJw.ParkingSuffix,
+                            fpJw.ParkingSpot);
+                        break;
                     case SIMCONNECT_FACILITY_DATA_TYPE.DEPARTURE:
                     case SIMCONNECT_FACILITY_DATA_TYPE.ARRIVAL:
                         var fpProc = (FacilityProcedureData)data.Data[0];
@@ -4250,6 +4283,14 @@ public partial class SimConnectClient : IDisposable
                 case SIMCONNECT_FACILITY_DATA_TYPE.TAXI_NAME:
                     var taxiName = (FacilityTaxiNameData)data.Data[0];
                     _facilityNames.Add(taxiName.Name ?? "");
+                    break;
+                case SIMCONNECT_FACILITY_DATA_TYPE.JETWAY:
+                    var jw = (FacilityJetwayData)data.Data[0];
+                    _logger.LogInformation(
+                        "🧰 Facility JETWAY gate={Gate} " +
+                        "suffix={Suffix} spot={Spot}",
+                        jw.ParkingGate, jw.ParkingSuffix,
+                        jw.ParkingSpot);
                     break;
                 case SIMCONNECT_FACILITY_DATA_TYPE.RUNWAY:
                     var runway = (FacilityRunwayData)data.Data[0];
@@ -4612,6 +4653,7 @@ public partial class SimConnectClient : IDisposable
             _jetwayPositionRequests.Clear();
             _nextJetwayPositionRequest = 3000;
             _jetwayClaimAwaitingObjectId = 0;
+            _jetwayRetractQueue.Clear();
             _pendingDocks.Clear();
             _jetwayPreparedIcao = "";
             _jetwayPreparing = false;

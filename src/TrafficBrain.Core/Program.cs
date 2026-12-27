@@ -41,7 +41,7 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 206;
+    private const int TestNumber = 208;
 
     private static SimConnectClient? _simConnect;
     // Test 173: last read-only GSX snapshot of the USER aircraft
@@ -325,7 +325,7 @@ public partial class ProgramH4
             FsltlCatalog.LoadIndex(communityRoots,
                 System.IO.Path.Combine(
                     AppDomain.CurrentDomain.BaseDirectory,
-                    "fsltl-titles-cache-v206.json"));
+                    "fsltl-titles-cache-v208.json"));
             _ = System.Threading.Tasks.Task.Run(() =>
                 GsxAircraftProfiles.Load(communityRoots));
             // Test 181: door/cargo stations from the FSLTL
@@ -344,7 +344,7 @@ public partial class ProgramH4
                         AppDomain.CurrentDomain.BaseDirectory,
                         // v153: new roles (ACU/ASU/cobus/ULD/
                         // chocks) force a fresh GSX scan.
-                        "ground-vehicles-cache-v206.json")));
+                        "ground-vehicles-cache-v208.json")));
             // Test 195: invisible ParkedATC jetway helper
             // package (written locally; sim restart loads it).
             _ = System.Threading.Tasks.Task.Run(() =>
@@ -3899,6 +3899,7 @@ public partial class ProgramH4
                 // Facility Data gives no jetway flag: GATE_*
                 // parking types are the jetway stands (Test 153).
                 HasJetway = spot.Type is 8 or 9 or 10 or 15,
+                        AirlineCodes = spot.AirlineCodes,
                 Heading = spot.Heading,
                 Latitude = spot.Latitude,
                 Longitude = spot.Longitude
@@ -4069,6 +4070,7 @@ public partial class ProgramH4
                 Suffix = ParkingNameText(spot.Suffix),
                 Radius = spot.RadiusMeters,
                 HasJetway = spot.Type is 8 or 9 or 10 or 15,
+                        AirlineCodes = spot.AirlineCodes,
                 Heading = spot.Heading,
                 Latitude = spot.Latitude,
                 Longitude = spot.Longitude

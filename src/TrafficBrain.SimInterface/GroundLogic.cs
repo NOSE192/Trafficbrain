@@ -154,7 +154,7 @@ public static class GroundLogic
             title = "TrafficBrain Jetway Helper",
             manufacturer = "TrafficBrain",
             creator = "TrafficBrain",
-            package_version = "0.4.0",
+            package_version = "0.6.0",
             minimum_game_version = "1.18.6",
             total_package_size =
                 totalPackageSize.ToString("D20"),
@@ -231,7 +231,7 @@ public static class GroundLogic
             "icao_engine_count=2\r\n" +
             "icao_WTC=\"M\"\r\n\r\n" +
             "[SERVICES]\r\nJETWAY=1\r\n" +
-            "BOARDING_RAMP=1\r\nPUSHBACK=1\r\n\r\n" +
+            "BOARDING_RAMP=0\r\nPUSHBACK=0\r\n\r\n" +
             "[FLTSIM.0]\r\n" +
             "title=\"" + JetwayHelperTitle(type) + "\"\r\n" +
             "model=\"\"\r\npanel=\"\"\r\nsound=\"\"\r\n" +
@@ -246,7 +246,7 @@ public static class GroundLogic
             "atc_id=\"TBJW\"\r\natc_airline=\"\"\r\n" +
             "atc_flight_number=\"\"\r\n" +
             "isAirTraffic=1\r\nisUserSelectable=0\r\n" +
-            "atc_parking_types=\"GATE,RAMP\"\r\n\r\n" +
+            "atc_parking_types=\"GATE\"\r\n\r\n" +
             "[aircraft_geometry]\r\n" +
             "wing_span=" +
             (Math.Min(wingSpanM, JetwayHelperMaxWingSpanM) * 3.28084).ToString("F1",
@@ -278,6 +278,36 @@ public static class GroundLogic
         if (!head.Contains("JETWAY",
                 StringComparison.OrdinalIgnoreCase))
             head += "\r\n[SERVICES]\r\nJETWAY=1\r\n";
+        // Test 207 (photos 2026-12-27): every claimed stand
+        // showed its jetway deployed plus a pushback tug,
+        // remote stands included. The sim services the
+        // placeholder like a real parked aircraft: keep
+        // JETWAY, kill PUSHBACK/BOARDING_RAMP, and claim
+        // GATE parkings only (atc_parking_types below).
+        head = System.Text.RegularExpressions.Regex.Replace(
+            head, @"(?im)^\s*PUSHBACK\s*=\s*[0-9]+",
+            "PUSHBACK=0");
+        head = System.Text.RegularExpressions.Regex.Replace(
+            head, @"(?im)^\s*BOARDING_RAMP\s*=\s*[0-9]+",
+            "BOARDING_RAMP=0");
+        foreach (var svc in new[]
+                 {
+                     "SMALL_PUSHBACK", "FUELTRUCK",
+                     "BAGGAGE_LOADER", "CATERING_TRUCK",
+                     "GROUND_POWER_UNIT", "MARSHALLER"
+                 })
+            head = System.Text.RegularExpressions.Regex.Replace(
+                head, @"(?im)^\s*" + svc + @"\s*=\s*[0-9]+",
+                svc + "=0");
+        // Test 208: wing_span cap also in aircraft.cfg
+        // [aircraft_geometry], where ParkedATC reads it.
+        if (!head.Contains("[aircraft_geometry]",
+                StringComparison.OrdinalIgnoreCase))
+            head += "\r\n[aircraft_geometry]\r\n" +
+                "wing_span=" + (JetwayHelperMaxWingSpanM * 3.28084).ToString(
+                    "0.0",
+                    System.Globalization.CultureInfo
+                        .InvariantCulture) + "\r\n";
         return head.TrimEnd() + "\r\n\r\n[FLTSIM.0]\r\n" +
             "title=\"" + JetwayHelperTitle(type) + "\"\r\n" +
             "model=\"\"\r\ntexture=\"\"\r\npanel=\"\"\r\n" +
@@ -291,7 +321,7 @@ public static class GroundLogic
             "so MSFS docks the jetway to the TrafficBrain " +
             "aircraft on this gate.\"\r\n" +
             "kb_checklists=\"\"\r\nkb_reference=\"\"\r\n" +
-            "atc_parking_types=\"GATE,RAMP\"\r\n" +
+            "atc_parking_types=\"GATE\"\r\n" +
             "isAirTraffic=1\r\nisUserSelectable=0\r\n";
     }
 
