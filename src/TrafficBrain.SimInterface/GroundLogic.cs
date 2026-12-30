@@ -144,6 +144,12 @@ public static class GroundLogic
     public const string JetwayHelperPackageFolder =
         "trafficbrain-jetway-helper";
 
+    /// Test 209 LAB: single source for the helper package
+    /// version (manifest + log + LAB dump). Bump ONLY when
+    /// package content changes: a bump forces Jon to restart
+    /// MSFS, so the lab keeps 0.6.0 (same content as 208).
+    public const string JetwayHelperPackageVersion = "0.6.0";
+
     /// manifest.json for the helper Community package.
     public static string JetwayHelperManifestJson(
         long totalPackageSize = 0) =>
@@ -154,7 +160,7 @@ public static class GroundLogic
             title = "TrafficBrain Jetway Helper",
             manufacturer = "TrafficBrain",
             creator = "TrafficBrain",
-            package_version = "0.6.0",
+            package_version = JetwayHelperPackageVersion,
             minimum_game_version = "1.18.6",
             total_package_size =
                 totalPackageSize.ToString("D20"),

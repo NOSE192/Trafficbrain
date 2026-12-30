@@ -395,7 +395,11 @@ public partial class SimConnectClient : IDisposable
         int Index, int Type, int Name, int Suffix, int Number,
         double Heading, double RadiusMeters,
         double Latitude, double Longitude,
-        string AirlineCodes = "");
+        string AirlineCodes = "",
+        // Test 209 LAB: N_AIRLINES crudo de Facility (el
+        // struct ya lo traia; se descartaba al construir el
+        // record y AirlineCodes quedaba siempre vacio).
+        int AirlineCount = 0);
     public sealed record FacilityRunway(
         string PrimaryName, string SecondaryName,
         double CenterLatitude, double CenterLongitude,
@@ -435,7 +439,13 @@ public partial class SimConnectClient : IDisposable
         List<FacilityRunway> Runways,
         List<FacilityTaxiPoint> Points, List<FacilityTaxiPath> Paths,
         List<FacilityParking> Parkings, List<string> TaxiNames,
-        List<FacilityProcedure> Procedures);
+        List<FacilityProcedure> Procedures,
+        // Fase 2 jetway: Facility JETWAY records + N_JETWAYS
+        // of the main channel (optional so existing
+        // constructors keep compiling; flight-plan channel
+        // leaves them empty/-1).
+        List<FacilityJetwaySpot>? JetwaySpots = null,
+        int JetwayCount = -1);
     public event Action<FacilityAirportLayout>? FacilityLayoutReceived;
     /// Test 145/193: full airport layout for one ICAO through the
     /// flight-plan channel (901), ground graph included, so an
@@ -456,6 +466,13 @@ public partial class SimConnectClient : IDisposable
     private readonly List<FacilityTaxiPoint> _facilityPoints = new();
     private readonly List<FacilityTaxiPath> _facilityPaths = new();
     private readonly List<FacilityParking> _facilityParkings = new();
+    // Correccion D-09.1: stands con jetway segun Facility,
+    // clave (ParkingGate, ParkingSuffix, ParkingSpot) =
+    // (Parking.Name, Parking.Suffix, Parking.Number)
+    // (join D-04). Solo canal principal; el canal 901
+    // (otro aeropuerto) no contamina este conjunto.
+    private readonly HashSet<(int Gate, int Suffix, int Spot)>
+        _facilityJetwaySpots = new();
     private readonly List<string> _facilityNames = new();
     private readonly List<FacilityProcedure> _facilityProcedures = new();
     private FacilityProcedure? _currentProcedure;
@@ -1795,6 +1812,20 @@ public partial class SimConnectClient : IDisposable
             sc.TransmitClientEvent(aircraftObjectId,
                 GvEvent.ToggleJetway, 1, TruckGroup.Highest,
                 SIMCONNECT_EVENT_FLAG.GROUPID_IS_PRIORITY);
+            // Test 209 LAB: SendID del paquete, para cruzar
+            // con una excepcion posterior (dwSendID) y probar
+            // que el toggle salio hacia ese ObjectId.
+            var sendId = LastSentPacketId(sc);
+            _logger.LogInformation(
+                "🧪 LAB TOGGLE_JETWAY enviado ObjectId=" +
+                "{ObjectId} SendID={SendID}",
+                aircraftObjectId,
+                sendId?.ToString() ?? "? (wrapper sin " +
+                "GetLastSentPacketID)");
+            if (sendId.HasValue)
+                RegisterLabSendId(sendId.Value,
+                    $"TOGGLE_JETWAY ObjectId={aircraftObjectId}",
+                    aircraftObjectId);
         });
 
     public void ToggleAircraftExit(uint aircraftObjectId,
@@ -2721,10 +2752,32 @@ public partial class SimConnectClient : IDisposable
             _facilityRunways.Clear(); _facilityPoints.Clear();
             _facilityPaths.Clear(); _facilityParkings.Clear();
             _facilityNames.Clear(); _facilityProcedures.Clear();
+            // Correccion D-09.4: conteos Facility y spots
+            // limpios entre layouts (antes un segundo
+            // aeropuerto acumulaba tipos del anterior).
+            _labFacilityTypeCounts.Clear();
+            _facilityJetwaySpots.Clear();
+            // Fase2 F-08: ancla/numeracion/SendIDs LAB solo
+            // se resetean si cambia el aeropuerto. En recarga
+            // del MISMO los helpers tocados sobreviven con su
+            // LabArm y resetear creaba dos "LAB-A#1" en la
+            // misma sesion (fotos ambiguas); limpiar los
+            // SendIDs ademas romperia la invalidacion F-02
+            // de una vigilancia LAB-C en curso.
+            if (!string.Equals(
+                    icao.Trim().ToUpperInvariant(),
+                    _jetwayPreparedIcao,
+                    StringComparison.Ordinal))
+            {
+                _jetwayLabAnchorSet = false;
+                _jetwayLabSeqByArm.Clear();
+                ClearLabSendIds();
+            }
             _currentProcedure = null; _currentProcedureBase = null;
             _facilityRequestInFlight = true;
             _logger.LogInformation(
                 "🏢 Facility API: requesting {Icao} from MSFS", icao);
+            NoteJetwayDataFacilityRequest(icao);
             sc.RequestFacilityData(
                 DataDefinition.FacilityAirport,
                 DataRequest.FacilityAirport, icao, "");
@@ -2981,6 +3034,7 @@ public partial class SimConnectClient : IDisposable
                     {
                         CheckGroundVehicleTimeouts(_simConnect);
                         CheckPendingCreateTimeouts();
+                        CheckJetwayDataTimeouts();
                     }
 
                     // Surveillance refresh at 1 Hz on this same pump
@@ -3365,6 +3419,7 @@ public partial class SimConnectClient : IDisposable
             data.szApplicationName, data.dwApplicationVersionMajor,
             data.dwApplicationVersionMinor, data.dwApplicationBuildMajor);
         RegisterDataDefinitions();
+        OnJetwayDataConnected(sender);
         Connected?.Invoke(this, EventArgs.Empty);
     }
 
@@ -3614,10 +3669,46 @@ public partial class SimConnectClient : IDisposable
         }
     }
 
+    // Test 209 LAB: SendID -> accion de laboratorio, para
+    // que una excepcion nombre el brazo que la provoco en
+    // vez de un Index suelto. Fase2 F-02: guarda tambien
+    // ObjectId/brazo/seq para que una excepcion del plan
+    // LAB-C invalide su vigilancia en el propio log.
+    // Fase2 F-08: registra TODOS los ToggleJetway de
+    // produccion, no decenas: se poda FIFO a 512 y se
+    // limpia en CleanupConnection y al cambiar de
+    // aeropuerto (un SendID reutilizado tras reconexion no
+    // puede correlacionar una excepcion ajena).
+    private readonly Dictionary<uint, (string What,
+        uint ObjectId, string Arm, int Seq)> _labSendIds =
+        new();
+    private readonly Queue<uint> _labSendIdOrder = new();
+
+    private void RegisterLabSendId(uint sendId, string what,
+        uint objectId = 0, string arm = "", int seq = 0)
+    {
+        if (!_labSendIds.ContainsKey(sendId))
+            _labSendIdOrder.Enqueue(sendId);
+        _labSendIds[sendId] = (what, objectId, arm, seq);
+        while (_labSendIds.Count > 512 &&
+               _labSendIdOrder.Count > 0)
+            _labSendIds.Remove(_labSendIdOrder.Dequeue());
+    }
+
+    private void ClearLabSendIds()
+    {
+        _labSendIds.Clear();
+        _labSendIdOrder.Clear();
+    }
+    private readonly Dictionary<uint, int>
+        _labFacilityTypeCounts = new();
     private DateTime _lastExceptionLog = DateTime.MinValue;
     private int _suppressedExceptions;
     private void OnRecvException(SimConnect sender, SIMCONNECT_RECV_EXCEPTION data)
     {
+        // Fase 2: JETWAY_DATA (38) is named/correlated here,
+        // never left as a bare number in the generic log.
+        if (TryHandleJetwayDataException(data)) return;
         var exceptionName = ((SIMCONNECT_EXCEPTION)data.dwException).ToString();
         var poseMapped = _poseWrites.Remove(data.dwSendID,
             out var poseWhat);
@@ -3679,6 +3770,39 @@ public partial class SimConnectClient : IDisposable
                     "queda en pose estática durante esta sesión",
                     probeWhat.SimVar, probeWhat.Title,
                     exceptionName, probeWhat.Details);
+            }
+        }
+        if (_labSendIds.Remove(data.dwSendID, out var labSend))
+        {
+            _logger.LogWarning(
+                "🧪 LAB excepcion correlacionada: {What} -> " +
+                "{Exception} (SendID={SendID}, Index={Index})",
+                labSend.What, exceptionName, data.dwSendID,
+                data.dwIndex);
+            // Fase2 F-02: si la excepcion es del plan LAB-C,
+            // la vigilancia queda invalidada aqui mismo: no
+            // cerrara COMPLETA (y si ya cerro, ese COMPLETA
+            // queda anulado a posteriori en el log). Se
+            // sigue polleando con abort por si acaso.
+            if (labSend.Arm == "flightplan" &&
+                _jetwayHelpers.TryGetValue(labSend.ObjectId,
+                    out var labHelper) &&
+                labHelper.LabArm == "flightplan" &&
+                labHelper.LabSeq == labSend.Seq &&
+                !labHelper.LabWatchInvalidated)
+            {
+                var yaCerro = labHelper.LabWatchClosed;
+                labHelper.LabWatchInvalidated = true;
+                _logger.LogWarning(
+                    "🧪 LAB-C#{Seq} vigilancia INVALIDADA por " +
+                    "excepcion correlacionada ({Exception}): " +
+                    "{Cierre} El brazo no vale como positivo; " +
+                    "revisar el plan/destino antes de " +
+                    "descartar el mecanismo.",
+                    labSend.Seq, exceptionName,
+                    yaCerro
+                        ? "el COMPLETA anterior queda ANULADO."
+                        : "no habra COMPLETA.");
             }
         }
         if (exceptionName.Contains("CREATE_OBJECT_FAILED"))
@@ -4062,7 +4186,8 @@ public partial class SimConnectClient : IDisposable
                             _fpParkings.Count, fpPark.Type, fpPark.Name,
                             fpPark.Suffix, (int)fpPark.Number,
                             fpPark.Heading, fpPark.Radius,
-                            fpKLat, fpKLon));
+                            fpKLat, fpKLon,
+                            AirlineCount: fpPark.AirlineCount));
                         break;
                     case SIMCONNECT_FACILITY_DATA_TYPE.TAXI_NAME:
                         var fpName2 = (FacilityTaxiNameData)data.Data[0];
@@ -4157,6 +4282,7 @@ public partial class SimConnectClient : IDisposable
                     _facilityParkings.Clear();
                     _facilityNames.Clear();
                     _facilityProcedures.Clear();
+                    _facilityJetwaySpots.Clear();
                     _currentProcedure = null;
                     _currentProcedureBase = null;
                     _expectedRunways = airport.RunwayCount;
@@ -4164,6 +4290,8 @@ public partial class SimConnectClient : IDisposable
                     _expectedPaths = airport.TaxiPathCount;
                     _expectedParkings = airport.TaxiParkingCount;
                     _expectedNames = airport.TaxiNameCount;
+                    NoteJetwayDataFacilityAirport(
+                        airport.JetwayCount);
                     _logger.LogInformation(
                         "🏢 Facility API airport: {Name} " +
                         "({Lat:F4}, {Lon:F4}), {Runways} runways, " +
@@ -4194,7 +4322,8 @@ public partial class SimConnectClient : IDisposable
                     _facilityParkings.Add(new FacilityParking(
                         _facilityParkings.Count, parking.Type,
                         parking.Name, parking.Suffix, (int)parking.Number,
-                        parking.Heading, parking.Radius, kLat, kLon));
+                        parking.Heading, parking.Radius, kLat, kLon,
+                        AirlineCount: parking.AirlineCount));
                     break;
                 case SIMCONNECT_FACILITY_DATA_TYPE.DEPARTURE:
                 case SIMCONNECT_FACILITY_DATA_TYPE.ARRIVAL:
@@ -4286,9 +4415,15 @@ public partial class SimConnectClient : IDisposable
                     break;
                 case SIMCONNECT_FACILITY_DATA_TYPE.JETWAY:
                     var jw = (FacilityJetwayData)data.Data[0];
+                    _facilityJetwaySpots.Add(
+                        (jw.ParkingGate, jw.ParkingSuffix,
+                         jw.ParkingSpot));
                     _logger.LogInformation(
                         "🧰 Facility JETWAY gate={Gate} " +
                         "suffix={Suffix} spot={Spot}",
+                        jw.ParkingGate, jw.ParkingSuffix,
+                        jw.ParkingSpot);
+                    NoteJetwayDataFacilitySpot(
                         jw.ParkingGate, jw.ParkingSuffix,
                         jw.ParkingSpot);
                     break;
@@ -4315,6 +4450,12 @@ public partial class SimConnectClient : IDisposable
                         runway.Heading, runway.LengthMeters,
                         runway.WidthMeters, runway.AltitudeMeters,
                         runway.SlopeDeg, runway.TrueSlopeDeg));
+                    break;
+                default:
+                    _labFacilityTypeCounts[data.Type] =
+                        _labFacilityTypeCounts.TryGetValue(
+                            data.Type, out var labN)
+                            ? labN + 1 : 1;
                     break;
             }
         }
@@ -4367,6 +4508,64 @@ public partial class SimConnectClient : IDisposable
             return;
         }
         _facilityRequestInFlight = false;
+        // Test 209 LAB: tabla completa de parkings con
+        // airlineCount. Es EL dato que separa 258 de 260 si
+        // el allocator filtra por codigos de aerolinea: si
+        // un gate tiene count>0 y el helper no declara
+        // atc_parking_codes, puede saltarselo.
+        // Correccion R2-01: TODOS los parkings, no solo
+        // GATE_* (8/9/10/15): si los stands con jetway de
+        // una terminal son RAMP_*, filtrar por GATE los
+        // hacia invisibles y la sesion no resolvia su tipo
+        // ni codigos no-GATE. Es laboratorio: ~233 lineas.
+        var labGates = _facilityParkings
+            .Where(p => p.Type is 8 or 9 or 10 or 15).ToList();
+        _logger.LogInformation(
+            "🧪 LAB PARKING resumen: {Parkings} parkings, " +
+            "{Gates} GATE, {WithCodes} GATE con " +
+            "airlineCount>0, {Without} GATE con 0, " +
+            "{JetwaySpots} spots con jetway Facility, " +
+            "{GatesJetway} GATE con jetway Facility",
+            _facilityParkings.Count, labGates.Count,
+            labGates.Count(p => p.AirlineCount > 0),
+            labGates.Count(p => p.AirlineCount == 0),
+            _facilityJetwaySpots.Count,
+            labGates.Count(p => _facilityJetwaySpots
+                .Contains((p.Name, p.Suffix, p.Number))));
+        _logger.LogInformation(
+            "🧪 LAB PARKING tipos Facility sin parsear " +
+            "(Type=count): {Types}",
+            _labFacilityTypeCounts.Count > 0
+                ? string.Join(" ", _labFacilityTypeCounts
+                    .OrderBy(kv => kv.Key)
+                    .Select(kv => $"{kv.Key}={kv.Value}"))
+                : "ninguno");
+        // R2-01: resumen por tipo de parking (cuantos de
+        // cada tipo, cuantos con jetway Facility y cuantos
+        // con airlineCount>0), para leer la T2 de un vistazo.
+        foreach (var g in _facilityParkings
+                     .GroupBy(p => p.Type).OrderBy(g => g.Key))
+            _logger.LogInformation(
+                "🧪 LAB PARKING tipoResumen tipo={Type} " +
+                "parkings={Count} conJetwayFacility=" +
+                "{Jetway} conAirlineCount>0={Codes}",
+                g.Key, g.Count(),
+                g.Count(p => _facilityJetwaySpots.Contains(
+                    (p.Name, p.Suffix, p.Number))),
+                g.Count(p => p.AirlineCount > 0));
+        foreach (var p in _facilityParkings)
+            _logger.LogInformation(
+                "🧪 LAB PARKING idx={Index} tipo={Type} " +
+                "nombreRaw={Name} numero={Number} " +
+                "sufijoRaw={Suffix} radio={Radius:F1} m " +
+                "airlineCount={Count} jetwayFacility=" +
+                "{Jetway} lat={Lat:F6} lon={Lon:F6}",
+                p.Index, p.Type, p.Name, p.Number, p.Suffix,
+                p.RadiusMeters, p.AirlineCount,
+                _facilityJetwaySpots.Contains(
+                    (p.Name, p.Suffix, p.Number))
+                    ? "SI" : "NO",
+                p.Latitude, p.Longitude);
         _logger.LogInformation(
             "🏢 Facility API: layout complete, {Points} points, " +
             "{Paths} paths, {Parkings} parkings, {Names} names",
@@ -4389,6 +4588,7 @@ public partial class SimConnectClient : IDisposable
         if (_facilityPoints.Count > 0 && _facilityPaths.Count > 0)
         {
             _facilityLayoutReceived = true;
+            NoteJetwayDataLayoutComplete();
             FacilityLayoutReceived?.Invoke(new FacilityAirportLayout(
                 _facilityName, _facilityLat, _facilityLon,
                 _facilityAltMeters,
@@ -4397,7 +4597,9 @@ public partial class SimConnectClient : IDisposable
                 new List<FacilityTaxiPath>(_facilityPaths),
                 new List<FacilityParking>(_facilityParkings),
                 new List<string>(_facilityNames),
-                new List<FacilityProcedure>(_facilityProcedures)));
+                new List<FacilityProcedure>(_facilityProcedures),
+                JetwayDataFacilitySpotsCopy(),
+                JetwayDataFacilityJetwayCount));
         }
     }
 
@@ -4653,7 +4855,14 @@ public partial class SimConnectClient : IDisposable
             _jetwayPositionRequests.Clear();
             _nextJetwayPositionRequest = 3000;
             _jetwayClaimAwaitingObjectId = 0;
-            _jetwayRetractQueue.Clear();
+            // Test 209 LAB: sin cola de retract; se
+            // olvida el ancla del experimento. Correccion
+            // D-09.4: conteos/spots/numeracion LAB tambien.
+            _jetwayLabAnchorSet = false;
+            _jetwayLabSeqByArm.Clear();
+            ClearLabSendIds();
+            _labFacilityTypeCounts.Clear();
+            _facilityJetwaySpots.Clear();
             _pendingDocks.Clear();
             _jetwayPreparedIcao = "";
             _jetwayPreparing = false;
@@ -4669,6 +4878,7 @@ public partial class SimConnectClient : IDisposable
             // still has an airport. A stream cut by a disconnect
             // never sends its end marker either, so the in-flight
             // guard would block the retry timer forever.
+            ResetJetwayDataSession();
             _facilityRequestInFlight = false;
             _facilityLayoutReceived = false;
             _facilityRunways.Clear();
@@ -4714,6 +4924,7 @@ public partial class SimConnectClient : IDisposable
     public void Dispose()
     {
         Stop();
+        DisposeJetwayData();
         _simConnectEvent.Dispose();
         GC.SuppressFinalize(this);
     }

@@ -41,7 +41,12 @@ public partial class ProgramH4
     // up by one on every delivered change, so Jon can report exactly
     // which build he compiled and tested.
     private const string Stage = "H4";
-    private const int TestNumber = 208;
+    // Test 209 LAB: laboratorio jetway (instrumentacion +
+    // experimento borrado/toggle/flight-plan en 3 helpers
+    // concretos). NO despliega retract a todos los gates:
+    // el 209 original (flight plan a 45 placeholders) queda
+    // en suspenso hasta ver el resultado del laboratorio.
+    private const int TestNumber = 209;
 
     private static SimConnectClient? _simConnect;
     // Test 173: last read-only GSX snapshot of the USER aircraft
@@ -325,7 +330,7 @@ public partial class ProgramH4
             FsltlCatalog.LoadIndex(communityRoots,
                 System.IO.Path.Combine(
                     AppDomain.CurrentDomain.BaseDirectory,
-                    "fsltl-titles-cache-v208.json"));
+                    "fsltl-titles-cache-v209.json"));
             _ = System.Threading.Tasks.Task.Run(() =>
                 GsxAircraftProfiles.Load(communityRoots));
             // Test 181: door/cargo stations from the FSLTL
@@ -344,7 +349,7 @@ public partial class ProgramH4
                         AppDomain.CurrentDomain.BaseDirectory,
                         // v153: new roles (ACU/ASU/cobus/ULD/
                         // chocks) force a fresh GSX scan.
-                        "ground-vehicles-cache-v208.json")));
+                        "ground-vehicles-cache-v209.json")));
             // Test 195: invisible ParkedATC jetway helper
             // package (written locally; sim restart loads it).
             _ = System.Threading.Tasks.Task.Run(() =>
@@ -805,15 +810,47 @@ public partial class ProgramH4
                     Log.Information(
                         "🧰 JETWAY TEST stand {Name} {Number} " +
                         "tipo={Type} radio={Radius:F1} m " +
-                        "códigos={Codes} parkingId={Id}",
+                        "códigos={Codes} airlineCount={Count} " +
+                        "parkingId={Id}",
                         pk.Name, pk.Number, pk.Type,
                         pk.Radius ?? 0,
-                        pk.AirlineCodes ?? "-", pk.ParkingId);
+                        pk.AirlineCodes ?? "-",
+                        pk.AirlineCount, pk.ParkingId);
                 statusText.Text += "\n\n🧰 JETWAY TEST " +
                     _groundHandling.ToggleJetwayTest(
                         m, StandHasJetway(m));
             };
             phaseRow.Children.Add(jetwayTestButton);
+            // Test 209 LAB: experimento discriminante en
+            // helpers concretos (uno por brazo), sin tocar
+            // el resto de gates. Orden de Jon: DUMP, foto
+            // baseline, A toggle, B borrar, C flight plan,
+            // foto de los tres stands. LAB DUMP incluye
+            // dump JetwayData manual repetible y cada
+            // brazo confirmado programa otro a +30 s
+            // (ronda 6). Ver guion en el informe
+            // 10-test-laboratorio.md.
+            foreach (var (label, arm) in new[]
+                     {
+                         ("🧪 LAB DUMP", "dump"),
+                         ("🧪 LAB-A TOGGLE", "toggle"),
+                         ("🧪 LAB-B BORRAR", "delete"),
+                         ("🧪 LAB-C FLIGHTPLAN", "flightplan")
+                     })
+            {
+                var labButton = MakeButton(label);
+                var labArm = arm;
+                labButton.Click += (s, e) =>
+                {
+                    statusText.Text += "\n\n🧪 LAB " +
+                        (_simConnect?.JetwayLabExperiment(
+                             labArm)
+                         ?? "sin SimConnect: conecta primero") +
+                        " (detalle y stand exacto en el log, " +
+                        "busca 🧪 LAB)";
+                };
+                phaseRow.Children.Add(labButton);
+            }
             phaseRow.Children.Add(new TextBlock
             {
                 Text = "Ground handling: referencia " +
@@ -3900,6 +3937,7 @@ public partial class ProgramH4
                 // parking types are the jetway stands (Test 153).
                 HasJetway = spot.Type is 8 or 9 or 10 or 15,
                         AirlineCodes = spot.AirlineCodes,
+                        AirlineCount = spot.AirlineCount,
                 Heading = spot.Heading,
                 Latitude = spot.Latitude,
                 Longitude = spot.Longitude
@@ -4071,6 +4109,7 @@ public partial class ProgramH4
                 Radius = spot.RadiusMeters,
                 HasJetway = spot.Type is 8 or 9 or 10 or 15,
                         AirlineCodes = spot.AirlineCodes,
+                        AirlineCount = spot.AirlineCount,
                 Heading = spot.Heading,
                 Latitude = spot.Latitude,
                 Longitude = spot.Longitude
